@@ -249,16 +249,31 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
     return READER_ERR_INVALID_SIZE;
   }
 
-  // 选最大但仍不小于目标尺寸的 IDCT 缩放：解码量降下来，质量不受损。
-  int scale = 0;
-  for (int candidate = 1; candidate <= 3; ++candidate) {
-    if ((cover.src_w >> candidate) >= cover.dst_w &&
-        (cover.src_h >> candidate) >= cover.dst_h) {
+  // 质量优先的 IDCT 选择：
+  //   1. 全分辨率/较高分辨率优先，优先保证 1.5x 以上超采样，box 平均才有
+  //      抗锯齿余量；1/2 IDCT 只有 4x4 重建，540 -> 450 这种 1.2x 缩小
+  //      会保留 8x8 块边界，看起来像“像素块”。
+  //   2. 单次解码不超过约 2.5 MP，避免 12 MP 原图全解太慢。
+  constexpr uint64_t kMaxJpegDecodePixels = 2621440;  // 2.5 MP
+  const int min_w = cover.dst_w + cover.dst_w / 2;
+  const int min_h = cover.dst_h + cover.dst_h / 2;
+  int scale = -1;
+  int fallback = 0;
+  bool have_fallback = false;
+  for (int candidate = 0; candidate <= 3; ++candidate) {
+    const int dw = src_w >> candidate;
+    const int dh = src_h >> candidate;
+    if (dw < cover.dst_w || dh < cover.dst_h) break;
+    fallback = candidate;
+    have_fallback = true;
+    const uint64_t pixels = static_cast<uint64_t>(dw) * dh;
+    if (pixels > kMaxJpegDecodePixels) continue;
+    if (dw >= min_w && dh >= min_h) {
       scale = candidate;
-    } else {
       break;
     }
   }
+  if (scale < 0) scale = have_fallback ? fallback : 0;
 
   const int dec_w = src_w >> scale;
   const int dec_h = src_h >> scale;
