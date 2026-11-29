@@ -44,7 +44,7 @@ projects/reader/
 │   │   ├── image_scale.* / image_frame16.* / image_dither.*
 │   │   ├── bmp_decoder.*      # 独立 BMP 解码（1/2/24-bit）
 │   │   ├── epub/              # ZIP/deflate、XHTML→文本、缓存、插图（JPEG/BMP）
-│   │   ├── third_party/       # tjpgd（JPEG 软解）、miniz（只编 tinfl）
+│   │   ├── third_party/       # tjpgd（baseline JPEG）、stb（progressive 兜底）、miniz
 │   │   ├── touch/             # 驱动封装 + 手势 + 命中测试
 │   │   ├── wifi_*.cpp         # SoftAP + HTTP 传书
 │   │   └── reader_sdcard.[ch] # SD 挂载与目录枚举
@@ -106,8 +106,9 @@ python3 projects/reader/tools/flash_table.py
   epub_layout / epub_cache / epub_fixtures / **epub_image**；
 - pytest（Python 原型）。
 
-其中 `test_epub_image` 用真实的 tjpgd 和 bmp_decoder 解码夹具里的
-JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
+其中 `test_epub_image` 用真实的 tjpgd / bmp_decoder 解码夹具里的
+baseline JPEG、BMP，以及 `progressive.jpg`（SOF2，走 stb_image 兜底），
+验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
 `test_file_browser` 用假 VFS 验证 `.jpg/.jpeg/.JPG/.JPEG`（含尾随空格、
 8.3 短名和文件头嗅探）都会进入文件浏览的图片项。
 这些测试编译的是**同一份**固件源码，用来保证移植后排版、索引与图片
@@ -118,13 +119,17 @@ JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
 | 来源 | 支持情况 | 解码通路 |
 | --- | --- | --- |
 | 文件浏览里的 `.bmp` | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → 1bpp / 2bpp / `frame16` → 墨水屏 |
-| 文件浏览里的 `.jpg/.jpeg` | ✅ baseline JPEG | tjpgd 流式解码 → `image_scale` → `dither16` → `frame16` |
-| EPUB 内嵌 JPEG（`.jpg/.jpeg`） | ✅ baseline JPEG | tjpgd 流式解码 → `image_scale` → `dither16` → `frame16` |
+| 文件浏览里的 `.jpg/.jpeg` | ✅ baseline + progressive | baseline: tjpgd 流式；progressive: stb_image → 灰度 → `render_gray16` |
+| EPUB 内嵌 JPEG（`.jpg/.jpeg`） | ✅ baseline + progressive | 同上（缓存阶段接受 SOF2） |
 | EPUB 内嵌 BMP | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → `frame16`（1/2-bit 展开） |
 
 - 文件扩展名大小写不敏感（`.JPG/.JPEG` 也识别），并兼容 `.jpe/.jfif`
   以及尾部空格/点；扩展名不认识时会读文件头，按 `FF D8 FF` / `BM`
   兜底识别 JPEG/BMP。
+- **progressive JPEG（SOF2）**：tjpgd 返回 `JDR_FMT3` 后自动切到
+  stb_image（JPEG-only，`req_comp=1` 只解 Y 通道，内存走 PSRAM），
+  再交给 `render_gray16`。上限约 **3 MP**；更大的图会打印
+  `progressive JPEG too large` 并显示错误页。AP FLASH 增量约 20 KB。
 
 - 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
   默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
@@ -323,8 +328,8 @@ SDK 已支持 GT911 / GT1151 / FT6336 / HY4633 / CST816D，可自动探测。
       `bmp_decoder`，行内 box 缩放 + 抖动写入 480x800 `frame16`，
       再走 `epd_display_image_gray4()`（详见 `PLAN_EPUB.md` P1）
 - [x] **A6c** 独立 `.jpg/.jpeg` 文件查看：文件浏览识别 JPEG（大小写/别名/
-      文件头嗅探），图片查看器走 tjpgd 流式解码 → `frame16` → 灰度波形；
-      WiFi 上传白名单同步放行
+      文件头嗅探），tjpgd 解 baseline、stb_image 兜底 progressive，
+      再走 `frame16` → 灰度波形；WiFi 上传白名单同步放行
 - [x] **EPUB**：ZIP/deflate（tinfl）、XHTML→文本与标记行、`.reader_cache`
       持久化、插图抽取与显示（详见 `PLAN_EPUB.md` P0/P1）
 - [ ] 实机联调（触摸坐标标定、UI 手感微调、灰度波形调参）
@@ -374,10 +379,10 @@ r  重新扫描 SD 目录
 
 | 区域 | 大小 | 已用 | 占比 |
 | --- | --- | --- | --- |
-| AP FLASH（链接区） | 1088 KB（0x110000） | 979 568 B（约 957 KB） | **87.92%** |
-| AP RAM | 336 KB（0x54000） | 152 596 B | 44.35% |
+| AP FLASH（链接区） | 1088 KB（0x110000） | 1 000 256 B（约 977 KB） | **89.78%** |
+| AP RAM | 336 KB（0x54000） | 152 604 B | 44.35% |
 | AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
 
-AP FLASH 只剩约 **131 KB**。继续加功能要盯住 `primary_ap_app`（分区 1156 KB）
+AP FLASH 只剩约 **111 KB**。继续加功能要盯住 `primary_ap_app`（分区 1156 KB）
 的余量；图片页的 `frame16`（384 KB）和解码暂存是运行时从 PSRAM/SRAM 分配的，
 不占静态 RAM。

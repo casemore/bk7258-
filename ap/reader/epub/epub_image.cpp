@@ -7,6 +7,7 @@
 
 #include "bmp_decoder.h"
 #include "epub_common.h"
+#include "epub_jpeg_progressive.h"
 #include "epub_meta.h"
 #include "image_frame16.h"
 #include "image_scale.h"
@@ -373,7 +374,14 @@ reader_err_t render_image_file(const char* path, uint8_t kind, uint8_t* frame16,
     return READER_ERR_INVALID_ARG;
   }
   if (kind == kImageJpeg) {
-    return render_jpeg(path, frame16, page_width, page_height, floyd, gamma);
+    const reader_err_t result =
+        render_jpeg(path, frame16, page_width, page_height, floyd, gamma);
+    if (result != READER_ERR_NOT_SUPPORTED) return result;
+    // tjpgd 只支持 baseline（SOF0/SOF1）。progressive（SOF2）等格式
+    // 交给 stb_image 兜底；它解码成灰度后再走同一条 render_gray16。
+    PAL_LOGW(TAG, "tjpgd unsupported, trying progressive decoder: %s", path);
+    return render_progressive_jpeg(path, frame16, page_width, page_height,
+                                   floyd, gamma);
   }
   if (kind == kImageBmp) {
     return render_bmp(path, frame16, page_width, page_height, floyd, gamma);

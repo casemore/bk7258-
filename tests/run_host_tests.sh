@@ -20,7 +20,7 @@ mkdir -p "$OUT"
 CXX="${CXX:-g++}"
 CC="${CC:-gcc}"
 FLAGS=(-std=c++17 -Wall -Wextra -Werror -I"$CORE" -I"$EPUB" -I"$MINIZ" \
-       -I"$CORE/third_party/tjpgd" -I"$AP/pal" -I"$AP" -I"$HERE/stubs")
+       -I"$CORE/third_party/tjpgd" -I"$CORE/third_party/stb" -I"$AP/pal" -I"$AP" -I"$HERE/stubs")
 
 # tinfl / tjpgd 是 C 源码，用 C 编译器单独编译，避免 g++ 按 C++ 解释 .c。
 MINIZ_OBJ="$OUT/miniz.o"
@@ -130,6 +130,7 @@ run_test test_epub_fixtures \
 run_test test_epub_image \
     "-DEPUB_FIXTURE_DIR=\"$HERE/fixtures\"" \
     "$HERE/test_epub_image.cpp" "${EPUB_CORE[@]}" "$EPUB/epub_image.cpp" \
+    "$EPUB/epub_jpeg_progressive.cpp" "$CORE/third_party/stb/stb_image_impl.cpp" \
     "$CORE/image_scale.cpp" "$CORE/image_frame16.cpp" "$CORE/image_dither.cpp" \
     "$CORE/bmp_decoder.cpp" "$MINIZ_OBJ" "$TJPGD_OBJ" "$HOST_PAL"
 

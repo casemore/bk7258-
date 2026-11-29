@@ -333,11 +333,13 @@ ImageKind sniff_image(const uint8_t* data, size_t size, ImageInfo& info) {
         if (position + 9 > size) return ImageKind::None;
         info.height = read_be16(data + position + 5);
         info.width = read_be16(data + position + 7);
-        if (marker == 0xc0 || marker == 0xc1) {  // baseline / extended sequential
+        if (marker == 0xc0 || marker == 0xc1 || marker == 0xc2) {
+          // baseline / extended sequential / progressive。
+          // progressive 由 epub_jpeg_progressive.cpp 的 stb 兜底解码。
           info.kind = ImageKind::Jpeg;
           return ImageKind::Jpeg;
         }
-        return ImageKind::None;  // progressive and the rest are unsupported
+        return ImageKind::None;  // arithmetic/hierarchical 等暂不支持
       }
       position += 2 + length;
     }

@@ -118,6 +118,35 @@ void check_four_tables() {
   std::free(frame16);
 }
 
+// progressive JPEG：tjpgd 会返回 JDR_FMT3，必须由 stb_image 兜底。
+// fixtures/progressive.jpg 是 four_tables.jpg 转成的 SOF2 文件。
+void check_progressive() {
+  const std::string path = std::string(EPUB_FIXTURE_DIR) + "/progressive.jpg";
+  auto* frame16 = static_cast<uint8_t*>(std::malloc(kWidth * kHeight));
+  assert(frame16 != nullptr);
+  std::memset(frame16, 15, kWidth * kHeight);
+  assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
+                                         frame16, kWidth, kHeight, true, 1.0f) ==
+         READER_OK);
+
+  const int off_x = (kWidth - 64) / 2;
+  const int off_y = (kHeight - 48) / 2;
+  int lo = 255;
+  int hi = 0;
+  for (int y = off_y; y < off_y + 48; ++y) {
+    for (int x = off_x; x < off_x + 64; ++x) {
+      const int v = frame16[static_cast<size_t>(y) * kWidth + x];
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  assert(lo <= 3);
+  assert(hi >= 4);
+  assert(frame16[0] == 15);
+  assert(frame16[static_cast<size_t>(off_y - 1) * kWidth + off_x] == 15);
+  std::free(frame16);
+}
+
 }  // namespace
 
 int main() {
@@ -150,6 +179,9 @@ int main() {
   // 4 张霍夫曼表（DC0/DC1/AC0/AC1）：LUT 会把工作池撑到 8 KiB 以上，
   // 池子太小这里会返回 READER_ERR_NOT_SUPPORTED（真实商业书踩过）。
   check_four_tables();
+
+  // progressive JPEG（SOF2）：tjpgd 不支持，走 stb_image 兜底。
+  check_progressive();
 
   // BMP：300x400，两轴都装得下 → 1:1 居中，四角留白。
   std::memset(frame16, 0, kWidth * kHeight);

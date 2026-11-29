@@ -4,6 +4,7 @@ set(incs
     reader/epub
     reader/third_party/miniz
     reader/third_party/tjpgd
+    reader/third_party/stb
     pal
     font
     )
@@ -61,6 +62,7 @@ set(srcs
     # EPUB：ZIP/deflate（miniz 只编 tinfl）、流式 XHTML→文本、缓存、插图。
     reader/third_party/miniz/miniz.c
     reader/third_party/tjpgd/tjpgd.c
+    reader/third_party/stb/stb_image_impl.cpp
     reader/epub/epub_common.cpp
     reader/epub/epub_xml.cpp
     reader/epub/epub_marker.cpp
@@ -70,6 +72,7 @@ set(srcs
     reader/epub/epub_meta.cpp
     reader/epub/epub_cache.cpp
     reader/epub/epub_image.cpp
+    reader/epub/epub_jpeg_progressive.cpp
     )
 
 armino_component_register(SRCS "${srcs}" INCLUDE_DIRS "${incs}"
