@@ -183,6 +183,36 @@ void check_upscale(const char* name) {
   std::free(frame16);
 }
 
+// 1374x2048 progressive：这张图的默认 stb 峰值约 15 MB，会 OOM；本地
+// Y-only 补丁后峰值约 8.1 MiB。这里同时验证 contain 缩放和 Y 通道内容。
+void check_large_progressive() {
+  const std::string path =
+      std::string(EPUB_FIXTURE_DIR) + "/progressive_large.jpg";
+  auto* frame16 = static_cast<uint8_t*>(std::malloc(kWidth * kHeight));
+  assert(frame16 != nullptr);
+  std::memset(frame16, 15, kWidth * kHeight);
+  assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
+                                         frame16, kWidth, kHeight, true, 1.0f) ==
+         READER_OK);
+
+  const reader::image::Cover cover =
+      reader::image::compute_contain(1374, 2048, kWidth, kHeight);
+  assert(cover.dst_w == kWidth);
+  assert(cover.dst_h > 0 && cover.dst_h < kHeight);
+  for (int y = cover.offset_y; y < cover.offset_y + cover.dst_h; ++y) {
+    bool has_ink = false;
+    for (int x = 0; x < cover.dst_w; ++x) {
+      if (frame16[static_cast<size_t>(y) * kWidth + x] < 15) {
+        has_ink = true;
+        break;
+      }
+    }
+    assert(has_ink);
+  }
+  assert(frame16[0] == 15);
+  std::free(frame16);
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +252,9 @@ int main() {
   // 放大路径：baseline 和 progressive 都必须真正缩放，且不能有白行。
   check_upscale("upscale_baseline.jpg");
   check_upscale("upscale_progressive.jpg");
+
+  // 2.8 MP progressive：验证 Y-only 低内存解码 + contain 缩放。
+  check_large_progressive();
 
   // BMP：300x400，两轴都装得下 → 1:1 居中，四角留白。
   std::memset(frame16, 0, kWidth * kHeight);

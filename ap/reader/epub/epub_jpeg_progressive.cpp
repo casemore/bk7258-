@@ -18,8 +18,8 @@ namespace reader::epub {
 namespace {
 
 constexpr char TAG[] = "epub.jpg";
-// stb_image 在 req_comp=1 时的峰值约为 5 字节/像素（4:2:0，含系数缓存）。
-// 3 MP 时约 15 MB，已经贴近 14.9 MB PSRAM heap，再大多半会 OOM。
+// 本地 stb 补丁只给 Y 分配块/系数：峰值约 3 字节/像素
+// （Y raw_data 1 + Y coeff 2）。3 MP 约 9 MB。
 constexpr uint64_t kMaxProgressivePixels = 3u * 1024u * 1024u;
 
 struct GraySource {
@@ -165,9 +165,22 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
     pal_psram_free(data);
     return READER_ERR_NO_MEM;
   }
-  PAL_LOGI(TAG, "stb progressive decode: %dx%d, %u bytes, psram free=%u",
+  const uint64_t free_bytes = pal_psram_free_size();
+  const uint64_t needed = pixels * 3 + size + 1024u * 1024u;
+  if (needed > free_bytes) {
+    PAL_LOGW(TAG,
+             "progressive grayscale needs ~%u KB, psram free=%u KB; skipping",
+             static_cast<unsigned>(needed / 1024u),
+             static_cast<unsigned>(free_bytes / 1024u));
+    pal_psram_free(data);
+    return READER_ERR_NO_MEM;
+  }
+  PAL_LOGI(TAG,
+           "stb grayscale-only decode: %dx%d, %u bytes, need~%u KB, psram "
+           "free=%u KB",
            width, height, static_cast<unsigned>(size),
-           static_cast<unsigned>(pal_psram_free_size()));
+           static_cast<unsigned>(needed / 1024u),
+           static_cast<unsigned>(free_bytes / 1024u));
 
   // req_comp=1：只输出 Y 通道（stb 内部仍会解析全部系数）。
   uint8_t* gray =

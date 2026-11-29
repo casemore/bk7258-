@@ -1991,6 +1991,15 @@ typedef struct
    int            app14_color_transform; // Adobe APP14 tag
    int            rgb;
 
+   // ── 本地补丁：墨水屏只需要 Y 通道 ──────────────────────────────
+   // progressive JPEG 默认要给 Y/Cb/Cr 都存完整系数，2.8 MP 时峰值约
+   // 15 MB，PSRAM 不够。这里在 req_comp==1 且不是 RGB/CMYK JPEG 时只给
+   // Y 分配 raw_data/raw_coeff；Cb/Cr 的 scan 直接跳过，DC scan 里的
+   // 色度块写进 gray_scratch/gray_coeff。输出前再释放 Y 的 raw_coeff。
+   int            grayscale_only;
+   stbi_uc        gray_scratch[64];
+   short          gray_coeff[64];
+
    int scan_n, order[4];
    int restart_interval, todo;
 
@@ -2964,7 +2973,12 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
             for (i=0; i < w; ++i) {
                int ha = z->img_comp[n].ha;
                if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
-               z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
+               {
+                  stbi_uc *dst = z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8;
+                  int stride = z->img_comp[n].w2;
+                  if (z->grayscale_only && n > 0) { dst = z->gray_scratch; stride = 8; }
+                  z->idct_block_kernel(dst, stride, data);
+               }
                // every data block is an MCU, so countdown the restart interval
                if (--z->todo <= 0) {
                   if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
@@ -2992,7 +3006,12 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                         int y2 = (j*z->img_comp[n].v + y)*8;
                         int ha = z->img_comp[n].ha;
                         if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
-                        z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*y2+x2, z->img_comp[n].w2, data);
+                        {
+                           stbi_uc *dst = z->img_comp[n].data+z->img_comp[n].w2*y2+x2;
+                           int stride = z->img_comp[n].w2;
+                           if (z->grayscale_only && n > 0) { dst = z->gray_scratch; stride = 8; }
+                           z->idct_block_kernel(dst, stride, data);
+                        }
                      }
                   }
                }
@@ -3020,6 +3039,7 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
          for (j=0; j < h; ++j) {
             for (i=0; i < w; ++i) {
                short *data = z->img_comp[n].coeff + 64 * (i + j * z->img_comp[n].coeff_w);
+               if (z->grayscale_only && n > 0) data = z->gray_coeff;
                if (z->spec_start == 0) {
                   if (!stbi__jpeg_decode_block_prog_dc(z, data, &z->huff_dc[z->img_comp[n].hd], n))
                      return 0;
@@ -3051,6 +3071,7 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                         int x2 = (i*z->img_comp[n].h + x);
                         int y2 = (j*z->img_comp[n].v + y);
                         short *data = z->img_comp[n].coeff + 64 * (x2 + y2 * z->img_comp[n].coeff_w);
+                        if (z->grayscale_only && n > 0) data = z->gray_coeff;
                         if (!stbi__jpeg_decode_block_prog_dc(z, data, &z->huff_dc[z->img_comp[n].hd], n))
                            return 0;
                      }
@@ -3083,6 +3104,7 @@ static void stbi__jpeg_finish(stbi__jpeg *z)
       // dequantize and idct the data
       int i,j,n;
       for (n=0; n < z->s->img_n; ++n) {
+         if (z->grayscale_only && n > 0) continue;  // 本地补丁：不重建色度
          int w = (z->img_comp[n].x+7) >> 3;
          int h = (z->img_comp[n].y+7) >> 3;
          for (j=0; j < h; ++j) {
@@ -3334,6 +3356,18 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
       z->img_comp[i].coeff = 0;
       z->img_comp[i].raw_coeff = 0;
       z->img_comp[i].linebuf = NULL;
+      z->img_comp[i].coeff_w = z->img_comp[i].w2 / 8;
+      z->img_comp[i].coeff_h = z->img_comp[i].h2 / 8;
+
+      // 本地补丁：灰度输出时 Cb/Cr 不分配整幅块缓冲，DC 系数写 scratch。
+      if (z->grayscale_only && i > 0) {
+         z->img_comp[i].raw_data = NULL;
+         z->img_comp[i].raw_coeff = NULL;
+         z->img_comp[i].data = z->gray_scratch;
+         z->img_comp[i].coeff = z->gray_coeff;
+         continue;
+      }
+
       z->img_comp[i].raw_data = stbi__malloc_mad2(z->img_comp[i].w2, z->img_comp[i].h2, 15);
       if (z->img_comp[i].raw_data == NULL)
          return stbi__free_jpeg_components(z, i+1, stbi__err("outofmem", "Out of memory"));
@@ -3341,8 +3375,6 @@ static int stbi__process_frame_header(stbi__jpeg *z, int scan)
       z->img_comp[i].data = (stbi_uc*) (((size_t) z->img_comp[i].raw_data + 15) & ~15);
       if (z->progressive) {
          // w2, h2 are multiples of 8 (see above)
-         z->img_comp[i].coeff_w = z->img_comp[i].w2 / 8;
-         z->img_comp[i].coeff_h = z->img_comp[i].h2 / 8;
          z->img_comp[i].raw_coeff = stbi__malloc_mad3(z->img_comp[i].w2, z->img_comp[i].h2, sizeof(short), 15);
          if (z->img_comp[i].raw_coeff == NULL)
             return stbi__free_jpeg_components(z, i+1, stbi__err("outofmem", "Out of memory"));
@@ -3409,6 +3441,33 @@ static stbi_uc stbi__skip_jpeg_junk_at_end(stbi__jpeg *j)
 }
 
 // decode image to YCbCr format
+static int stbi__scan_has_y(stbi__jpeg *j)
+{
+   int i;
+   for (i=0; i < j->scan_n; ++i)
+      if (j->order[i] == 0) return 1;
+   return 0;
+}
+
+// Skip entropy-coded data of a scan we don't need (Cb/Cr for grayscale).
+// Handles FF00 stuffing and in-scan restart markers; leaves the next real
+// marker in the return value (same convention as stbi__skip_jpeg_junk_at_end).
+static stbi_uc stbi__skip_entropy_data(stbi__jpeg *j)
+{
+   while (!stbi__at_eof(j->s)) {
+      stbi_uc x = stbi__get8(j->s);
+      if (x != 0xff) continue;
+      do {
+         if (stbi__at_eof(j->s)) return STBI__MARKER_none;
+         x = stbi__get8(j->s);
+      } while (x == 0xff);
+      if (x == 0x00) continue;          // stuffed zero
+      if (STBI__RESTART(x)) continue;   // restart marker inside the scan
+      return x;                        // SOS/DHT/EOI/...
+   }
+   return STBI__MARKER_none;
+}
+
 static int stbi__decode_jpeg_image(stbi__jpeg *j)
 {
    int m;
@@ -3418,10 +3477,25 @@ static int stbi__decode_jpeg_image(stbi__jpeg *j)
    }
    j->restart_interval = 0;
    if (!stbi__decode_jpeg_header(j, STBI__SCAN_load)) return 0;
+
+   // 本地补丁：只对 YCbCr 3 分量 JPEG 启用灰度低内存模式。
+   if (j->grayscale_only) {
+      int is_rgb = j->s->img_n == 3 &&
+                   (j->rgb == 3 || (j->app14_color_transform == 0 && !j->jfif));
+      if (j->s->img_n != 3 || is_rgb) j->grayscale_only = 0;
+   }
+
    m = stbi__get_marker(j);
    while (!stbi__EOI(m)) {
       if (stbi__SOS(m)) {
          if (!stbi__process_scan_header(j)) return 0;
+         if (j->grayscale_only && !stbi__scan_has_y(j)) {
+            j->marker = stbi__skip_entropy_data(j);
+            m = stbi__get_marker(j);
+            if (STBI__RESTART(m))
+               m = stbi__get_marker(j);
+            continue;
+         }
          if (!stbi__parse_entropy_coded_data(j)) return 0;
          if (j->marker == STBI__MARKER_none ) {
          j->marker = stbi__skip_jpeg_junk_at_end(j);
@@ -3870,8 +3944,18 @@ static stbi_uc *load_jpeg_image(stbi__jpeg *z, int *out_x, int *out_y, int *comp
    // validate req_comp
    if (req_comp < 0 || req_comp > 4) return stbi__errpuc("bad req_comp", "Internal error");
 
+   // 本地补丁：灰度输出先标记；header 解析后再确认是否为 YCbCr。
+   z->grayscale_only = (req_comp == 1);
+
    // load a jpeg image from whichever source, but leave in YCbCr format
    if (!stbi__decode_jpeg_image(z)) { stbi__cleanup_jpeg(z); return NULL; }
+
+   // 本地补丁：Y 的系数只在重建时需要；输出前释放，降低峰值内存。
+   if (z->grayscale_only && z->img_comp[0].raw_coeff) {
+      STBI_FREE(z->img_comp[0].raw_coeff);
+      z->img_comp[0].raw_coeff = NULL;
+      z->img_comp[0].coeff = NULL;
+   }
 
    // determine actual number of components to generate
    n = req_comp ? req_comp : z->s->img_n >= 3 ? 3 : 1;

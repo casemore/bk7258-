@@ -109,7 +109,8 @@ python3 projects/reader/tools/flash_table.py
 其中 `test_epub_image` 用真实的 tjpgd / bmp_decoder 解码夹具里的
 baseline JPEG、BMP，以及 `progressive.jpg`（SOF2，走 stb_image 兜底），
 还覆盖 `upscale_baseline.jpg` / `upscale_progressive.jpg` 的 contain
-缩放（不能出现白行），验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
+缩放（不能出现白行），以及 `progressive_large.jpg`（1374x2048，验证
+Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
 `test_file_browser` 用假 VFS 验证 `.jpg/.jpeg/.JPG/.JPEG`（含尾随空格、
 8.3 短名和文件头嗅探）都会进入文件浏览的图片项。
 这些测试编译的是**同一份**固件源码，用来保证移植后排版、索引与图片
@@ -128,9 +129,12 @@ baseline JPEG、BMP，以及 `progressive.jpg`（SOF2，走 stb_image 兜底）�
   以及尾部空格/点；扩展名不认识时会读文件头，按 `FF D8 FF` / `BM`
   兜底识别 JPEG/BMP。
 - **progressive JPEG（SOF2）**：tjpgd 返回 `JDR_FMT3` 后自动切到
-  stb_image（JPEG-only，`req_comp=1` 只解 Y 通道，内存走 PSRAM），
-  再交给 `render_gray16`。上限约 **3 MP**；更大的图会打印
-  `progressive JPEG too large` 并显示错误页。AP FLASH 增量约 20 KB。
+  stb_image（JPEG-only）。本地补丁在 `req_comp=1` 时**只给 Y 分配块和
+  系数**，跳过 Cb/Cr 的 AC scan，输出前释放 Y 系数；实测 1374x2048
+  （2.8 MP）峰值约 **8.1 MiB**。上限约 **3 MP**；更大的图会打印
+  `progressive JPEG too large`，PSRAM 不够时打印
+  `progressive grayscale needs ... psram free=...; skipping`。
+  AP FLASH 增量约 20 KB。
 
 - 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
   默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
@@ -145,7 +149,7 @@ baseline JPEG、BMP，以及 `progressive.jpg`（SOF2，走 stb_image 兜底）�
 - **每次打开图片都会在串口打印解码器和处理分辨率**，例如：
   ```text
   JPEG soft=tjpgd 640x480 -> idct 1/1 640x480, crop x[0,640) y[0,480) -> 480x360 @(0,220)
-  JPEG soft=stb 1080x1600 progressive -> fit 480x711 @(0,44), page 480x800
+  JPEG soft=stb 1374x2048 progressive -> fit 480x715 @(0,42), page 480x800
   BMP soft=bmp 300x400 24bpp -> page 480x800
   ```
   当前**没有启用硬件 JPEG 解码**，全部是软件解码：baseline 是
@@ -392,10 +396,10 @@ r  重新扫描 SD 目录
 
 | 区域 | 大小 | 已用 | 占比 |
 | --- | --- | --- | --- |
-| AP FLASH（链接区） | 1088 KB（0x110000） | 1 001 652 B（约 978 KB） | **89.91%** |
+| AP FLASH（链接区） | 1088 KB（0x110000） | 1 002 312 B（约 979 KB） | **89.97%** |
 | AP RAM | 336 KB（0x54000） | 152 604 B | 44.35% |
 | AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
 
-AP FLASH 只剩约 **110 KB**。继续加功能要盯住 `primary_ap_app`（分区 1156 KB）
+AP FLASH 只剩约 **109 KB**。继续加功能要盯住 `primary_ap_app`（分区 1156 KB）
 的余量；图片页的 `frame16`（384 KB）和解码暂存是运行时从 PSRAM/SRAM 分配的，
 不占静态 RAM。

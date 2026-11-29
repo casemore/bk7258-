@@ -5,6 +5,11 @@
 // 再由 image_dither 的 render_gray16 缩放/抖动到 frame16。
 //
 // 只编 JPEG、不用 stdio；所有大块内存走 PSRAM。AP FLASH 增量约 10 KB。
+//
+// 注意：stb_image.h 里有本地补丁（搜索“本地补丁”）。默认 stb 会为
+// Y/Cb/Cr 三分量都保存完整 progressive 系数，2.8 MP 图峰值约 15 MB，
+// 超过 PSRAM 可用量。补丁在 req_comp==1 时只给 Y 分配块/系数，跳过
+// Cb/Cr 的 AC scan，输出前释放 Y 系数；实测 1374x2048 峰值约 8.1 MiB。
 
 #include <cstddef>
 #include <cstring>
