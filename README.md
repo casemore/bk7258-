@@ -1,0 +1,371 @@
+# READER —— BK7258 墨水屏阅读器（TXT / EPUB）
+
+> 移植自 `/home/mixpaff/READER`（ESP32-S3 / ESP-IDF 6.0.2）
+>
+> 本项目是 **Armino AVDK SMP v3.0.1** 工程，不是 ESP-IDF 工程。
+>
+> 已支持 TXT 阅读、EPUB 阅读（含内嵌 JPEG/BMP 插图）以及独立 BMP/JPEG 图片查看。
+
+## 与 ESP32-S3 版本的差异
+
+| 项目 | ESP32-S3 原版 | BK7258 本版 |
+| --- | --- | --- |
+| MCU | ESP32-S3 双核 | BK7258（CP: Cortex-M33 ×1，AP: Cortex-M33 ×2 SMP） |
+| 构建 | ESP-IDF / CMake | Armino `make bk7258 PROJECT=reader` |
+| 存储 | 1-bit SDMMC | 4 线 SDIO（GPIO14~19）+ GDMA，40 MHz |
+| 文件系统 | esp_vfs + FatFS | bk_vfs + FatFS（`FF_LFN_UNICODE=0`，注意中文名） |
+| 输入 | 3 个物理按键 | **电容触摸屏（无按键）** |
+| 休眠 | deep sleep + 按键唤醒 | **已移除**（无唤醒源，只有物理断电开关） |
+| 键值存储 | NVS | EasyFlash V4 / FlashDB KV |
+| 墨水屏驱动 | esp spi_master | bk_spi（大帧必须走 DMA，见下） |
+
+## 目录结构
+
+```text
+projects/reader/
+├── CMakeLists.txt / Makefile / pj_config.mk
+├── README.md
+├── ap/
+│   ├── ap_main.c              # C 入口：bk_init() + A0 自检
+│   ├── CMakeLists.txt
+│   ├── board_pins.h           # ★ 唯一引脚来源（引脚未定前全为 -1）
+│   ├── pal/                   # 平台抽象层（唯一允许调用 SDK 的地方）
+│   │   ├── pal_err.[ch]       # 错误码
+│   │   ├── pal_log.h          # 日志
+│   │   ├── pal_time.[ch]      # 时间/延时
+│   │   ├── pal_mem.[ch]       # PSRAM / SRAM 分配 + 回收钩子
+│   │   └── pal_rtos.[ch]      # 任务/队列/信号量/互斥量
+│   ├── reader/                # ★ 平台无关阅读内核
+│   │   ├── txt_reader.*       # TXT 分页/索引/阅读会话
+│   │   ├── text_codec.* / text_layout.* / chapter_detector.*
+│   │   ├── reader_index.*     # .ridx 索引格式
+│   │   ├── reader_font.* / font_settings.* / ui_renderer.*
+│   │   ├── menu.* / file_browser.* / display_settings.*
+│   │   ├── image_scale.* / image_frame16.* / image_dither.*
+│   │   ├── bmp_decoder.*      # 独立 BMP 解码（1/2/24-bit）
+│   │   ├── epub/              # ZIP/deflate、XHTML→文本、缓存、插图（JPEG/BMP）
+│   │   ├── third_party/       # tjpgd（JPEG 软解）、miniz（只编 tinfl）
+│   │   ├── touch/             # 驱动封装 + 手势 + 命中测试
+│   │   ├── wifi_*.cpp         # SoftAP + HTTP 传书
+│   │   └── reader_sdcard.[ch] # SD 挂载与目录枚举
+│   └── config/bk7258_ap/
+│       ├── config             # Kconfig 覆盖
+│       └── usr_gpio_cfg.h     # 开机 GPIO 复用表
+├── cp/                        # CP 侧（沿用 epd_jpeg_test）
+├── partitions/bk7258/
+│   ├── auto_partitions.csv
+│   └── ram_regions.csv
+├── tests/                     # 宿主单元测试
+└── tools/flash_table.py
+```
+
+## 编译
+
+```bash
+cd /home/mixpaff/文档/bk_avdk_smp-release-v3.0.1
+export PATH=/opt/gcc-arm-none-eabi-10.3-2021.10/bin:$PATH
+export TOOLCHAIN_DIR=/opt/gcc-arm-none-eabi-10.3-2021.10
+make bk7258 PROJECT=reader
+```
+
+> 本机 Docker 不可用，因此不走 `dbuild.sh`。
+
+产物：
+
+```text
+build/bk7258/reader/package/all-app.bin     # 整片烧录 @ 0x00000000
+build/bk7258/reader/package/app_pack.rbl    # OTA 包
+build/bk7258/reader/package/tmp/app1.bin    # 单烧 AP @ 0x00165000
+```
+
+烧录前校验分区：
+
+```bash
+python3 projects/reader/tools/flash_table.py
+```
+
+> 必须整片烧 `all-app.bin`（0x0）。只烧 AP 会跑旧的 CP 固件。
+> SDK 不自带烧录器，需 Beken 官方 **BKFIL** 或 **bk_loader**。
+
+## 串口
+
+`CONFIG_UART_PRINT_PORT=1` → **UART1，115200 8N1**，引脚 TXD=GPIO0 / RXD=GPIO1。
+
+## 宿主单元测试
+
+```bash
+./projects/reader/tests/run_host_tests.sh
+```
+
+当前 **19 项全绿**（`run_host_tests.sh` 的 `passed: 19`）：
+
+- 基础内核：text_codec / chapter_detector / dirty_rect / text_layout /
+  reader_index / index_pipeline / gesture / image_pipeline / wifi_http；
+- EPUB 提取：epub_xml / epub_marker / epub_zip / epub_meta / epub_html /
+  epub_layout / epub_cache / epub_fixtures / **epub_image**；
+- pytest（Python 原型）。
+
+其中 `test_epub_image` 用真实的 tjpgd 和 bmp_decoder 解码夹具里的
+JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里。
+这些测试编译的是**同一份**固件源码，用来保证移植后排版、索引与图片
+行为不变。
+
+## 图片显示（BMP / JPEG）
+
+| 来源 | 支持情况 | 解码通路 |
+| --- | --- | --- |
+| 文件浏览里的 `.bmp` | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → 1bpp / 2bpp / `frame16` → 墨水屏 |
+| 文件浏览里的 `.jpg/.jpeg` | ✅ baseline JPEG | tjpgd 流式解码 → `image_scale` → `dither16` → `frame16` |
+| EPUB 内嵌 JPEG（`.jpg/.jpeg`） | ✅ baseline JPEG | tjpgd 流式解码 → `image_scale` → `dither16` → `frame16` |
+| EPUB 内嵌 BMP | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → `frame16`（1/2-bit 展开） |
+
+- 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
+  默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
+  `epd_display_gray16()`（校准矩阵，很慢，照片质量优先）。
+- 几何：`compute_cover()` 居中裁剪到页面；JPEG 优先选 1/1~1/8 的 IDCT
+  缩放，再按目标行做 box 平均。
+- 抖动：Floyd–Steinberg / Atkinson 可选；gamma 可在设置里 1.0~3.0 循环。
+- 独立图片查看器会在文件浏览条目里找 `.bmp / .jpg / .jpeg`：
+  上滑/下滑切换下一张/上一张，右滑、长按或点左上角返回文件列表。
+- WiFi 上传白名单是 `.txt / .bmp / .jpg / .jpeg / .epub`；Web 上传页的
+  文件选择器、拖放校验和固件端 `upload_extension_allowed()` 已同步。
+
+## ★ 移植时必须知道的坑
+
+### 1. 墨水屏实际走 SPI1；SPI0 的映射表有 SDK 缺陷
+
+**本工程定案：SPI1，GPIO2=SCK / 3=CSN / 4=MOSI**（`spi_ll.h:41-44`、
+`gpio_map.h:30-32` 第一功能逐一吻合），`SPI_SET_PIN(1)` 用 `gpio_dev_map()`
+逐个绑定，不经过下面那张有问题的表。
+
+> ⚠️ **本节旧版写错了**：曾写「SPI0 组 B：GPIO44=SCK / GPIO45=CSN，墨水屏用这组」。
+> 那是从`gpio_driver.h`的枚举注释抄来的，**照那个配会踩 SDK 缺陷**。
+
+#### SDK 缺陷：`GPIO_SPI0_MAP_TABLE` 第二行 CSN / SCK 互换
+
+`ap/middleware/soc/bk7258_ap/soc/gpio_map.h:260-264`：
+
+```c
+{BIT(14)|BIT(15)|BIT64(16)|BIT64(17),     {SPI0_SCK, SPI0_CSN, SPI0_MOSI, SPI0_MISO}}, /* ✅ */\
+{BIT64(44)|BIT64(45)|BIT64(46)|BIT64(47), {SPI0_CSN, SPI0_SCK, SPI0_MOSI, SPI0_MISO}}, /* ❌ 44/45 反了 */\
+```
+
+判定依据：`gpio_map.h:72-75` 引脚功能表里 GPIO44=`SPI0_SCK`、GPIO45=`SPI0_CSN`；
+而 I2C1 那张表（`:246-250`）两行顺序一致，说明 SPI0 这行破坏了约定。
+
+`gpio_hal_devs_map()` 按下标绑定 → `mode=1` 时 **GPIO44 变 CSN、GPIO45 变 SCK**，
+屏拿到「CS 脚有时钟、SCK 脚有片选」，SPI 完全不通。且只在 `CONFIG_SYSTEM_CTRL`
+为假时才走 `gpio_spi_sel()`（`spi_driver.c:191-193`），于是出现两套映射来源、一套是错的。
+
+**要用 SPI0 就别依赖这张表** —— 在 `usr_gpio_cfg.h` 里按引脚功能表直接写
+`GPIO_DEV_SPI0_SCK/CSN/MOSI/MISO`，或用 `bk_gpio_dev_map()` 手工绑定。
+
+### 2. `bk_spi_write_bytes` 单次最多 4095 字节
+
+`spi_struct.h:73` 的 `tx_trans_len` 只有 **12 bit（0xFFF）**。超长数据会被
+**静默截断**，而且传 **4096 会被掩成 0**（一个字节都不发）。
+一整帧墨水屏数据是 48000 字节，必须走 `bk_spi_dma_write_bytes()`
+（内部按 `SPI_MAX_LENGTH=0x10000` 分块）；驱动里 FIFO 路径的分块上限取 2048。
+
+### 2.1 墨水屏驱动要点（`ap/reader/epd_driver.c`）
+
+目标屏 GDEQ0426T82-T01C 是 **SSD1677**，原生 800x480，产品按竖屏 480x800 使用。
+板厂例程（Arduino 软 SPI）已经逐条移植，只把底层换成 BK7258 的 SPI1 + DMA。
+
+**① 必须转置**：逻辑帧是 480x800 竖屏（1bpp，MSB 在左，1=白），
+控制器 RAM 却是 `RAM-X = 逻辑 y（0..799，8 像素/字节）`、
+`RAM-Y = 逻辑 x（0..479，100 字节/行）`。所以 `epd_build_ram()` 做 8x8 转置，
+不能把帧缓冲直接发给 0x24。该映射已用板厂 `gImage_basemapT` 反向解码验证：
+转置后得到一张完整、正立的 480x800 图片。
+
+**② LUT 必须写**：`0x22=0xC7` 只使用寄存器里已有的波形，不写 `0x32` 就没有正确波形。
+6 组板厂 LUT（`WS_0_5` … `WS_80_127`）已按温度分档原样内置。
+本板 EPD 没有 MISO 回读，读不到屏内温度计，默认按 25°C 选 `WS_20_80`；
+板上有温度传感器时调用 `epd_set_temperature_c()` 覆盖。
+
+**③ 三种刷新**：
+
+| 模式 | 触发 | 用途 |
+| --- | --- | --- |
+| `EPD_REFRESH_FULL` | 写 LUT + `0x22=0xC7` | 首次上屏、清残影 |
+| `EPD_REFRESH_FAST` | `WS_80_127` + `0x22=0xC7` | 翻页 |
+| `EPD_REFRESH_PARTIAL` | `0x22=0xFF`（OTP 波形） | 菜单/设置等小改动 |
+
+局部刷新依赖 `0x26`（旧画面）作为基线。驱动在每次整屏刷新结束后会把同一帧
+补写进 `0x26`；每次局部刷新结束后再写一次，保证下一次比较的基线是“当前屏”。
+没有基线时 `epd_display(PARTIAL)` 自动退化为 FAST。
+应用层在 `app.cpp::present_frame()` 里连续 8 次非 FULL 后强制一次 FULL。
+触摸“点第 N 行”是靠注入 N-1 次 Down 事件实现的，`tap_*` 函数用
+`begin_present_batch()` 把这些中间渲染压住，只上屏最后一次（否则点第 5 行要刷 5 次）。
+同一波形连续刷新不会重复跑初始化（`EPD_HW_Init_Fast` 的 `0x22=0x91`
+会刷一次屏，板厂只在首次切快速模式时做）。
+
+> 本屏规格是 **1-bit 黑白**，但驱动已实现 4 级 / 16 级灰度图片波形：
+> `epd_display_image_gray4(frame16)`（擦白 + 4 个灰阶桶，5 次激活）用于
+> 图片页，`epd_display_gray16(frame16)`（校准矩阵，多次激活，很慢）用于
+> “照片质量”设置；阅读页的 2bpp 抗锯齿走 `epd_display_gray4(frame2bpp)`。
+> 灰度可辨性与残影仍需实机调 LUT（见 `PLAN_EPUB.md` 的 P3）。
+
+**④ BUSY 等待要留 20ms 让屏先拉高**：硬件 SPI 发 `0x20` 只要几微秒，
+立刻读 BUSY 会读到低电平而提前返回。板厂是软 SPI、发完命令时 BUSY 已经起来了，
+所以他们的例程里没有这个等待。
+
+### 3. C++ 标准被 SDK 钉在 gnu++11
+
+`tools/build_tools/cmake/build.cmake:140` 全局追加 `-std=gnu++11`，且它排在后面
+（后出现的 `-std` 生效）。本工程在 `ap/CMakeLists.txt` 里用
+`target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>)`
+覆盖成功。
+
+⚠️ **不要**用 `component_compile_options(${COMPONENT_LIB} ...)`：它会把
+`${COMPONENT_LIB}` 当作普通编译选项塞进全局标记串，产生
+`arm-none-eabi-g++: error: __armino_ap: No such file or directory`。
+
+### 4. 没有 `xTaskCreatePinnedToCore`
+
+BK7258 用 `rtos_core0_create_thread()` / `rtos_core1_create_thread()`，
+已在 `pal_rtos.c` 里封装成 `pal_task_create_on_core(core, ...)`，语义与 ESP 一致。
+
+### 5. FatFS 不启用 Unicode LFN
+
+`ap/components/fatfs/ffconf.h`：`FF_USE_LFN=3`、`FF_MAX_LFN=255`，但
+**`FF_LFN_UNICODE=0`**（OEM 代码页，不是 UTF-8）。中文文件名能否正确显示
+必须在真机上验证。若乱码，方案有两种：
+
+- 改 `ffconf.h` 为 `FF_LFN_UNICODE=1`（需重编 FatFS，影响面大）；
+- 在文件浏览层做 OEM(GBK) → UTF-8 转换（SDK 自带 `cc936.c`）。
+
+### 6. 触摸驱动默认抢 GPIO6 / GPIO9 / GPIO38
+
+`middleware/driver/tp/tp_driver.c:44-57` 里 `TP_POWER_CTRL_GPIO_ID`、
+`TP_RST_GPIO_ID`、`TP_INT_GPIO_ID` 是**宏默认值**，不是 Kconfig。
+必须用 `-D` 或板级头文件覆盖。I2C 固定用 `I2C1`。
+
+SDK 已支持 GT911 / GT1151 / FT6336 / HY4633 / CST816D，可自动探测。
+
+### 7. PSRAM 布局
+
+`ram_regions.csv` 已按 **16 MB** 精确对齐（合计 0x1000000）：
+通用 `AP_PSRAM_HEAP` 约 **14.93 MB**（0xEEE000），ENCODE/DISPLAY slab 各缩到
+256 KB，CP heap 128 KB（本工程不用硬件 JPEG 和显示服务）。
+改任何一行的**大小**都必须重算总和。
+
+## 休眠：刻意移除
+
+本设备**没有物理按键、没有 RTC 唤醒源**，只有物理断电开关。
+进入 deep sleep 后无法用触摸唤醒 —— 触摸芯片本身也没电了 —— 设备会"变砖"。
+
+因此：
+
+- 不配置任何 wakeup source；
+- 不调用 `bk_pm_ap_sleep_mode_set(PM_MODE_DEEP_SLEEP)`；
+- 不做 light sleep / low-voltage sleep。
+
+功耗策略改为：墨水屏零功耗保持画面 + 空闲时 CPU 投票降到 120 MHz，
+阅读/索引/刷新时投到 480 MHz。
+
+**副作用**：直接拔电可能丢失最后一次翻页后的进度。
+保存策略保留：翻页后 10 秒防抖保存 + 每 20 页强制保存 + 退出阅读立即保存。
+
+## GPIO 配置方法
+
+1. 改 `ap/board_pins.h`（所有 `PIN_*` 宏）；
+2. 改 `ap/config/bk7258_ap/usr_gpio_cfg.h` 里对应的 `GPIO_DEFAULT_DEV_CONFIG` 表项；
+3. 触摸的 RST/INT 还要改 `CMakeLists.txt` 里的 `-D TP_RST_GPIO_ID / TP_INT_GPIO_ID`
+   （SDK 是宏默认值 GPIO9/GPIO6，不是 Kconfig）。
+
+第 2 步不能省：BK7258 的引脚复用由开机时的 `gpio_hal_default_map_init()` 套用这张表，
+而 Kconfig 里的 `PIN_SDIO_GROUP_*` 在 bk7258_ap 上**完全无效**
+（`gpio_map.h:191` 判断的 `CONFIG_PIN_SDIO_GROUP_0` 全 SDK 没有定义）。
+
+### 引脚定案表
+
+| 功能 | GPIO | 复用 | 备注 |
+| --- | --- | --- | --- |
+| EPD SCK | 2 | SPI1_SCK | 第一功能 |
+| EPD CS | 3 | SPI1_CSN | 第一功能 |
+| EPD MOSI | 4 | SPI1_MOSI | 第一功能 |
+| EPD BUSY | 20 | GPIO | 输入，高=忙 |
+| EPD RST | 21 | GPIO | 输出，低有效复位 |
+| EPD DC | 22 | GPIO | 输出，低=命令 |
+| TP SCL | 42 | I2C1_SCL | 第一功能 |
+| TP SDA | 43 | I2C1_SDA | 第一功能 |
+| TP INT | 41 | GPIO | 输入，下降沿 |
+| TP RST | 40 | GPIO | 输出，低有效 |
+| SDIO CLK/CMD/D0~D3 | 14~19 | SDIO_HOST | 4 线 |
+| SD_DET | 5 | 让给 SPI1_MISO | SD 插入检测未启用 |
+
+## 当前进度
+
+- [x] **A0** 工程骨架、SD 挂载、目录枚举、编译与分区校验
+- [x] **A1** PAL 抽象层 + 平台无关内核迁移 + 宿主单测
+- [x] **A3** UI 层：`ui_renderer` / `reader_font` / `menu` / `file_browser` /
+      `display_settings` / `font_settings` / `recent_files`；**休眠已删除**（菜单 5 项）
+- [x] **A4** `txt_reader` 移植：fd I/O、双核索引流水线、章节扫描、`.ridx` 持久化；
+      键值存储改用 EasyFlash；**阅读页/跳转菜单已接入状态机**
+- [x] **A5** 触摸：驱动封装 + 手势识别 + 命中测试；FT6336U 已接入、编译通过
+- [x] **A2** 墨水屏驱动：SSD1677 初始化 / 温补 LUT / 整屏 / 快速 / 局部刷新，
+      SPI1 + DMA，已接入 `app.cpp::present_frame()`（映射已用板厂位图验证，待实机）
+- [x] **A6a** 独立 BMP 图片查看：1/2/24-bit；24-bit 抖动为 16 级灰度，
+      文件浏览可识别 `.bmp`，图片查看器支持上/下滑切换上一张/下一张
+- [x] **A6b** EPUB 内嵌 JPEG / BMP 插图：tjpgd 流式解码（1/1~1/8 IDCT 缩放）与
+      `bmp_decoder`，行内 box 缩放 + 抖动写入 480x800 `frame16`，
+      再走 `epd_display_image_gray4()`（详见 `PLAN_EPUB.md` P1）
+- [x] **A6c** 独立 `.jpg/.jpeg` 文件查看：文件浏览识别 JPEG，图片查看器走
+      tjpgd 流式解码 → `frame16` → 灰度波形；WiFi 上传白名单同步放行
+- [x] **EPUB**：ZIP/deflate（tinfl）、XHTML→文本与标记行、`.reader_cache`
+      持久化、插图抽取与显示（详见 `PLAN_EPUB.md` P0/P1）
+- [ ] 实机联调（触摸坐标标定、UI 手感微调、灰度波形调参）
+
+## 交互设计（触摸）
+
+| 界面 | 手势 | 动作 |
+| --- | --- | --- |
+| 任意 | 点左上角顶栏 | 返回上一层 |
+| 主菜单 | 点击菜单行 | 直接进入该项 |
+| 文件浏览 | 点击列表行 | 打开文件 / 进入目录 |
+| 阅读页 | 上下滑 / 左右滑 | 翻页（上滑=下一页） |
+| 阅读页 | 点击正文 | 快速刷新清残影 |
+| 阅读页 | 点击顶部/底部条 | 打开跳转菜单 |
+| 阅读页 | 右滑 / 长按 | 返回文件列表 |
+| 图片查看（BMP/JPEG） | 上滑 / 下滑 | 下一张 / 上一张图片 |
+| 图片查看（BMP/JPEG） | 右滑 / 长按 / 点左上角 | 返回文件列表 |
+| 跳转菜单 | 点击章节行 | 跳到该章节 |
+| 设置 | 点击行 | 切换该项 |
+
+手势阈值在 `ap/reader/config.h`：
+
+```c
+#define TOUCH_TAP_MAX_MS        300   // 点击时长上限
+#define TOUCH_TAP_MAX_MOVE_PX   24    // 点击允许位移
+#define TOUCH_DOUBLE_TAP_MS     300   // 双击窗口
+#define TOUCH_LONGPRESS_MS      700   // 长按阈值
+#define TOUCH_SWIPE_MIN_PX      60    // 判为滑动的最小位移
+#define TOUCH_SWIPE_MAX_MS      600   // 滑动时长上限
+```
+
+### 串口 CLI 仍保留（调试后门）
+
+触摸驱动起不来时会自动回退到 CLI，也可以随时手动验证界面：
+
+```text
+n  下一页 / 下一项        p  上一页 / 上一项
+o  确认                  b  返回（长按确认）
+d  双击                  s  打印当前状态
+r  重新扫描 SD 目录
+```
+
+旧写法 `reader up|down|ok|back|double|state|dir` 仍可用（脚本兼容）。
+## 资源占用（A6a / A6b / A6c 完成时实测）
+
+`make bk7258 PROJECT=reader` 成功后 `build_summary.txt`：
+
+| 区域 | 大小 | 已用 | 占比 |
+| --- | --- | --- | --- |
+| AP FLASH（链接区） | 1088 KB（0x110000） | 979 848 B（约 957 KB） | **87.95%** |
+| AP RAM | 336 KB（0x54000） | 152 596 B | 44.35% |
+| AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
+
+AP FLASH 只剩约 **131 KB**。继续加功能要盯住 `primary_ap_app`（分区 1156 KB）
+的余量；图片页的 `frame16`（384 KB）和解码暂存是运行时从 PSRAM/SRAM 分配的，
+不占静态 RAM。

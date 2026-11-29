@@ -1,0 +1,1150 @@
+// READER 应用核心
+//
+// 移植自 /home/mixpaff/READER/main/app_main.cpp。
+//
+// 本阶段的职责（A3）：
+//   * 初始化字体/显示设置
+//   * 挂载 SD 卡
+//   * 把主菜单 / 文件浏览 / 关于 三个界面渲染进 1bpp 帧缓冲
+//   * 用串口 CLI 注入输入事件驱动状态机（触摸在 A5 接入）
+//
+// 尚未接入：墨水屏驱动（A2）、阅读页正文与索引（A4）。
+// 渲染结果目前只做校验和打印，等 A2 完成后直接送屏。
+
+#include "app.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "bk_private/bk_init.h"
+#include "pal/pal_err.h"
+#include "pal/pal_file.h"
+#include "pal/pal_log.h"
+#include "pal/pal_mem.h"
+#include "pal/pal_rtos.h"
+#include "pal/pal_time.h"
+
+#include "bmp_decoder.h"
+#include "config.h"
+#include "display_settings.h"
+#include "epub/epub_cache.h"
+#include "epub/epub_image.h"
+#include "epub/epub_marker.h"
+#include "epub/epub_meta.h"
+#include "file_browser.h"
+#include "font_settings.h"
+#include "menu.h"
+#include "reading_session.h"
+#include "reader_font.h"
+#include "reader_sdcard.h"
+#include "reader_ui_bridge.h"
+#include "ui_renderer.h"
+#include "wifi_file_service.h"
+#include "touch/gesture.h"
+#include "touch/hit_test.h"
+#include "touch/touch_driver.h"
+#include "touch_probe.h"
+#include "epd_driver.h"
+
+#define TAG "reader.app"
+
+namespace {
+
+reader::ui::StateMachine g_ui;
+reader::reading::Session g_session;
+
+/* 阅读页灰度帧：480x800 / 4 = 96000 字节（2bpp，0=黑 3=白），
+ * 懒分配到 PSRAM。字体加载失败时由回收钩子释放，之后按需重建。 */
+uint8_t* g_gray_frame = nullptr;
+
+/* 图片查看器当前显示的文件，避免每次按键都重解码同一张图。 */
+std::string g_image_path;
+
+/* 灰度/单色两套“已上屏”记录。只有一种模式有效：另一种上屏后前一套
+ * 记录作废，否则内容没变会被误判成可以跳过刷新。 */
+bool g_gray_presented = false;
+uint32_t g_gray_presented_hash = 0;
+
+reader_err_t ensure_gray_frame() {
+  if (g_gray_frame != nullptr) return READER_OK;
+  g_gray_frame = static_cast<uint8_t*>(pal_psram_malloc(EPD_GRAY_BYTES));
+  if (g_gray_frame == nullptr) {
+    PAL_LOGE(TAG, "cannot allocate %u-byte reader gray frame",
+             static_cast<unsigned>(EPD_GRAY_BYTES));
+    return READER_ERR_NO_MEM;
+  }
+  return READER_OK;
+}
+
+void release_gray_frame() {
+  if (g_gray_frame != nullptr) {
+    pal_psram_free(g_gray_frame);
+    g_gray_frame = nullptr;
+    PAL_LOGI(TAG, "released reader gray frame to reclaim PSRAM");
+  }
+  g_gray_presented = false;
+}
+
+/* 可安全回收的大块：灰度帧和驱动 gray shadow 都能按需重建。
+ * 只给字体 PSRAM 分配失败时使用；不碰阅读会话/索引。 */
+void reclaim_gray_buffers() {
+  release_gray_frame();
+  epd_release_gray_shadow();
+}
+
+uint32_t gray_frame_checksum() {
+  uint32_t hash = 2166136261u;
+  if (g_gray_frame == nullptr) return hash;
+  for (size_t i = 0; i < EPD_GRAY_BYTES; ++i) {
+    hash ^= g_gray_frame[i];
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+/* 字体切换前释放阅读器工作集（索引 deque、章节目录、当前页缓存）。
+ * 只由用户主动切字体触发：这时候停在设置页，关掉阅读会话是安全的。
+ * 不能在 discover_sd_fonts() 的通用回收钩子里做——索引构建过程中也会
+ * 调用它，关掉阅读器会把正在使用的文件和索引抽走。 */
+void release_reader_working_set() {
+  if (g_session.is_open()) {
+    PAL_LOGI(TAG, "release reader working set before font switch");
+    g_session.close();
+  }
+  reclaim_gray_buffers();
+}
+
+/* UI 就绪标志：reader_app_start() 渲染完首屏后才置位。
+ * 输入可能来自触摸任务或 IPC 线程（CP 串口转发的 reader 命令），
+ * 启动期间必须挡住，否则会和首屏刷新并发操作 g_ui / EPD。 */
+bool g_ui_ready = false;
+
+/* 1bpp 帧缓冲：480x800 / 8 = 48000 字节。放静态区，避免 PSRAM 碎片影响。
+ * ESP 版用 std::array，这里保留同样的写法。 */
+uint8_t g_frame[EPD_BUFFER_SIZE];
+
+reader::ui::Frame frame_view() {
+  return reader::ui::Frame{g_frame, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 8};
+}
+
+uint32_t frame_checksum() {
+  /* FNV-1a：只用于日志确认"画面确实变了" */
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < sizeof(g_frame); ++i) {
+    hash ^= g_frame[i];
+    hash *= 16777619u;
+  }
+  return hash;
+}
+
+/* ── 上屏策略 ──────────────────────────────────────────────────
+ *
+ * 墨水屏的三种波形见 epd_driver.h：
+ *   FULL     温度曲线整屏刷新，最慢但最干净；
+ *   FAST     80~127 曲线整屏刷新；
+ *   PARTIAL  局刷，最快且不闪。
+ *
+ * 策略：上电首屏只刷这一次 FAST（同时把 0x24/0x26 写成同一幅图，
+ * 给后续局刷留下基线），之后换界面 / 翻页 / 改设置一律 PARTIAL，
+ * 不再自动插入 FULL。残影由用户在阅读界面显式触发一次 FAST 清理
+ * （见 apply_pending_actions）。帧内容没变时跳过刷新（比如在页边界
+ * 上继续翻页）。
+ */
+/* 首屏用 FAST：epd_init() 不再清屏/预刷，开机只靠这一次快刷上电点亮。 */
+epd_refresh_mode_t g_next_refresh = EPD_REFRESH_FAST;
+uint32_t g_presented_hash = 0;
+bool g_presented = false;
+
+/* 触摸“点第 N 行”目前是靠连续注入 Down 事件实现的（见 tap_* 函数）。
+ * 每注入一次都会重绘并上屏；墨水屏一次局部刷新要几百毫秒，点第 5 行
+ * 就会连刷 5 次。批处理期间只渲染不上屏，最后的 Confirm 事件负责上屏。 */
+int g_present_batch_depth = 0;
+
+void begin_present_batch() { ++g_present_batch_depth; }
+void end_present_batch() {
+  if (g_present_batch_depth > 0) --g_present_batch_depth;
+}
+
+void present_frame() {
+  if (!epd_is_ready()) return;
+  if (g_present_batch_depth > 0) return;
+
+  const uint32_t hash = frame_checksum();
+  epd_refresh_mode_t mode = g_next_refresh;
+  g_next_refresh = EPD_REFRESH_PARTIAL;  /* 后续界面小改动默认走局部刷新 */
+
+  /* 内容没变就跳过——但只对局刷成立：FAST 是用户显式清残影，即使画面
+   * 一个像素都没变也必须真的刷一次，否则残影清不掉。 */
+  if (g_presented && hash == g_presented_hash && mode == EPD_REFRESH_PARTIAL) {
+    PAL_LOGI(TAG, "frame unchanged; skipping EPD refresh");
+    return;
+  }
+
+  /* 基线由开机首屏的 FAST 建立（0x24/0x26 写同一幅图），之后的局刷
+   * 都基于它。灰度刷新会破坏单色基线，之后第一次 PARTIAL 由驱动自动
+   * 升级成 FAST（多一次整屏波形，不闪第二遍）。 */
+  const int ret = epd_display(g_frame, mode);
+  if (ret != 0) {
+    PAL_LOGE(TAG, "epd_display(mode=%d) failed: %d", static_cast<int>(mode), ret);
+    return;
+  }
+
+  g_presented = true;
+  g_presented_hash = hash;
+  g_gray_presented = false;  /* 灰度帧已不在屏上 */
+}
+
+/* 灰度上屏。cleanup=true 强制走整屏 combined 波形（显式清残影）；
+ * 否则先求脏矩形，小改动走窗口波形，大改动自动退化为整屏。 */
+void present_gray(bool cleanup) {
+  if (!epd_is_ready() || g_gray_frame == nullptr) return;
+  if (g_present_batch_depth > 0) return;
+
+  if (g_next_refresh == EPD_REFRESH_FAST) cleanup = true;
+  g_next_refresh = EPD_REFRESH_PARTIAL;
+
+  const uint32_t hash = gray_frame_checksum();
+  if (!cleanup && g_gray_presented && hash == g_gray_presented_hash) {
+    PAL_LOGI(TAG, "gray frame unchanged; skipping EPD refresh");
+    return;
+  }
+
+  const int ret = cleanup ? epd_display_gray4(g_gray_frame)
+                          : epd_display_gray4_partial(g_gray_frame);
+  if (ret != 0) {
+    PAL_LOGE(TAG, "epd gray refresh failed: %d", ret);
+    return;
+  }
+  g_gray_presented = true;
+  g_gray_presented_hash = hash;
+  g_presented = false;  /* 单色基线已失效，下一次单色刷新由驱动升级为 FAST */
+}
+
+/* ── EPUB 缓存 / 插图 ─────────────────────────────────────────
+ *
+ * 打开 .epub 时把正文和插图解到 SD 的 .reader_cache 里，之后按普通文本
+ * 阅读；图片页单独走 16 级灰度帧，直接 epd_display_image_gray4()。
+ * frame16 384 KB 常驻 PSRAM：翻回上一张图不用重新解码，也不参与字体
+ * 回收（回收钩子只清 2bpp 灰度帧和驱动 shadow）。
+ */
+uint8_t* g_frame16 = nullptr;
+std::string g_epub_path;
+reader::epub::CachePaths g_epub_cache;
+reader::epub::CacheMeta g_epub_meta;
+bool g_epub_meta_valid = false;
+uint32_t g_epub_image_shown = 0xffffffffu;
+std::string g_epub_error;
+
+reader_err_t ensure_frame16() {
+  if (g_frame16 != nullptr) return READER_OK;
+  g_frame16 = static_cast<uint8_t*>(pal_psram_malloc(EPD_GRAY16_BYTES));
+  if (g_frame16 == nullptr) {
+    PAL_LOGE(TAG, "cannot allocate %u-byte image frame16",
+             static_cast<unsigned>(EPD_GRAY16_BYTES));
+    return READER_ERR_NO_MEM;
+  }
+  PAL_LOGI(TAG, "image frame16 allocated: %u bytes",
+           static_cast<unsigned>(EPD_GRAY16_BYTES));
+  return READER_OK;
+}
+
+bool load_epub_meta() {
+  if (g_epub_meta_valid) return true;
+  pal_stat_t info{};
+  if (pal_file_stat(g_epub_cache.meta.c_str(), &info) != READER_OK || info.is_dir ||
+      info.size < 56 || info.size > reader::epub::kMaxXmlBytes) {
+    return false;
+  }
+  auto* bytes = static_cast<uint8_t*>(pal_psram_malloc(static_cast<size_t>(info.size)));
+  if (bytes == nullptr) return false;
+  pal_file_t* file = pal_file_open_read(g_epub_cache.meta.c_str());
+  const bool read_ok =
+      file != nullptr &&
+      pal_file_read_exact(file, bytes, static_cast<size_t>(info.size)) != 0;
+  if (file != nullptr) pal_file_close(file);
+  if (!read_ok) {
+    pal_psram_free(bytes);
+    return false;
+  }
+  const std::string_view view(reinterpret_cast<const char*>(bytes),
+                              static_cast<size_t>(info.size));
+  g_epub_meta_valid = reader::epub::decode_meta(view, g_epub_meta);
+  pal_psram_free(bytes);
+  if (!g_epub_meta_valid) PAL_LOGW(TAG, "cannot decode EPUB meta.bin");
+  return g_epub_meta_valid;
+}
+
+std::string epub_image_path(uint32_t index, uint8_t& kind) {
+  if (g_epub_meta_valid && index < g_epub_meta.images.size()) {
+    const auto& image = g_epub_meta.images[index];
+    kind = image.kind;
+    std::string path = g_epub_cache.dir + "/";
+    path.append(image.name.data(), image.name.size());
+    return path;
+  }
+  kind = reader::epub::kImageJpeg;
+  return g_epub_cache.dir + "/img_" + std::to_string(index) + ".jpg";
+}
+
+// 返回 true 表示这一页已经由灰度通路直接上屏，render_current 不需要再画。
+bool show_epub_image_page(uint32_t index, bool force) {
+  const reader_err_t frame_result = ensure_frame16();
+  if (frame_result != READER_OK) return false;
+
+  if (g_epub_image_shown == index && !force) return true;
+  if (g_epub_image_shown == index && g_next_refresh == EPD_REFRESH_FAST) {
+    // 同一张图只需重发一次整屏波形清残影，不必重新解码。
+    if (!epd_is_ready() || epd_display_image_gray4(g_frame16) == 0) {
+      g_next_refresh = EPD_REFRESH_PARTIAL;
+      g_presented = false;
+      g_gray_presented = false;
+      return true;
+    }
+  }
+
+  uint8_t kind = reader::epub::kImageJpeg;
+  const std::string path = epub_image_path(index, kind);
+  const reader_err_t result = reader::epub::render_image_file(
+      path.c_str(), kind, g_frame16, EPD_WIDTH, EPD_HEIGHT,
+      reader::display::image_floyd_dither(), reader::display::image_gamma());
+  if (result != READER_OK) {
+    PAL_LOGW(TAG, "cannot render EPUB image %u (%s): %s",
+             static_cast<unsigned>(index), path.c_str(), reader_err_name(result));
+    g_epub_image_shown = 0xffffffffu;
+    return false;
+  }
+  if (epd_is_ready()) {
+    const int ret = epd_display_image_gray4(g_frame16);
+    if (ret != 0) {
+      PAL_LOGE(TAG, "epd_display_image_gray4 failed: %d", ret);
+      g_epub_image_shown = 0xffffffffu;
+      return false;
+    }
+  }
+  g_next_refresh = EPD_REFRESH_PARTIAL;
+  g_presented = false;      /* 单色基线已失效 */
+  g_gray_presented = false; /* 2bpp 帧不再在屏上 */
+  g_epub_image_shown = index;
+  PAL_LOGI(TAG, "EPUB image %u shown (%s)", static_cast<unsigned>(index), path.c_str());
+  return true;
+}
+
+const char* state_name(reader::ui::State state) {
+  switch (state) {
+    case reader::ui::State::MainMenu:    return "main-menu";
+    case reader::ui::State::FileBrowser: return "file-browser";
+    case reader::ui::State::Reader:      return "reader";
+    case reader::ui::State::JumpMenu:    return "jump-menu";
+    case reader::ui::State::ImageViewer: return "image-viewer";
+    case reader::ui::State::WiFiFileMgr: return "wifi";
+    case reader::ui::State::BleImageRx:  return "ble";
+    case reader::ui::State::Settings:    return "settings";
+    case reader::ui::State::About:       return "about";
+    case reader::ui::State::Error:       return "error";
+  }
+  return "?";
+}
+
+std::vector<std::string_view> browser_names(reader::ui::StateMachine& ui) {
+  std::vector<std::string_view> names;
+  const auto& entries = ui.browser().entries();
+  names.reserve(entries.size());
+  for (const auto& entry : entries) names.push_back(entry.name);
+  return names;
+}
+
+/* 打开文件浏览里选中的 TXT / EPUB。失败返回 false，调用方画错误页。 */
+bool open_selected_book(reader::ui::StateMachine& ui) {
+  const reader::browser::Entry* entry = ui.browser().selected_entry();
+  if (entry == nullptr) return false;
+  const bool is_epub = entry->kind == reader::browser::EntryKind::EpubFile;
+  if (!is_epub && entry->kind != reader::browser::EntryKind::TextFile) return false;
+
+  /* name 是 UTF-8（用于日志/界面），path 是 FatFs 需要的 GBK 字节。 */
+  PAL_LOGI(TAG, "opening %s", entry->name.c_str());
+  g_epub_error.clear();
+
+  if (is_epub) {
+    /* 首次打开要解压整本并现场排版，先上"正在处理"页，避免用户以为死机。 */
+    reader::ui::clear(frame_view());
+    reader::ui::render_indexing_dialog(frame_view());
+    g_next_refresh = EPD_REFRESH_FAST;
+    present_frame();
+
+    reader::epub::CacheInfo info;
+    std::string detail;
+    const reader::epub::Status cache_status =
+        reader::epub::ensure_cache(entry->path.c_str(), info, detail);
+    if (cache_status != reader::epub::Status::Ok) {
+      g_epub_error = reader::epub::status_text(cache_status);
+      if (!detail.empty()) {
+        g_epub_error += " ";
+        g_epub_error += detail;
+      }
+      PAL_LOGE(TAG, "EPUB cache failed: %s (%s)", g_epub_error.c_str(),
+               entry->name.c_str());
+      return false;
+    }
+
+    g_epub_path = entry->path;
+    g_epub_cache = info.paths;
+    g_epub_meta_valid = false;
+    g_epub_image_shown = 0xffffffffu;
+    load_epub_meta();
+
+    reader::text::OpenOptions options;
+    options.explicit_markers = true;
+    /* 缓存刚重建时正文可能已变，旧偏移不可信，从第一页开始。 */
+    const reader_err_t result =
+        g_session.open(info.paths.text, options, entry->path, info.fresh);
+    if (result != READER_OK) {
+      g_epub_error = reader_err_name(result);
+      PAL_LOGE(TAG, "cannot read EPUB cache: %s", g_epub_error.c_str());
+      return false;
+    }
+  } else {
+    /* 切回 TXT 时丢掉上一本 EPUB 的缓存状态。 */
+    g_epub_path.clear();
+    g_epub_cache = {};
+    g_epub_meta_valid = false;
+    g_epub_meta = {};
+    g_epub_image_shown = 0xffffffffu;
+    const reader_err_t result = g_session.open(entry->path);
+    if (result != READER_OK) {
+      g_epub_error = reader_err_name(result);
+      PAL_LOGE(TAG, "open failed: %s", g_epub_error.c_str());
+      return false;
+    }
+  }
+
+  PAL_LOGI(TAG, "%u pages, %u chapters",
+           (unsigned)g_session.page_count(),
+           (unsigned)g_session.chapters().size());
+  return true;
+}
+
+/* 解码并显示一张 BMP（1/2/24-bit）。
+ *
+ * 1-bit  -> 单色帧，FAST 整屏刷新。
+ * 2-bit  -> 原生 4 级灰度帧，直接走阅读页的 4 级灰度波形。
+ * 24-bit -> 抖动成 16 级灰度；设置里开 image_gray16 用校准矩阵波形
+ *           （慢，质量最好），否则用 4 级图像波形（快）。 */
+reader_err_t show_bmp_image(const std::string& path) {
+  pal_file_t* file = pal_file_open_read(path.c_str());
+  if (file == nullptr) {
+    PAL_LOGE(TAG, "cannot open BMP: %s", path.c_str());
+    return READER_ERR_NOT_FOUND;
+  }
+  const int64_t size64 = pal_file_size(file);
+  if (size64 <= 0 || size64 > (int64_t)8 * 1024 * 1024) {
+    PAL_LOGE(TAG, "invalid BMP size: %lld bytes", (long long)size64);
+    pal_file_close(file);
+    return READER_ERR_INVALID_SIZE;
+  }
+  const size_t file_size = static_cast<size_t>(size64);
+  uint8_t* data = static_cast<uint8_t*>(pal_psram_malloc(file_size));
+  if (data == nullptr) {
+    PAL_LOGE(TAG, "cannot allocate %u bytes for BMP", static_cast<unsigned>(file_size));
+    pal_file_close(file);
+    return READER_ERR_NO_MEM;
+  }
+  if (!pal_file_read_exact(file, data, file_size)) {
+    PAL_LOGE(TAG, "short read from BMP: %s", path.c_str());
+    pal_file_close(file);
+    pal_psram_free(data);
+    return READER_ERR_INVALID_SIZE;
+  }
+  pal_file_close(file);
+
+  reader::bmp::ImageInfo info;
+  reader_err_t err = reader::bmp::parse_header(data, file_size, info);
+  if (err != READER_OK) {
+    PAL_LOGE(TAG, "BMP parse failed: %s", reader_err_name(err));
+    pal_psram_free(data);
+    return err;
+  }
+  PAL_LOGI(TAG, "BMP %s: %dx%d %ubpp bottom_up=%d", path.c_str(),
+           info.width, info.height, static_cast<unsigned>(info.bpp), info.bottom_up);
+
+  if (info.bpp == 1) {
+    reader::ui::clear(frame_view(), true);
+    err = reader::bmp::render_1bit(data, file_size, info, g_frame,
+                                   EPD_WIDTH, EPD_HEIGHT);
+    if (err == READER_OK) {
+      g_next_refresh = EPD_REFRESH_FAST;
+      present_frame();
+    }
+  } else if (info.bpp == 2) {
+    err = ensure_gray_frame();
+    if (err == READER_OK) {
+      err = reader::bmp::render_2bit(data, file_size, info, g_gray_frame,
+                                     EPD_WIDTH, EPD_HEIGHT);
+    }
+    if (err == READER_OK) {
+      /* 强制整屏灰度：图片和上一页文字没有任何可复用的基线。 */
+      present_gray(true);
+    }
+  } else if (info.bpp == 24) {
+    uint8_t* frame16 = static_cast<uint8_t*>(pal_psram_malloc(EPD_GRAY16_BYTES));
+    if (frame16 == nullptr) {
+      PAL_LOGE(TAG, "cannot allocate 16-gray frame buffer");
+      pal_psram_free(data);
+      return READER_ERR_NO_MEM;
+    }
+    err = reader::bmp::render_24bit_gray16(
+        data, file_size, info, frame16, EPD_WIDTH, EPD_HEIGHT,
+        reader::display::image_floyd_dither(), reader::display::image_gamma());
+    if (err == READER_OK) {
+      const int ret = reader::display::image_gray16()
+                          ? epd_display_gray16(frame16)
+                          : epd_display_image_gray4(frame16);
+      err = (ret == 0) ? READER_OK : READER_FAIL;
+    }
+    pal_psram_free(frame16);
+    /* 灰度图像与两个缓存帧都无关，下一次刷新必须真的执行。 */
+    g_presented = false;
+    g_gray_presented = false;
+  } else {
+    err = READER_ERR_NOT_SUPPORTED;
+  }
+
+  pal_psram_free(data);
+  if (err != READER_OK) {
+    PAL_LOGE(TAG, "cannot display BMP %s: %s", path.c_str(), reader_err_name(err));
+  }
+  return err;
+}
+
+bool is_image_entry(reader::browser::EntryKind kind) {
+  return kind == reader::browser::EntryKind::BmpFile ||
+         kind == reader::browser::EntryKind::JpegFile;
+}
+
+/* 解码并显示一张 JPEG。
+ *
+ * tjpgd 流式解码 + image_scale/dither16 写进常驻 frame16；24-bit BMP 也走
+ * 同一个 16 级灰度出口，显示波形由 image_gray16 设置决定。 */
+reader_err_t show_jpeg_image(const std::string& path) {
+  const reader_err_t frame_result = ensure_frame16();
+  if (frame_result != READER_OK) return frame_result;
+
+  const reader_err_t err = reader::epub::render_image_file(
+      path.c_str(), reader::epub::kImageJpeg, g_frame16, EPD_WIDTH, EPD_HEIGHT,
+      reader::display::image_floyd_dither(), reader::display::image_gamma());
+  if (err != READER_OK) {
+    PAL_LOGE(TAG, "cannot render JPEG %s: %s", path.c_str(),
+             reader_err_name(err));
+    return err;
+  }
+  if (epd_is_ready()) {
+    const int ret = reader::display::image_gray16()
+                        ? epd_display_gray16(g_frame16)
+                        : epd_display_image_gray4(g_frame16);
+    if (ret != 0) {
+      PAL_LOGE(TAG, "JPEG display failed: %d", ret);
+      return READER_FAIL;
+    }
+  }
+  /* 灰度图像与两个缓存帧都无关，下一次刷新必须真的执行。 */
+  g_presented = false;
+  g_gray_presented = false;
+  g_next_refresh = EPD_REFRESH_PARTIAL;
+  PAL_LOGI(TAG, "JPEG %s shown", path.c_str());
+  return READER_OK;
+}
+
+reader_err_t show_image_file(const std::string& path,
+                             reader::browser::EntryKind kind) {
+  if (kind == reader::browser::EntryKind::JpegFile) return show_jpeg_image(path);
+  return show_bmp_image(path);
+}
+
+/* 把当前状态渲染进帧缓冲，打印校验和。 */
+void render_current(reader::ui::StateMachine& ui) {
+  const reader::ui::Frame frame = frame_view();
+  reader::ui::clear(frame);
+
+  reader_err_t result = READER_OK;
+
+  switch (ui.state()) {
+    case reader::ui::State::MainMenu:
+      result = reader::ui::render_main_menu(frame, static_cast<int>(ui.menu_item()));
+      break;
+
+    case reader::ui::State::FileBrowser: {
+      std::vector<std::string_view> names;
+      const auto& entries = ui.browser().entries();
+      names.reserve(entries.size());
+      for (const auto& entry : entries) names.push_back(entry.name);
+      result = reader::ui::render_file_browser(frame, names, static_cast<int>(ui.browser().selected()));
+      break;
+    }
+
+    case reader::ui::State::Reader:
+      if (!g_session.is_open()) {
+        /* 文件浏览里选中书后需要先打开；打不开就画错误页（长按返回列表）。 */
+        if (!open_selected_book(ui)) {
+          reader::ui::clear(frame, true);
+          reader::ui::draw_text(frame, 24, 56, "CANNOT OPEN BOOK");
+          if (!g_epub_error.empty()) {
+            reader::ui::draw_text(frame, 24, 110, g_epub_error);
+          }
+          g_next_refresh = EPD_REFRESH_FAST;
+          break;
+        }
+      }
+      {
+        /* EPUB 缓存里的插图页是一个只有标记行的页：整页交给灰度通路。 */
+        uint32_t image_index = 0;
+        if (g_session.explicit_markers() &&
+            reader::epub::page_image_index(g_session.text(), image_index)) {
+          if (show_epub_image_page(image_index,
+                                   g_next_refresh == EPD_REFRESH_FAST)) {
+            return;  /* 已经直接上屏 */
+          }
+          reader::ui::clear(frame, true);
+          reader::ui::draw_text(frame, 24, 56, "CANNOT SHOW IMAGE");
+          std::string label = "img_" + std::to_string(image_index);
+          reader::ui::draw_text(frame, 24, 110, label);
+          g_next_refresh = EPD_REFRESH_FAST;
+          break;
+        }
+        g_epub_image_shown = 0xffffffffu;
+      }
+      /* 灰度抗锯齿只在 2bpp 字库下才有意义；1bpp 字库没有灰度覆盖，
+       * 直接走更快、更干净的单色路径。 */
+      if (reader::display::reader_gray_antialias() &&
+          reader::font::body_font_is_gray4()) {
+        if (ensure_gray_frame() == READER_OK) {
+          const reader::ui::GrayFrame gray_frame{g_gray_frame, EPD_WIDTH, EPD_HEIGHT,
+                                                 EPD_WIDTH / 4};
+          result = reader::ui::render_reader_page_gray4(
+              gray_frame, g_session.path(), g_session.text(),
+              static_cast<int>(g_session.page()),
+              static_cast<int>(g_session.page_count()));
+          if (result == READER_OK) {
+            PAL_LOGI(TAG, "rendered reader (gray4) page %u/%u",
+                     static_cast<unsigned>(g_session.page()),
+                     static_cast<unsigned>(g_session.page_count()));
+            present_gray(false);
+            return;
+          }
+          PAL_LOGW(TAG, "gray4 render failed: %s; using mono page",
+                   reader_err_name(result));
+        }
+      }
+      result = reader::ui::render_reader_page(frame, g_session.path(),
+                                              g_session.text(),
+                                              static_cast<int>(g_session.page()),
+                                              static_cast<int>(g_session.page_count()));
+      break;
+
+    case reader::ui::State::JumpMenu: {
+      const auto& chapters = g_session.chapters();
+      std::vector<std::string_view> titles;
+      titles.reserve(chapters.size());
+      for (const auto& chapter : chapters) titles.push_back(chapter.title);
+      result = reader::ui::render_jump_menu(frame, titles, ui.jump_selected(), ui.jump_first());
+      break;
+    }
+
+    case reader::ui::State::Settings:
+      result = reader::ui::render_settings_menu(
+          frame, ui.settings_selected(),
+          reader::font::current_face(), reader::font::current_size(),
+          reader::display::inverted(), reader::display::show_progress_bar(),
+          reader::display::show_separator(), reader::display::reader_gray_antialias(),
+          reader::display::image_gray16(), reader::display::image_floyd_dither(),
+          reader::display::image_gamma());
+      break;
+
+    case reader::ui::State::About:
+      result = reader::ui::render_about_screen(
+          frame, "BK7258 " __DATE__, reader_sdcard_capacity_bytes(), 0);
+      break;
+
+    case reader::ui::State::WiFiFileMgr: {
+      reader::wifi::ServiceStatus status;
+      reader::wifi::service_status(&status);
+      result = reader::ui::render_wifi_file_mgr(
+          frame, status.ssid, status.password, status.ip,
+          status.client_connected, status.message);
+      break;
+    }
+
+    case reader::ui::State::ImageViewer: {
+      /* 上下翻图：在文件浏览条目里找下一张 BMP/JPEG 并移动选中项。 */
+      const int nav = ui.take_image_nav_delta();
+      if (nav != 0) {
+        const auto& entries = ui.browser().entries();
+        const int count = static_cast<int>(entries.size());
+        const int current = static_cast<int>(ui.browser().selected());
+        int next = -1;
+        for (int step = 1; step <= count; ++step) {
+          const int index = (current + nav * step + count) % count;
+          if (is_image_entry(entries[static_cast<size_t>(index)].kind)) {
+            next = index;
+            break;
+          }
+        }
+        if (next >= 0) {
+          while (static_cast<int>(ui.browser().selected()) != next) {
+            if (next > static_cast<int>(ui.browser().selected()))
+              ui.browser().select_next();
+            else
+              ui.browser().select_previous();
+          }
+          PAL_LOGI(TAG, "image viewer nav -> %s", ui.selected_file()->path.c_str());
+        }
+      }
+
+      const reader::browser::Entry* entry = ui.selected_file();
+      if (entry == nullptr || !is_image_entry(entry->kind)) {
+        result = reader::ui::render_file_browser(frame, browser_names(ui),
+                                                 static_cast<int>(ui.browser().selected()));
+        break;
+      }
+      if (g_image_path == entry->path) {
+        /* 同一张图已经在屏上（例如单击确认没改变任何状态），不要重解码。 */
+        return;
+      }
+      const reader_err_t image_result = show_image_file(entry->path, entry->kind);
+      if (image_result == READER_OK) {
+        g_image_path = entry->path;
+        return;
+      }
+      /* 显示失败：把原因画进帧缓冲，走单色 FAST。用 name（UTF-8），
+       * 不要用 path（FatFs 的 GBK 字节，界面字体按 UTF-8 渲染）。 */
+      reader::ui::clear(frame, true);
+      reader::ui::draw_text(frame, 24, 56, "CANNOT OPEN IMAGE");
+      reader::ui::draw_text(frame, 24, 110, entry->name);
+      g_next_refresh = EPD_REFRESH_FAST;
+      break;
+    }
+
+    default:
+      /* 没有渲染器的界面（BLE 占位页）保持上一帧，不要刷成空白。 */
+      PAL_LOGI(TAG, "state %s has no renderer yet", state_name(ui.state()));
+      return;
+  }
+
+  if (result != READER_OK) {
+    PAL_LOGE(TAG, "render failed: %s", reader_err_name(result));
+    return;
+  }
+
+  PAL_LOGI(TAG, "rendered %s, frame checksum=0x%08x", state_name(ui.state()),
+           (unsigned)frame_checksum());
+
+  present_frame();
+}
+
+/* 状态机消费完输入后，把"待执行的阅读动作"落实到 Session 上。 */
+void apply_pending_actions(reader::ui::StateMachine& ui) {
+  /* 翻页：状态机只记录 delta，真正的读页在这里做。 */
+  const int delta = ui.take_reader_page_delta();
+  if (delta != 0) {
+    if (g_session.turn(delta)) {
+      PAL_LOGI(TAG, "page %u/%u", (unsigned)g_session.page(),
+               (unsigned)g_session.page_count());
+      g_session.maybe_save_progress(pal_now_ms());
+      /* 翻页常走局刷；残影由用户显式触发 FAST 清理。 */
+      g_next_refresh = EPD_REFRESH_PARTIAL;
+    } else {
+      PAL_LOGI(TAG, "page turn at boundary (delta=%d)", delta);
+    }
+  }
+
+  /* 跳转菜单里选中的页。 */
+  const int target = ui.take_jump_target_page();
+  if (target >= 0 && g_session.is_open()) {
+    if (g_session.go_to_page((uint32_t)target) == READER_OK) {
+      PAL_LOGI(TAG, "jumped to page %u", (unsigned)target);
+      g_session.maybe_save_progress(pal_now_ms());
+      g_next_refresh = EPD_REFRESH_PARTIAL;
+    }
+  }
+
+  /* 确认键单击：阅读界面里显式清残影。用一次 FAST 整屏波形重刷当前页，
+   * 把局刷累积的残影压下去（即便这一页内容没有变化也会真的刷）。 */
+  if (ui.take_reader_fast_refresh()) {
+    PAL_LOGI(TAG, "reader cleanup refresh requested");
+    g_next_refresh = EPD_REFRESH_FAST;
+  }
+
+  if (ui.take_settings_changed()) {
+    PAL_LOGI(TAG, "display/font settings changed");
+  }
+}
+
+/* 上报一次输入事件并重绘。 */
+void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
+              reader::input::EventType type) {
+  const reader::ui::State before = ui.state();
+  const int item_before = static_cast<int>(ui.menu_item());
+
+  ui.on_input(reader::input::Event{button, type});
+
+  /* WiFi 传书：进入 WiFi 文件管理时启动 SoftAP + HTTP，离开时全部停掉。
+   * 这两个调用都在 UI 任务里做；socket 收发由服务自己的任务处理。 */
+  if (before != reader::ui::State::WiFiFileMgr &&
+      ui.state() == reader::ui::State::WiFiFileMgr) {
+    const reader_err_t wifi_result = reader::wifi::start_service();
+    if (wifi_result != READER_OK) {
+      PAL_LOGE(TAG, "wifi file service start failed: %s",
+               reader_err_name(wifi_result));
+    }
+  } else if (before == reader::ui::State::WiFiFileMgr &&
+             ui.state() != reader::ui::State::WiFiFileMgr) {
+    reader::wifi::stop_service();
+  }
+
+  /* 离开阅读界面（且不是去跳转菜单）时保证进度落盘并释放文件。 */
+  if (before == reader::ui::State::Reader && ui.state() != reader::ui::State::Reader &&
+      ui.state() != reader::ui::State::JumpMenu) {
+    g_session.close();
+    /* 不再停留在图片页上：下次进入同一页要重新解码/上屏。 */
+    g_epub_image_shown = 0xffffffffu;
+  }
+
+  /* 离开图片查看器后清掉记录：再次进入同一张图时要重新解码上屏。 */
+  if (before == reader::ui::State::ImageViewer &&
+      ui.state() != reader::ui::State::ImageViewer) {
+    g_image_path.clear();
+  }
+
+  if (ui.state() != before || static_cast<int>(ui.menu_item()) != item_before) {
+    PAL_LOGI(TAG, "state %s -> %s", state_name(before), state_name(ui.state()));
+  }
+
+  /* 换界面也走局刷：FAST 只留给上电首屏和阅读界面的显式清残影请求。 */
+  if (ui.state() != before) {
+    g_next_refresh = EPD_REFRESH_PARTIAL;
+    /* 屏上已经不是插图页（跳转菜单/列表/设置…）：回到同一页要重新上屏。 */
+    if (ui.state() != reader::ui::State::Reader) {
+      g_epub_image_shown = 0xffffffffu;
+    }
+  }
+
+  apply_pending_actions(ui);
+  render_current(ui);
+}
+
+
+// ───────────────────────────────────────────────────────────────
+// 触摸 -> 界面动作
+// ───────────────────────────────────────────────────────────────
+
+/* 把硬件触摸点翻译成 reader::input::Event，交给状态机。
+ * 只有"能复用现有按键语义"的地方才走这条路；需要坐标信息的
+ * （点哪一行直接进）走 tap_* 系列函数。 */
+
+void tap_main_menu(reader::ui::StateMachine& ui, int row) {
+  if (row < 0 || row >= reader::touch::menu_rows()) return;
+  /* 先把选中项拨到点中的行，再发确认，复用状态机原有逻辑。 */
+  begin_present_batch();
+  while (static_cast<int>(ui.menu_item()) != row) {
+    const int current = static_cast<int>(ui.menu_item());
+    const int count = static_cast<int>(reader::ui::MenuItem::Count);
+    const int next = (current + 1) % count;
+    dispatch(ui, reader::input::Button::Down, reader::input::EventType::Release);
+    if (static_cast<int>(ui.menu_item()) != next) break;
+  }
+  end_present_batch();
+  dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+}
+
+void tap_list_row(reader::ui::StateMachine& ui, int index) {
+  if (index < 0) return;
+  /* 文件浏览：选中该行后确认 */
+  begin_present_batch();
+  while (static_cast<int>(ui.browser().selected()) != index) {
+    const int current = static_cast<int>(ui.browser().selected());
+    const int next = (index > current) ? (current + 1) : (current - 1);
+    dispatch(ui, (index > current) ? reader::input::Button::Down : reader::input::Button::Up,
+             reader::input::EventType::Release);
+    if (static_cast<int>(ui.browser().selected()) != next) break;
+  }
+  end_present_batch();
+  dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+}
+
+void tap_chapter_row(reader::ui::StateMachine& ui, int index) {
+  if (index < 0) return;
+  ui.set_jump_selected(index);
+  dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+}
+
+void tap_settings_row(reader::ui::StateMachine& ui, int row) {
+  if (row < 0) return;
+  begin_present_batch();
+  while (ui.settings_selected() != row) {
+    const int current = ui.settings_selected();
+    const int next = (row > current) ? (current + 1) : (current - 1);
+    dispatch(ui, (row > current) ? reader::input::Button::Down : reader::input::Button::Up,
+             reader::input::EventType::Release);
+    if (ui.settings_selected() != next) break;
+  }
+  end_present_batch();
+  dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+}
+
+/* 处理一个已识别的手势。返回是否消费了它。 */
+bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& gesture) {
+  using reader::touch::GestureType;
+  using reader::touch::SwipeDir;
+
+  if (gesture.type == GestureType::Swipe) {
+    switch (gesture.swipe) {
+      case SwipeDir::Up:
+        dispatch(ui, reader::input::Button::Down, reader::input::EventType::Release);
+        return true;
+      case SwipeDir::Down:
+        dispatch(ui, reader::input::Button::Up, reader::input::EventType::Release);
+        return true;
+      case SwipeDir::Right:
+        /* 右滑 = 返回上一层（阅读界面里回文件列表） */
+        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+        return true;
+      case SwipeDir::Left:
+        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  const int x = gesture.at.x;
+  const int y = gesture.at.y;
+
+  if (gesture.type == GestureType::LongPress) {
+    dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+    return true;
+  }
+
+  if (gesture.type == GestureType::DoubleTap) {
+    dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::DoubleClick);
+    return true;
+  }
+
+  if (gesture.type != GestureType::Tap) return false;
+
+  /* 任何界面：左上角顶栏 = 返回 */
+  if (y < reader::touch::top_bar_height() && x < 120) {
+    dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+    return true;
+  }
+
+  switch (ui.state()) {
+    case reader::ui::State::MainMenu:
+      tap_main_menu(ui, reader::touch::menu_row_at_y(y));
+      return true;
+
+    case reader::ui::State::FileBrowser: {
+      const int count = static_cast<int>(ui.browser().entries().size());
+      const int selected = static_cast<int>(ui.browser().selected());
+      const int rows = reader::touch::list_rows();
+      const int first = std::max(0, std::min(selected - rows + 1, std::max(0, count - rows)));
+      tap_list_row(ui, reader::touch::list_row_at_y(y, first, count));
+      return true;
+    }
+
+    case reader::ui::State::Reader:
+      if (y < reader::touch::reader_top_bar_height()) {
+        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::DoubleClick);
+      } else if (y > EPD_HEIGHT - reader::touch::reader_bottom_bar_height()) {
+        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::DoubleClick);
+      } else {
+        /* 点正文：快速刷新清残影 */
+        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+      }
+      return true;
+
+    case reader::ui::State::JumpMenu: {
+      const int count = static_cast<int>(g_session.chapters().size());
+      tap_chapter_row(ui, reader::touch::chapter_row_at_y(y, ui.jump_first(), count));
+      return true;
+    }
+
+    case reader::ui::State::Settings:
+      tap_settings_row(ui, reader::touch::settings_row_at_y(y, 9));
+      return true;
+
+    case reader::ui::State::WiFiFileMgr:
+      /* 屏幕提示是“长按确认返回”：普通点击不退出，避免误触把 AP 停掉。
+       * 左上角顶栏的返回手势在上面统一处理。 */
+      if (gesture.type == reader::touch::GestureType::LongPress) {
+        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+      }
+      return true;
+
+    default:
+      dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+      return true;
+  }
+}
+
+/* 触摸输入任务：轮询驱动 -> 手势识别 -> 界面动作。 */
+reader::touch::Recognizer g_recognizer;
+
+void touch_task(void* arg) {
+  (void)arg;
+
+  for (;;) {
+    bool down = false;
+    reader::touch::Point point;
+    uint32_t ms = 0;
+
+    while (reader::touch::driver_poll(&down, &point, &ms)) {
+      if (down) {
+        if (!g_recognizer.pressed()) {
+          g_recognizer.on_down(point, ms);
+        } else {
+          g_recognizer.on_move(point, ms);
+        }
+      } else {
+        g_recognizer.on_up(point, ms);
+      }
+    }
+
+    /* 按住不动时面板不再上报，需要靠 tick 触达长按阈值 */
+    g_recognizer.tick(pal_now_ms());
+
+    reader::touch::Gesture gesture = g_recognizer.poll();
+    while (gesture.type != reader::touch::GestureType::None) {
+      handle_gesture(g_ui, gesture);
+      gesture = g_recognizer.poll();
+    }
+
+    /* WiFi 传书页的连接/上传状态由网络任务更新；只在真正变化时重绘。
+     * 放在触摸任务里是为了和 dispatch/render_current 串行，避免两路
+     * 并发操作 g_ui 和 EPD。 */
+    if (g_ui_ready && g_ui.state() == reader::ui::State::WiFiFileMgr &&
+        reader::wifi::poll_ui()) {
+      render_current(g_ui);
+    }
+
+    pal_delay_ms(10);
+  }
+}
+// ───────────────────────────────────────────────────────────────
+// C 桥接层：给 cli（纯 C）驱动 C++ 状态机用
+// ───────────────────────────────────────────────────────────────
+extern "C" void reader_ui_inject(reader_ui_action_t action) {
+  if (!g_ui_ready) {
+    PAL_LOGW(TAG, "input ignored: UI not started yet");
+    return;
+  }
+
+  switch (action) {
+    case READER_UI_UP:
+      dispatch(g_ui, reader::input::Button::Up, reader::input::EventType::Release);
+      break;
+    case READER_UI_DOWN:
+      dispatch(g_ui, reader::input::Button::Down, reader::input::EventType::Release);
+      break;
+    case READER_UI_OK:
+      dispatch(g_ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+      break;
+    case READER_UI_BACK:
+      dispatch(g_ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+      break;
+    case READER_UI_DOUBLE:
+      dispatch(g_ui, reader::input::Button::Confirm, reader::input::EventType::DoubleClick);
+      break;
+  }
+}
+
+extern "C" void reader_ui_dump_state(void) {
+  PAL_LOGI(TAG, "state=%s menu_item=%d browser_entries=%d selected=%d",
+           state_name(g_ui.state()),
+           static_cast<int>(g_ui.menu_item()),
+           static_cast<int>(g_ui.browser().entries().size()),
+           static_cast<int>(g_ui.browser().selected()));
+}
+
+extern "C" void reader_ui_rescan(void) {
+  if (!g_ui_ready) {
+    PAL_LOGW(TAG, "rescan ignored: UI not started yet");
+    return;
+  }
+  const reader_err_t result = g_ui.browser().refresh();
+  PAL_LOGI(TAG, "rescan: %s (%d entries)", reader_err_name(result),
+           static_cast<int>(g_ui.browser().entries().size()));
+  render_current(g_ui);
+}
+
+}  // namespace
+
+extern "C" int reader_app_start(void) {
+  PAL_LOGI(TAG, "starting READER core");
+
+  /* 墨水屏优先：它是唯一的输出设备，起不来后面全白搭。 */
+  if (epd_init() == 0) {
+    PAL_LOGI(TAG, "EPD ready");
+  } else {
+    PAL_LOGE(TAG, "EPD init failed; check board_pins.h pins and SPI1 wiring");
+  }
+
+  if (reader::font::init() != READER_OK) {
+    PAL_LOGE(TAG, "font system init failed");
+    return -1;
+  }
+  if (reader::display::init() != READER_OK) {
+    PAL_LOGE(TAG, "display settings init failed");
+    return -1;
+  }
+
+  /* 字体轮换按 bpp 分组：灰度抗锯齿关 → 只用 1bpp 字库，开 → 只用 2bpp。
+   * 在扫描/恢复字体之前设定，discover_sd_fonts() 才能挑对变体。 */
+  reader::font::set_required_bpp(reader::display::reader_gray_antialias() ? 2 : 1);
+  reader::font::set_font_switch_prepare_hook(release_reader_working_set);
+  /* 字库分配失败时只回收灰度帧/shadow：它们都能量建，不能动阅读会话。 */
+  reader::font::set_psram_reclaim_hook(reclaim_gray_buffers);
+
+  if (reader_sdcard_mount() != 0) {
+    PAL_LOGW(TAG, "SD not mounted; browser will be empty");
+  } else {
+    /* 字体选择持久化：font::init() 早于 SD 挂载，只能先把上次选中的
+     * 文件名读出来；真正加载字体文件必须等卡挂载完成。放在这里，
+     * 主菜单 / 设置页立刻就能显示并使用上次选择的字体。 */
+    const reader_err_t font_result = reader::font::discover_sd_fonts();
+    if (font_result != READER_OK && font_result != READER_ERR_NOT_FOUND) {
+      PAL_LOGW(TAG, "cannot load saved SD font: %s", reader_err_name(font_result));
+    }
+    PAL_LOGI(TAG, "SD font restored: %s", reader::font::current_font_name());
+  }
+  if (g_ui.start() != READER_OK) {
+    PAL_LOGE(TAG, "state machine start failed");
+    return -1;
+  }
+
+  PAL_LOGI(TAG, "font=%s", reader::font::current_font_name());
+
+  /* 触摸是唯一输入方式；驱动起不来时保持 CLI 调试入口可用。
+   *
+   * 先跑一次裸 I2C 探测：bk_tp_driver_init() 失败时只打一行
+   * "no tp sensor found!"，无法区分「引脚没配好」「I2C 没通」「IC 型号不对」。
+   * probe 自己起 I2C，读完立刻 deinit，把总线干净地交回给 SDK 驱动。 */
+  reader_touch_probe();
+  if (reader::touch::driver_init(EPD_WIDTH, EPD_HEIGHT) == READER_OK) {
+    PAL_LOGI(TAG, "touch input active (panel %s)", reader::touch::driver_panel_name());
+    if (reader_task_create(touch_task, "reader_touch", 4096, nullptr, 5) != 0) {
+      PAL_LOGE(TAG, "cannot start touch task");
+    }
+  } else {
+    PAL_LOGW(TAG, "touch unavailable; falling back to `reader` CLI");
+  }
+
+  render_current(g_ui);
+
+  /* 首屏（FAST）刷完之后再放开输入，触摸/IPC 命令才能安全操作 g_ui。 */
+  g_ui_ready = true;
+
+  return 0;
+}
+

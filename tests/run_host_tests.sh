@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# READER 宿主机单元测试
+#
+# 这些测试直接编译 projects/reader/ap/reader 下的"平台无关内核"，
+# 与固件共用同一份源码，用来保证排版/分页/索引格式在移植后行为一致。
+#
+# 用法：  projects/reader/tests/run_host_tests.sh
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+AP="$ROOT/ap"
+CORE="$AP/reader"
+EPUB="$CORE/epub"
+MINIZ="$CORE/third_party/miniz"
+OUT="${TMPDIR:-/tmp}/reader_host_tests"
+mkdir -p "$OUT"
+
+CXX="${CXX:-g++}"
+CC="${CC:-gcc}"
+FLAGS=(-std=c++17 -Wall -Wextra -Werror -I"$CORE" -I"$EPUB" -I"$MINIZ" \
+       -I"$CORE/third_party/tjpgd" -I"$AP/pal" -I"$AP" -I"$HERE/stubs")
+
+# tinfl / tjpgd 是 C 源码，用 C 编译器单独编译，避免 g++ 按 C++ 解释 .c。
+MINIZ_OBJ="$OUT/miniz.o"
+TJPGD_OBJ="$OUT/tjpgd.o"
+"$CC" -std=c11 -O2 -c "$MINIZ/miniz.c" -o "$MINIZ_OBJ"
+"$CC" -std=c11 -O2 -c "$CORE/third_party/tjpgd/tjpgd.c" -o "$TJPGD_OBJ"
+
+# EPUB 内核共用的源文件。
+EPUB_CORE=("$EPUB/epub_common.cpp" "$EPUB/epub_zip.cpp" "$EPUB/epub_inflate.cpp")
+HOST_PAL="$HERE/host_pal.cpp"
+
+pass=0
+fail=0
+
+run_test() {
+    local name="$1"; shift
+    printf "== %-28s " "$name"
+    if "$CXX" "${FLAGS[@]}" "$@" -o "$OUT/$name" && "$OUT/$name"; then
+        echo "PASS"
+        pass=$((pass + 1))
+    else
+        echo "FAIL"
+        fail=$((fail + 1))
+    fi
+}
+
+run_test test_text_codec \
+    "$HERE/test_text_codec.cpp" "$CORE/text_codec.cpp"
+
+run_test test_chapter_detector \
+    "$HERE/test_chapter_detector.cpp" "$CORE/chapter_detector.cpp"
+
+run_test test_dirty_rect \
+    "$HERE/test_dirty_rect.cpp" "$CORE/dirty_rect.cpp"
+
+run_test test_text_layout \
+    "$HERE/test_text_layout.cpp" "$CORE/text_layout.cpp" "$CORE/chapter_detector.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp"
+
+# UTF-16 索引窗口策略：必须与逐页参考实现给出相同的页边界，
+# 且转码字节量随文件线性增长（回归 98 秒建索引那次约 50 倍写放大）。
+run_test test_index_pipeline \
+    "$HERE/test_index_pipeline.cpp" "$CORE/text_codec.cpp" "$CORE/text_layout.cpp" \
+    "$CORE/chapter_detector.cpp" "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" \
+    "$EPUB/epub_common.cpp"
+
+run_test test_reader_index \
+    "$HERE/test_reader_index.cpp" "$CORE/reader_index.cpp"
+
+# 触摸手势识别：不含硬件依赖，可完整在宿主验证
+run_test test_gesture \
+    "$HERE/test_gesture.cpp" "$CORE/touch/gesture.cpp"
+
+# 图片通路：cover 几何 / YUYV 行缩放 / 16 级抖动 / 灰阶桶位平面 / 控制器顺序打包。
+# 纯计算，不需要屏和 SDK。
+run_test test_image_pipeline \
+    "$HERE/test_image_pipeline.cpp" "$CORE/image_scale.cpp" "$CORE/image_frame16.cpp" \
+    "$AP/pal/pal_err.c"
+
+# WiFi 传书：HTTP / multipart 解析与流式 boundary 扫描（纯函数）
+run_test test_wifi_http \
+    "$HERE/test_wifi_http.cpp" "$CORE/wifi_http_util.cpp"
+
+# ── EPUB 提取内核 ─────────────────────────────────────────────
+# 与固件共用同一份 ap/reader/epub 源码；ZIP 解析、XML、XHTML→文本、
+# 标记行、meta.bin 都在宿主完整验证。deflate 走真实的 tinfl（miniz）。
+
+run_test test_epub_xml \
+    "$HERE/test_epub_xml.cpp" "$EPUB/epub_xml.cpp" "$EPUB/epub_common.cpp"
+
+run_test test_epub_marker \
+    "$HERE/test_epub_marker.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp"
+
+run_test test_epub_zip \
+    "$HERE/test_epub_zip.cpp" "${EPUB_CORE[@]}" "$MINIZ_OBJ" "$HOST_PAL"
+
+run_test test_epub_meta \
+    "$HERE/test_epub_meta.cpp" "${EPUB_CORE[@]}" "$EPUB/epub_meta.cpp" \
+    "$MINIZ_OBJ" "$HOST_PAL"
+
+run_test test_epub_html \
+    "$HERE/test_epub_html.cpp" "$EPUB/epub_html.cpp" "$EPUB/epub_xml.cpp" \
+    "$EPUB/epub_common.cpp"
+
+run_test test_epub_layout \
+    "$HERE/test_epub_layout.cpp" "$CORE/text_layout.cpp" "$CORE/chapter_detector.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp"
+
+run_test test_epub_cache \
+    "-DEPUB_CACHE_ROOT=\"$OUT/epub_cache_root\"" \
+    "$HERE/test_epub_cache.cpp" "${EPUB_CORE[@]}" "$EPUB/epub_html.cpp" \
+    "$EPUB/epub_xml.cpp" "$EPUB/epub_meta.cpp" "$EPUB/epub_marker.cpp" \
+    "$EPUB/epub_cache.cpp" "$MINIZ_OBJ" "$HOST_PAL"
+
+run_test test_epub_fixtures \
+    "-DEPUB_CACHE_ROOT=\"$OUT/epub_fixture_cache\"" \
+    "-DEPUB_FIXTURE_DIR=\"$HERE/fixtures\"" \
+    "$HERE/test_epub_fixtures.cpp" "${EPUB_CORE[@]}" "$EPUB/epub_html.cpp" \
+    "$EPUB/epub_xml.cpp" "$EPUB/epub_meta.cpp" "$EPUB/epub_marker.cpp" \
+    "$EPUB/epub_cache.cpp" "$MINIZ_OBJ" "$HOST_PAL"
+
+# 插图通路：夹具里的 deflate JPEG/BMP 经真实 tjpgd 渲染成 480x800 灰度帧。
+run_test test_epub_image \
+    "-DEPUB_FIXTURE_DIR=\"$HERE/fixtures\"" \
+    "$HERE/test_epub_image.cpp" "${EPUB_CORE[@]}" "$EPUB/epub_image.cpp" \
+    "$CORE/image_scale.cpp" "$CORE/image_frame16.cpp" "$CORE/image_dither.cpp" \
+    "$CORE/bmp_decoder.cpp" "$MINIZ_OBJ" "$TJPGD_OBJ" "$HOST_PAL"
+
+# Python 原型测试（排版/分页/索引格式的主机参考实现）
+PYTEST=""
+if command -v pytest >/dev/null 2>&1; then
+    PYTEST="pytest"
+elif /home/mixpaff/anaconda3/bin/python -m pytest --version >/dev/null 2>&1; then
+    PYTEST="/home/mixpaff/anaconda3/bin/python -m pytest"
+fi
+
+echo
+if [ -n "$PYTEST" ]; then
+    printf "== %-28s " "pytest"
+    if (cd "$HERE" && $PYTEST -q >/dev/null 2>&1); then
+        echo "PASS"
+        pass=$((pass + 1))
+    else
+        echo "FAIL"
+        fail=$((fail + 1))
+    fi
+else
+    echo "== pytest skipped (not installed)"
+fi
+
+echo
+echo "----------------------------------------"
+echo "passed: $pass   failed: $fail"
+test "$fail" -eq 0

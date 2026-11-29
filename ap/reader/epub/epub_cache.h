@@ -1,0 +1,41 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+
+#include "epub_common.h"
+
+namespace reader::epub {
+
+struct CachePaths {
+  std::string dir;       // /sdcard/.reader_cache/<16 hex>
+  std::string temp_dir;  // dir + ".tmp"
+  std::string text;      // dir/content.etxt
+  std::string meta;      // dir/meta.bin
+  std::string source;    // original .epub path
+};
+
+struct CacheInfo {
+  CachePaths paths;
+  // True when a valid cache already existed. False means this call built it,
+  // so the caller should ignore saved reading progress (the text may have
+  // changed) and start at page 0.
+  bool fresh = false;
+};
+
+Status cache_paths(std::string_view epub, CachePaths& paths);
+
+// Checks meta.bin, the source sample hash and every cached file. Returns Ok
+// with fresh=false when the cache is missing/stale (the caller rebuilds);
+// errors are only I/O/status-level failures.
+Status inspect_cache(const CachePaths& paths, bool& fresh);
+
+// Extracts text and images into paths.temp_dir and atomically replaces
+// paths.dir. On failure the old cache is kept and temp_dir is removed.
+Status build_cache(const CachePaths& paths, std::string& detail);
+
+// cache_paths + inspect + build. `info.fresh` reports whether an existing
+// cache was reused.
+Status ensure_cache(const char* epub, CacheInfo& info, std::string& detail);
+
+}  // namespace reader::epub

@@ -1,0 +1,30 @@
+#pragma once
+
+// 灰度图片抖动 —— 移植自 /home/mixpaff/READER/main/image_dither.h。
+//
+// 用行回调而不是整幅浮点图：源图按行取亮度，误差也只保留 3 行，
+// 480x800 的图只占约 5.8 KB 临时内存。
+
+#include <cstdint>
+
+#include "pal/pal_err.h"
+
+namespace reader::image {
+
+// 亮度行提供者。callback 把源图 (src_x, src_y) 起 count 个像素的亮度
+// 填进 dst[0..count-1]，值域 0..255。src_y 是自上而下的逻辑行号，
+// 行序转换（例如 BMP 的 bottom-up）由回调自己处理。
+struct LumaRowSource {
+  void* ctx = nullptr;
+  void (*load)(void* ctx, int src_x, int src_y, int count, float* dst) = nullptr;
+};
+
+// 把源图居中裁剪到 frame_width x frame_height 的 16 级灰度帧，
+// frame16 每像素 1 字节，0=黑 15=白；源图以外的区域保持白色。
+// floyd_steinberg=false 用 Atkinson，true 用 Floyd-Steinberg；
+// gamma 在量化前作用到亮度上。
+reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_height,
+                           uint8_t* frame16, int frame_width, int frame_height,
+                           bool floyd_steinberg, float gamma, bool clear_output = true);
+
+}  // namespace reader::image

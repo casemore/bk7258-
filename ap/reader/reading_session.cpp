@@ -1,0 +1,192 @@
+// READER 阅读会话实现
+
+#include "reading_session.h"
+
+#include "config.h"
+#include "pal/pal_log.h"
+#include "pal/pal_time.h"
+#include "reader_progress.h"
+
+#define TAG "reader.reading"
+
+namespace reader::reading {
+
+reader_err_t Session::open(const std::string& path, text::OpenOptions options,
+                           const std::string& progress_path, bool restore_progress) {
+  if (is_current(path)) return READER_OK;
+
+  close();
+
+  const reader_err_t result = reader_.open(path.c_str(), options);
+  if (result != READER_OK) {
+    PAL_LOGE(TAG, "cannot open %s: %s", path.c_str(), reader_err_name(result));
+    last_error_ = result;
+    return result;
+  }
+
+  /* 保存的 SD 字体只存了文件名，开机时字体系统初始化早于 SD 挂载，
+   * 真正的加载推迟到这里；这也保证下面的排版签名用的是实际生效的字体。 */
+  const reader_err_t font_result = font::discover_sd_fonts();
+  if (font_result != READER_OK && font_result != READER_ERR_NOT_FOUND) {
+    PAL_LOGW(TAG, "SD font load failed: %s", reader_err_name(font_result));
+  }
+
+  /* 读取/重建分页索引：.ridx 命中就直接加载，缺失或失效就现场排版。
+   * 移植时漏掉了这一步——Session 的文档写着"会尝试读取 .ridx；缺失或
+   * 失效时按需重建"，但实现里没人调用 Reader::build_index()，index_ 一直
+   * 是空的，于是书能打开、page_count() 却是 0，正文渲染成空白。
+   * 大书首次排版要几十秒（日志里能看到 index block / index progress）。 */
+  PAL_LOGI(TAG, "indexing %s (first open of a large book can take a while)", path.c_str());
+  text::PageIndex index;
+  const reader_err_t index_result = reader_.build_index(index);
+  if (index_result != READER_OK || reader_.page_count() == 0) {
+    PAL_LOGE(TAG, "cannot index %s: %s", path.c_str(), reader_err_name(index_result));
+    last_error_ = (index_result != READER_OK) ? index_result : READER_ERR_INVALID_SIZE;
+    reader_.close();
+    return last_error_;
+  }
+
+  path_ = path;
+  progress_path_ = progress_path.empty() ? path : progress_path;
+
+  /* 恢复进度：索引已经在上面加载/重建，这里把保存的字节偏移换算成页码。 */
+  uint64_t offset = 0;
+  bool found = false;
+  if (restore_progress) {
+    const reader_err_t progress_result = progress::load(progress_path_, offset, found);
+    if (progress_result != READER_OK) {
+      PAL_LOGW(TAG, "progress load failed: %s", reader_err_name(progress_result));
+    }
+  }
+
+  uint32_t start_page = 0;
+  if (found) {
+    start_page = reader_.page_for_offset(offset);
+    PAL_LOGI(TAG, "resuming at offset %llu -> page %u/%u",
+             (unsigned long long)offset,
+             (unsigned)start_page,
+             (unsigned)reader_.page_count());
+  }
+
+  const reader_err_t page_result = load_page(start_page);
+  if (page_result != READER_OK) return page_result;
+
+  pages_since_save_ = 0;
+  save_pending_ = false;
+
+  PAL_LOGI(TAG, "opened %s: %u pages, %u chapters",
+           path.c_str(), (unsigned)reader_.page_count(),
+           (unsigned)reader_.chapters().size());
+  return READER_OK;
+}
+
+void Session::close() {
+  if (reader_.open()) {
+    save_progress();
+  }
+  reader_.close();
+  path_.clear();
+  progress_path_.clear();
+  page_text_.clear();
+  page_ = 0;
+  save_pending_ = false;
+  pages_since_save_ = 0;
+}
+
+bool Session::is_current(const std::string& path) const {
+  return reader_.open() && path_ == path;
+}
+
+reader_err_t Session::load_page(uint32_t page) {
+  if (!reader_.open()) return READER_ERR_INVALID_STATE;
+
+  const uint32_t total = reader_.page_count();
+  if (total == 0) {
+    page_text_.clear();
+    page_ = 0;
+    return READER_OK;
+  }
+
+  const uint32_t clamped = (page < total) ? page : (total - 1);
+
+  std::string text;
+  const reader_err_t result = reader_.read_page(clamped, text);
+  if (result != READER_OK) {
+    PAL_LOGE(TAG, "read_page(%u) failed: %s", (unsigned)clamped, reader_err_name(result));
+    last_error_ = result;
+    return result;
+  }
+
+  page_ = clamped;
+  page_text_.swap(text);
+  last_error_ = READER_OK;
+  return READER_OK;
+}
+
+bool Session::turn(int delta) {
+  if (!reader_.open()) return false;
+
+  const int64_t target = static_cast<int64_t>(page_) + delta;
+  if (target < 0) return false;
+  const uint32_t total = reader_.page_count();
+  if (total == 0 || static_cast<uint64_t>(target) >= total) return false;
+
+  if (load_page(static_cast<uint32_t>(target)) != READER_OK) return false;
+
+  ++pages_since_save_;
+  if (!save_pending_) {
+    save_pending_ = true;
+    save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
+  }
+  return true;
+}
+
+reader_err_t Session::go_to_page(uint32_t page) {
+  if (!reader_.open()) return READER_ERR_INVALID_STATE;
+  return load_page(page);
+}
+
+reader_err_t Session::go_to_chapter(size_t index) {
+  if (!reader_.open()) return READER_ERR_INVALID_STATE;
+  const auto& chapters = reader_.chapters();
+  if (index >= chapters.size()) return READER_ERR_INVALID_ARG;
+
+  const reader_err_t result = load_page(chapters[index].page);
+  if (result != READER_OK) return result;
+
+  ++pages_since_save_;
+  save_pending_ = true;
+  save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
+  return READER_OK;
+}
+
+void Session::save_progress() {
+  if (!reader_.open()) return;
+
+  const uint64_t offset = reader_.page_offset(page_);
+  const reader_err_t result = progress::save(progress_path_, offset);
+  if (result != READER_OK) {
+    PAL_LOGW(TAG, "progress save failed: %s", reader_err_name(result));
+    return;
+  }
+
+  pages_since_save_ = 0;
+  save_pending_ = false;
+}
+
+void Session::maybe_save_progress(uint32_t now_ms) {
+  if (!reader_.open()) return;
+
+  /* 每 20 页强制落盘：防止用户直接拔电时丢掉整本书的进度。 */
+  if (pages_since_save_ >= PROGRESS_SAVE_EVERY_N_PAGES) {
+    save_progress();
+    return;
+  }
+
+  /* 其余情况走 10 秒防抖：继续翻页会重置计时。 */
+  if (save_pending_ && static_cast<int32_t>(now_ms - save_deadline_ms_) >= 0) {
+    save_progress();
+  }
+}
+
+}  // namespace reader::reading

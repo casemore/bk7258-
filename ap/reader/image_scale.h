@@ -1,0 +1,47 @@
+#pragma once
+
+// 图片几何与行缩放 —— 从"解码器给出的原始分辨率"走到"480x800 页面的 16 级灰度"。
+//
+// 纯计算：不分配内存、不碰 EPD、不依赖 SDK，固件与宿主单测共用同一份。
+// 供 JPEG 行模式（YUYV 条带）和 tjpgd（灰度/RGB 行）两种后端调用。
+
+#include <cstddef>
+#include <cstdint>
+
+namespace reader::image {
+
+// cover 几何：填满页面后居中裁剪；两边都装得下时 1:1 不放大、居中留白。
+// 与上游 READER/jpeg_geometry 的语义一致。只有一轴溢出时按较大的缩放比贴合
+// （此时另一轴可能被放大，例如 400x2000 的竖长图进 480x800）。
+struct Cover {
+  int src_x0 = 0;       // 源图裁剪起点
+  int src_y0 = 0;
+  int src_w = 0;        // 参与映射的源像素数
+  int src_h = 0;
+  int dst_w = 0;        // 输出像素数（<= 页面尺寸）
+  int dst_h = 0;
+  int offset_x = 0;     // 输出在页面中的落点（居中）
+  int offset_y = 0;
+  bool scaled = false;  // 是否需要重采样（false = 1:1 裁剪）
+};
+
+Cover compute_cover(int src_w, int src_h, int page_w, int page_h);
+
+// bounds[i] = src_begin + i * src_count / dst_count，长度 dst_count + 1。
+// 目标像素 i 取源区间 [bounds[i], bounds[i+1]) 的 box 平均；
+// 源行方向（垂直）也用同一函数，得到每个目标行覆盖的源行区间。
+void build_bounds(int src_begin, int src_count, int dst_count, int* bounds);
+
+// 行内缩放。bounds 见上，指向该行。
+//
+// y_index：YUYV 里 Y 在像素对内的字节下标。BK 硬件默认输出 YUYV =
+// (Y0,U,Y1,V) → 0；若实测拿到的是 (Cb,Y,Cr,Y) → 1。第一次跑通时确认一次，
+// 之后固定。灰度行（tjpgd JD_FORMAT_Grayscale）用 scale_row_gray。
+void scale_row_yuyv(const uint8_t* row, const int* bounds, int dst_count, int y_index,
+                    uint8_t* luma);
+void scale_row_gray(const uint8_t* row, const int* bounds, int dst_count, uint8_t* luma);
+
+// 1:1 取亮度。
+void copy_row_yuyv(const uint8_t* row, int count, int y_index, uint8_t* luma);
+
+}  // namespace reader::image

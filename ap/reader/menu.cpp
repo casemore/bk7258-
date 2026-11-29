@@ -1,0 +1,302 @@
+#include "menu.h"
+
+#include <algorithm>
+
+#include "config.h"
+#include "display_settings.h"
+#include "pal/pal_log.h"
+#include "font_settings.h"
+#include "reader_font.h"
+#include "recent_files.h"
+
+namespace reader::ui {
+namespace {
+constexpr char TAG[] = "ui";
+
+bool is(input::Button button, input::EventType type, const input::Event& event) {
+  return event.button == button && event.type == type;
+}
+}
+
+reader_err_t StateMachine::start() {
+  state_ = State::MainMenu;
+  menu_item_ = MenuItem::TxtReading;
+  settings_selected_ = 0;
+  PAL_LOGI(TAG, "state=main menu");
+  browser_.open(SD_MOUNT_POINT);
+  return READER_OK;
+}
+
+void StateMachine::enter(State state) {
+  state_ = state;
+  if (state == State::JumpMenu) {
+    jump_target_page_ = -1;
+    jump_selected_ = 0;
+    jump_first_ = 0;
+  }
+  PAL_LOGI(TAG, "state=%u", static_cast<unsigned>(state));
+}
+
+void StateMachine::on_input(const input::Event& event) {
+  switch (state_) {
+    case State::MainMenu: handle_main_menu(event); break;
+    case State::FileBrowser: handle_file_browser(event); break;
+    case State::Reader: handle_reader(event); break;
+    case State::JumpMenu: handle_jump_menu(event); break;
+    case State::ImageViewer: handle_image_viewer(event); break;
+    case State::WiFiFileMgr: handle_wifi_file_mgr(event); break;
+    case State::BleImageRx: handle_ble_receiver(event); break;
+    case State::Settings: handle_settings(event); break;
+    case State::About: handle_about(event); break;
+    default: break;
+  }
+}
+
+void StateMachine::handle_main_menu(const input::Event& event) {
+  if (is(input::Button::Up, input::EventType::Release, event)) {
+    const auto value = static_cast<unsigned>(menu_item_);
+    menu_item_ = static_cast<MenuItem>((value + static_cast<unsigned>(MenuItem::Count) - 1) % static_cast<unsigned>(MenuItem::Count));
+    PAL_LOGI(TAG, "main menu selection=%u", static_cast<unsigned>(menu_item_));
+  } else if (is(input::Button::Down, input::EventType::Release, event)) {
+    const auto value = static_cast<unsigned>(menu_item_);
+    menu_item_ = static_cast<MenuItem>((value + 1) % static_cast<unsigned>(MenuItem::Count));
+    PAL_LOGI(TAG, "main menu selection=%u", static_cast<unsigned>(menu_item_));
+  } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
+    if (menu_item_ == MenuItem::TxtReading) {
+      /* 主菜单是文件的“根入口”：每次从这里进入都回到 SD 根目录。
+       * 从阅读页/图片查看器返回文件浏览时有意保留当前目录（方便换书），
+       * 但浏览器里没有返回上一级的按键；如果这里不重置，进过一次子目录
+       * 后就再也选不到其它目录了。 */
+      const reader_err_t result = browser_.open(SD_MOUNT_POINT);
+      if (result != READER_OK)
+        PAL_LOGW(TAG, "cannot open SD root: %s", reader_err_name(result));
+      enter(State::FileBrowser);
+    }
+    else if (menu_item_ == MenuItem::WiFiFileTransfer) enter(State::WiFiFileMgr);
+    else if (menu_item_ == MenuItem::BleFileTransfer) enter(State::BleImageRx);
+    else if (menu_item_ == MenuItem::Settings) enter(State::Settings);
+    else if (menu_item_ == MenuItem::About) enter(State::About);
+  }
+}
+
+void StateMachine::handle_settings(const input::Event& event) {
+  constexpr int kItemCount = 9;  // Face, GrayAA, Image16, Dither, Gamma, Invert, Progress, Separator, Back
+  if (is(input::Button::Up, input::EventType::Release, event)) {
+    settings_selected_ = ((settings_selected_ + kItemCount) - 1) % kItemCount;
+    PAL_LOGI(TAG, "settings selection=%d", settings_selected_);
+  } else if (is(input::Button::Down, input::EventType::Release, event)) {
+    settings_selected_ = (settings_selected_ + 1) % kItemCount;
+    PAL_LOGI(TAG, "settings selection=%d", settings_selected_);
+  } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    settings_selected_ = 0;
+    enter(State::MainMenu);
+  } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
+    if (settings_selected_ == 0) {
+      // Cycle SD fonts; retain embedded serif/sans fallback if none are installed.
+      reader_err_t result = font::select_next_font();
+      if (result == READER_ERR_NOT_FOUND)
+        result = font::set_font(font::Face::Serif, 32);
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: selected font %s (%u bpp)", font::current_font_name(),
+                 static_cast<unsigned>(font::body_font_bpp()));
+        if (display::reader_gray_antialias() && !font::body_font_is_gray4()) {
+          PAL_LOGW(TAG, "reader gray antialias is enabled but the selected font is 1bpp");
+        }
+      } else {
+        PAL_LOGW(TAG, "settings: failed to select next font: %s", reader_err_name(result));
+      }
+    } else if (settings_selected_ == 1) {
+      const reader_err_t result = display::toggle_reader_gray_antialias();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        const uint8_t required_bpp = display::reader_gray_antialias() ? 2 : 1;
+        const reader_err_t font_result = font::set_required_bpp(required_bpp);
+        PAL_LOGI(TAG, "settings: reader gray antialias=%d (font rotation: %u bpp)",
+                 display::reader_gray_antialias(), static_cast<unsigned>(required_bpp));
+        if (font_result == READER_ERR_NOT_FOUND) {
+          PAL_LOGW(TAG, "no %u bpp font installed; current font remains active",
+                   static_cast<unsigned>(required_bpp));
+        } else if (font_result != READER_OK) {
+          PAL_LOGW(TAG, "cannot switch to %u bpp font: %s",
+                   static_cast<unsigned>(required_bpp), reader_err_name(font_result));
+        }
+      } else {
+        PAL_LOGW(TAG, "settings: failed to toggle gray antialias: %s",
+                 reader_err_name(result));
+      }
+    } else if (settings_selected_ == 2) {
+      const reader_err_t result = display::toggle_image_gray16();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: image_gray16=%d", display::image_gray16());
+      }
+    } else if (settings_selected_ == 3) {
+      const reader_err_t result = display::toggle_image_floyd_dither();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: image dither=%s",
+                 display::image_floyd_dither() ? "Floyd-Steinberg" : "Atkinson");
+      } else {
+        PAL_LOGW(TAG, "settings: failed to toggle image dither: %s",
+                 reader_err_name(result));
+      }
+    } else if (settings_selected_ == 4) {
+      // Cycle image gamma 1.0 -> 3.0 in 0.2 steps, wrapping back to 1.0.
+      const reader_err_t result = display::cycle_image_gamma();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: image gamma=%.1f", display::image_gamma());
+      } else {
+        PAL_LOGW(TAG, "settings: failed to cycle image gamma: %s", reader_err_name(result));
+      }
+    } else if (settings_selected_ == 5) {
+      const reader_err_t result = display::toggle_inverted();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: inverted=%d", display::inverted());
+      } else {
+        PAL_LOGW(TAG, "settings: failed to toggle inversion: %s", reader_err_name(result));
+      }
+    } else if (settings_selected_ == 6) {
+      // Toggle progress bar
+      const reader_err_t result = display::toggle_show_progress_bar();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: progress_bar=%d", display::show_progress_bar());
+      } else {
+        PAL_LOGW(TAG, "settings: failed to toggle progress bar: %s", reader_err_name(result));
+      }
+    } else if (settings_selected_ == 7) {
+      // Toggle separator
+      const reader_err_t result = display::toggle_show_separator();
+      if (result == READER_OK) {
+        settings_changed_ = true;
+        PAL_LOGI(TAG, "settings: separator=%d", display::show_separator());
+      } else {
+        PAL_LOGW(TAG, "settings: failed to toggle separator: %s", reader_err_name(result));
+      }
+    } else if (settings_selected_ == 8) {
+      // Back
+      settings_selected_ = 0;
+      enter(State::MainMenu);
+    }
+  }
+}
+
+void StateMachine::handle_file_browser(const input::Event& event) {
+  if (is(input::Button::Up, input::EventType::Release, event)) {
+    browser_.select_previous();
+  } else if (is(input::Button::Down, input::EventType::Release, event)) {
+    browser_.select_next();
+  } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    enter(State::MainMenu);
+  } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
+    const browser::Entry* selected = browser_.selected_entry();
+    if (selected != nullptr && selected->kind == browser::EntryKind::Directory) {
+      if (browser_.enter_selected() != READER_OK) PAL_LOGW(TAG, "cannot enter selected directory");
+    } else if (selected != nullptr) {
+      reader::recent::record(selected->path);
+      if (selected->kind == browser::EntryKind::TextFile) {
+        /* name 是 UTF-8；path 是 FatFs 的 GBK 字节，只用于实际打开。 */
+        PAL_LOGI(TAG, "selected TXT file: %s", selected->name.c_str());
+        enter(State::Reader);
+      } else if (selected->kind == browser::EntryKind::EpubFile) {
+        PAL_LOGI(TAG, "selected EPUB file: %s", selected->name.c_str());
+        enter(State::Reader);
+      } else if (selected->kind == browser::EntryKind::BmpFile) {
+        PAL_LOGI(TAG, "selected BMP file: %s", selected->name.c_str());
+        enter(State::ImageViewer);
+      } else if (selected->kind == browser::EntryKind::JpegFile) {
+        PAL_LOGI(TAG, "selected JPEG file: %s", selected->name.c_str());
+        enter(State::ImageViewer);
+      }
+    }
+  }
+}
+
+void StateMachine::handle_reader(const input::Event& event) {
+  if (is(input::Button::Up, input::EventType::Release, event)) { reader_page_delta_ = -1; PAL_LOGI(TAG, "reader previous page"); }
+  else if (is(input::Button::Down, input::EventType::Release, event)) { reader_page_delta_ = 1; PAL_LOGI(TAG, "reader next page"); }
+  else if (is(input::Button::Confirm, input::EventType::DoubleClick, event)) enter(State::JumpMenu);
+  else if (is(input::Button::Confirm, input::EventType::LongPress, event)) enter(State::FileBrowser);
+  else if (is(input::Button::Confirm, input::EventType::Release, event)) {
+    reader_fast_refresh_ = true;
+    PAL_LOGI(TAG, "reader fast refresh");
+  }
+}
+
+void StateMachine::handle_jump_menu(const input::Event& event) {
+  constexpr int kVisibleRows = 8;
+  constexpr int kLongJump = 4;
+
+  if (is(input::Button::Up, input::EventType::Release, event)) {
+    if (jump_selected_ > 0) --jump_selected_;
+    if (jump_selected_ < jump_first_) jump_first_ = jump_selected_;
+    PAL_LOGI(TAG, "jump menu selection=%d", jump_selected_);
+  } else if (is(input::Button::Down, input::EventType::Release, event)) {
+    ++jump_selected_;
+    if (jump_selected_ >= jump_first_ + kVisibleRows) jump_first_ = jump_selected_ - kVisibleRows + 1;
+    PAL_LOGI(TAG, "jump menu selection=%d", jump_selected_);
+  } else if (is(input::Button::Up, input::EventType::LongPress, event) ||
+             is(input::Button::Up, input::EventType::LongPressRepeat, event)) {
+    if (jump_selected_ > 0) {
+      jump_selected_ = std::max(0, jump_selected_ - kLongJump);
+    }
+    if (jump_selected_ < jump_first_) jump_first_ = jump_selected_;
+    PAL_LOGI(TAG, "jump menu selection=%d (long up)", jump_selected_);
+  } else if (is(input::Button::Down, input::EventType::LongPress, event) ||
+             is(input::Button::Down, input::EventType::LongPressRepeat, event)) {
+    jump_selected_ += kLongJump;
+    if (jump_selected_ >= jump_first_ + kVisibleRows) jump_first_ = jump_selected_ - kVisibleRows + 1;
+    PAL_LOGI(TAG, "jump menu selection=%d (long down)", jump_selected_);
+  } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    jump_selected_ = 0;
+    jump_first_ = 0;
+    jump_target_page_ = -1;
+    enter(State::Reader);
+  } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
+    PAL_LOGI(TAG, "jump menu confirm: selected=%d", jump_selected_);
+    jump_target_page_ = jump_selected_;
+    jump_selected_ = 0;
+    jump_first_ = 0;
+    enter(State::Reader);
+  }
+}
+
+void StateMachine::handle_image_viewer(const input::Event& event) {
+  if (is(input::Button::Up, input::EventType::Release, event)) {
+    image_nav_delta_ = -1;
+    PAL_LOGI(TAG, "image viewer previous");
+  } else if (is(input::Button::Down, input::EventType::Release, event)) {
+    image_nav_delta_ = 1;
+    PAL_LOGI(TAG, "image viewer next");
+  } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    PAL_LOGI(TAG, "image viewer return to file browser");
+    enter(State::FileBrowser);
+  }
+  // Confirm(Release) is intentionally no-op.
+}
+
+void StateMachine::handle_about(const input::Event& event) {
+  if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    PAL_LOGI(TAG, "exiting about screen");
+    enter(State::MainMenu);
+  }
+}
+
+void StateMachine::handle_wifi_file_mgr(const input::Event& event) {
+  if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    PAL_LOGI(TAG, "exiting wifi file manager");
+    enter(State::MainMenu);
+  }
+}
+
+void StateMachine::handle_ble_receiver(const input::Event& event) {
+  if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
+    PAL_LOGI(TAG, "exiting ble receiver");
+    enter(State::MainMenu);
+  }
+}
+
+}  // namespace reader::ui
