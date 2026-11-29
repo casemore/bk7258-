@@ -179,6 +179,45 @@ static void test_contain() {
   }
 }
 
+// ── fill 几何（ESP32-S3 的 cover-without-upscale）──────────────
+static void test_fill() {
+  {
+    // 横图：不放大，宽度裁到 480，高度 480 居中留白。
+    const Cover c = compute_fill(640, 480, 480, 800);
+    expect(!c.scaled, "fill: 640x480 no upscale");
+    expect_eq(c.dst_w, 480, "fill: 640x480 dst_w");
+    expect_eq(c.dst_h, 480, "fill: 640x480 dst_h");
+    expect_eq(c.src_x0, 80, "fill: 640x480 crop x");
+    expect_eq(c.offset_y, 160, "fill: 640x480 centred y");
+  }
+  {
+    // 轻微竖长：按宽度缩到 480x800，垂直裁 59 行。
+    const Cover c = compute_fill(1080, 1919, 480, 800);
+    expect(c.scaled, "fill: 1080x1919 scaled");
+    expect_eq(c.dst_w, 480, "fill: 1080x1919 dst_w");
+    expect_eq(c.dst_h, 800, "fill: 1080x1919 dst_h");
+    expect_eq(c.src_w, 1080, "fill: 1080x1919 full width");
+    expect_eq(c.src_h, 1800, "fill: 1080x1919 cropped height");
+    expect_eq(c.src_y0, 59, "fill: 1080x1919 crop y");
+  }
+  {
+    // 窄竖图：不放大，保留 400x800，左右留白。
+    const Cover c = compute_fill(400, 1000, 480, 800);
+    expect(!c.scaled, "fill: 400x1000 no upscale");
+    expect_eq(c.dst_w, 400, "fill: 400x1000 dst_w");
+    expect_eq(c.dst_h, 800, "fill: 400x1000 dst_h");
+    expect_eq(c.src_y0, 100, "fill: 400x1000 crop y");
+    expect_eq(c.offset_x, 40, "fill: 400x1000 centred x");
+  }
+  {
+    const Cover c = compute_fill(320, 240, 480, 800);
+    expect(!c.scaled, "fill: small image stays 1:1");
+    expect_eq(c.dst_w, 320, "fill: small image dst_w");
+    expect_eq(c.offset_x, 80, "fill: small image centred x");
+    expect_eq(c.offset_y, 280, "fill: small image centred y");
+  }
+}
+
 // ── 抖动 + 桶位平面 ──────────────────────────────────────────
 static void test_dither() {
   constexpr int W = 480;
@@ -321,6 +360,7 @@ static void test_pack() {
 int main() {
   test_cover();
   test_contain();
+  test_fill();
   test_scale();
   test_dither();
   test_pack();

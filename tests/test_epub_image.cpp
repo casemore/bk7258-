@@ -148,11 +148,11 @@ void check_progressive() {
   std::free(frame16);
 }
 
-// 640x480 横图 contain 到 480x800：缩小为 480x360，上下留白。
+// 640x480 横图按 fill（cover 但不放大）：裁宽到 480x480，上下留白。
 // 旧实现 baseline 走 cover（裁成 288x480 再放大，垂直空区间留白行），
 // progressive 则只做中心裁剪、不缩放。这里检查图像区域每一行都有内容，
 // 且上下确实留白。
-void check_upscale(const char* name) {
+void check_fill(const char* name) {
   const std::string path = std::string(EPUB_FIXTURE_DIR) + "/" + name;
   auto* frame16 = static_cast<uint8_t*>(std::malloc(kWidth * kHeight));
   assert(frame16 != nullptr);
@@ -162,7 +162,7 @@ void check_upscale(const char* name) {
          READER_OK);
 
   const reader::image::Cover cover =
-      reader::image::compute_contain(640, 480, kWidth, kHeight);
+      reader::image::compute_fill(640, 480, kWidth, kHeight);
   assert(cover.dst_w == kWidth);
   assert(cover.dst_h > 0 && cover.dst_h < kHeight);
   for (int y = cover.offset_y; y < cover.offset_y + cover.dst_h; ++y) {
@@ -184,7 +184,7 @@ void check_upscale(const char* name) {
 }
 
 // 1374x2048 progressive：这张图的默认 stb 峰值约 15 MB，会 OOM；本地
-// Y-only 补丁后峰值约 8.1 MiB。这里同时验证 contain 缩放和 Y 通道内容。
+// Y-only 补丁后峰值约 8.1 MiB。这里同时验证 fill 缩放和 Y 通道内容。
 void check_large_progressive() {
   const std::string path =
       std::string(EPUB_FIXTURE_DIR) + "/progressive_large.jpg";
@@ -196,9 +196,9 @@ void check_large_progressive() {
          READER_OK);
 
   const reader::image::Cover cover =
-      reader::image::compute_contain(1374, 2048, kWidth, kHeight);
+      reader::image::compute_fill(1374, 2048, kWidth, kHeight);
   assert(cover.dst_w == kWidth);
-  assert(cover.dst_h > 0 && cover.dst_h < kHeight);
+  assert(cover.dst_h == kHeight);
   for (int y = cover.offset_y; y < cover.offset_y + cover.dst_h; ++y) {
     bool has_ink = false;
     for (int x = 0; x < cover.dst_w; ++x) {
@@ -209,7 +209,6 @@ void check_large_progressive() {
     }
     assert(has_ink);
   }
-  assert(frame16[0] == 15);
   std::free(frame16);
 }
 
@@ -250,10 +249,10 @@ int main() {
   check_progressive();
 
   // 放大路径：baseline 和 progressive 都必须真正缩放，且不能有白行。
-  check_upscale("upscale_baseline.jpg");
-  check_upscale("upscale_progressive.jpg");
+  check_fill("upscale_baseline.jpg");
+  check_fill("upscale_progressive.jpg");
 
-  // 2.8 MP progressive：验证 Y-only 低内存解码 + contain 缩放。
+  // 2.8 MP progressive：验证 Y-only 低内存解码 + fill 缩放。
   check_large_progressive();
 
   // BMP：300x400，两轴都装得下 → 1:1 居中，四角留白。

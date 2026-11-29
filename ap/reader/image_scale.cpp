@@ -1,5 +1,7 @@
 #include "image_scale.h"
 
+#include <algorithm>
+
 namespace reader::image {
 namespace {
 
@@ -96,6 +98,67 @@ Cover compute_contain(int src_w, int src_h, int page_w, int page_h) {
   if (c.dst_w < 1) c.dst_w = 1;
   if (c.dst_h < 1) c.dst_h = 1;
   c.scaled = true;
+  return c;
+}
+
+Cover compute_fill(int src_w, int src_h, int page_w, int page_h) {
+  Cover c;
+  if (src_w <= 0 || src_h <= 0 || page_w <= 0 || page_h <= 0) return c;
+
+  // 比较 page_w/src_w 与 page_h/src_h，避免浮点。
+  const long long ratio_w = static_cast<long long>(page_w) * src_h;
+  const long long ratio_h = static_cast<long long>(page_h) * src_w;
+
+  if (ratio_w >= ratio_h) {
+    if (page_w < src_w) {
+      // 宽度贴合页面后仍高于页面：按宽度缩，再垂直居中裁剪。
+      c.dst_w = page_w;
+      const long long scaled_h =
+          (static_cast<long long>(src_h) * page_w + src_w - 1) / src_w;
+      c.dst_h = static_cast<int>(min_ll(scaled_h, page_h));
+      const long long crop_h =
+          (static_cast<long long>(c.dst_h) * src_w + page_w - 1) / page_w;
+      c.src_w = src_w;
+      c.src_h = static_cast<int>(min_ll(crop_h, src_h));
+      c.src_y0 = (src_h - c.src_h) / 2;
+      c.offset_y = (page_h - c.dst_h) / 2;
+      c.scaled = true;
+    } else {
+      // 不放大：只裁掉超过页面的部分。
+      c.src_w = std::min(src_w, page_w);
+      c.src_h = std::min(src_h, page_h);
+      c.src_x0 = (src_w - c.src_w) / 2;
+      c.src_y0 = (src_h - c.src_h) / 2;
+      c.dst_w = c.src_w;
+      c.dst_h = c.src_h;
+      c.offset_x = (page_w - c.dst_w) / 2;
+      c.offset_y = (page_h - c.dst_h) / 2;
+    }
+  } else {
+    if (page_h < src_h) {
+      // 高度贴合页面后仍宽于页面：按高度缩，再水平居中裁剪。
+      c.dst_h = page_h;
+      const long long scaled_w =
+          (static_cast<long long>(src_w) * page_h + src_h - 1) / src_h;
+      c.dst_w = static_cast<int>(min_ll(scaled_w, page_w));
+      const long long crop_w =
+          (static_cast<long long>(c.dst_w) * src_h + page_h - 1) / page_h;
+      c.src_h = src_h;
+      c.src_w = static_cast<int>(min_ll(crop_w, src_w));
+      c.src_x0 = (src_w - c.src_w) / 2;
+      c.offset_x = (page_w - c.dst_w) / 2;
+      c.scaled = true;
+    } else {
+      c.src_w = std::min(src_w, page_w);
+      c.src_h = std::min(src_h, page_h);
+      c.src_x0 = (src_w - c.src_w) / 2;
+      c.src_y0 = (src_h - c.src_h) / 2;
+      c.dst_w = c.src_w;
+      c.dst_h = c.src_h;
+      c.offset_x = (page_w - c.dst_w) / 2;
+      c.offset_y = (page_h - c.dst_h) / 2;
+    }
+  }
   return c;
 }
 

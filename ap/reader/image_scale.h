@@ -32,6 +32,11 @@ Cover compute_cover(int src_w, int src_h, int page_w, int page_h);
 // 图片查看器/插图使用这个版本，避免横图被裁成窄条后大幅放大。
 Cover compute_contain(int src_w, int src_h, int page_w, int page_h);
 
+// fill 几何（对齐 ESP32-S3 的 compute_cover_target）：cover 到页面，
+// 但绝不放大。能填满就居中裁掉超出部分；某一轴装不下就留白。
+// 与 compute_cover 的区别：不会为了填满而把小图/窄图放大。
+Cover compute_fill(int src_w, int src_h, int page_w, int page_h);
+
 // bounds[i] = src_begin + i * src_count / dst_count，长度 dst_count + 1。
 // 目标像素 i 取源区间 [bounds[i], bounds[i+1]) 的 box 平均；
 // 源行方向（垂直）也用同一函数，得到每个目标行覆盖的源行区间。

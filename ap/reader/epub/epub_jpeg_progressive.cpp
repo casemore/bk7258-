@@ -43,10 +43,10 @@ void load_gray_row(void* ctx, int src_x, int src_y, int count, float* dst) {
   }
 }
 
-// 把整幅灰度图按 contain 几何缩放成 dst_w x dst_h。水平方向用
+// 把整幅灰度图按 fill 几何缩放成 dst_w x dst_h。水平方向用
 // scale_row_gray（缩小 box、放大双线性）；垂直缩小做平均，放大时
 // 空区间复制最近的源行——不能留白。
-bool scale_gray_to_fit(const uint8_t* gray, int width, int height,
+bool scale_gray_to_fill(const uint8_t* gray, int width, int height,
                        const image::Cover& cover, uint8_t* out) {
   if (gray == nullptr || out == nullptr) return false;
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 ||
@@ -193,7 +193,7 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
   }
 
   const image::Cover cover =
-      image::compute_contain(width, height, page_width, page_height);
+      image::compute_fill(width, height, page_width, page_height);
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 ||
       cover.src_h <= 0) {
     stbi_image_free(gray);
@@ -201,8 +201,8 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
   }
 
   // 关键：render_gray16 只做居中裁剪/1:1 摆放，不会缩放。progressive
-  // 图必须先按 contain 几何缩放到 <= 页面大小，否则大图只会显示中心一块，
-  // 看起来像“像素错位/锯齿”。
+  // 图必须先按 fill 几何（cover 但不放大）缩放到 <= 页面大小，否则大图
+  // 只会显示中心一块，看起来像“像素错位/锯齿”。
   uint8_t* scaled = nullptr;
   const uint8_t* display = gray;
   int display_w = width;
@@ -217,7 +217,7 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
                static_cast<unsigned>(scaled_bytes));
       return READER_ERR_NO_MEM;
     }
-    if (!scale_gray_to_fit(gray, width, height, cover, scaled)) {
+    if (!scale_gray_to_fill(gray, width, height, cover, scaled)) {
       stbi_image_free(gray);
       pal_psram_free(scaled);
       return READER_ERR_NO_MEM;
@@ -230,7 +230,7 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
   }
 
   PAL_LOGI(TAG,
-           "JPEG soft=stb %dx%d progressive -> fit %dx%d @(%d,%d), page "
+           "JPEG soft=stb %dx%d progressive -> fill %dx%d @(%d,%d), page "
            "%dx%d %s",
            width, height, display_w, display_h, cover.offset_x, cover.offset_y,
            page_width, page_height, path);

@@ -243,7 +243,7 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
     return READER_ERR_INVALID_SIZE;
   }
   const image::Cover cover =
-      image::compute_contain(src_w, src_h, page_width, page_height);
+      image::compute_fill(src_w, src_h, page_width, page_height);
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 || cover.src_h <= 0) {
     release_jpeg(ctx, pool);
     return READER_ERR_INVALID_SIZE;

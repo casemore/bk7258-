@@ -108,7 +108,7 @@ python3 projects/reader/tools/flash_table.py
 
 其中 `test_epub_image` 用真实的 tjpgd / bmp_decoder 解码夹具里的
 baseline JPEG、BMP，以及 `progressive.jpg`（SOF2，走 stb_image 兜底），
-还覆盖 `upscale_baseline.jpg` / `upscale_progressive.jpg` 的 contain
+还覆盖 `upscale_baseline.jpg` / `upscale_progressive.jpg` 的 fill
 缩放（不能出现白行），以及 `progressive_large.jpg`（1374x2048，验证
 Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
 `test_file_browser` 用假 VFS 验证 `.jpg/.jpeg/.JPG/.JPEG`（含尾随空格、
@@ -139,19 +139,19 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 - 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
   默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
   `epd_display_gray16()`（校准矩阵，很慢，照片质量优先）。
-- 几何：`compute_contain()` 完整显示整张图、只缩小不放大、居中留白；
-  水平缩小用 box 平均，放大用双线性（仅在极端小图路径出现）。JPEG 优先
-  **全分辨率或至少 1.5x 超采样**（单次解码上限约 2.5 MP），再按目标行
-  做 box 平均；避免 1/2 IDCT 在只有 1.2x 缩小时留下 8x8 块边界。
-  横图不会再被裁成窄条后大幅放大。
+- 几何：`compute_fill()`（对齐 ESP32-S3 的 `compute_cover_target`）：
+  cover 到页面但**绝不放大**；能填满就居中裁掉超出部分，某一轴装不下
+  就留白。例如 1080x1919 → 480x800，640x480 → 480x480 居中。
+  JPEG 优先 **全分辨率或至少 1.5x 超采样**（单次解码上限约 2.5 MP），
+  再按目标行做 box 平均；避免 1/2 IDCT 在只有 1.2x 缩小时留下 8x8 块边界。
 - 抖动：Floyd–Steinberg / Atkinson 可选；gamma 可在设置里 1.0~3.0 循环。
 - 独立图片查看器会在文件浏览条目里找 `.bmp / .jpg / .jpeg`：
   上滑/下滑切换下一张/上一张，右滑、长按或点左上角返回文件列表。
 - **每次打开图片都会在串口打印解码器和处理分辨率**，例如：
   ```text
-  JPEG soft=tjpgd 640x480 -> idct 1/1 640x480, crop x[0,640) y[0,480) -> 480x360 @(0,220)
-  JPEG soft=tjpgd 1080x1919 -> idct 1/1 1080x1919, crop x[0,1080) y[0,1919) -> 450x800 @(15,0)
-  JPEG soft=stb 1374x2048 progressive -> fit 480x715 @(0,42), page 480x800
+  JPEG soft=tjpgd 640x480 -> idct 1/1 640x480, crop x[80,560) y[0,480) -> 480x480 @(0,160)
+  JPEG soft=tjpgd 1080x1919 -> idct 1/1 1080x1919, crop x[0,1080) y[59,1859) -> 480x800 @(0,0)
+  JPEG soft=stb 1374x2048 progressive -> fill 480x800 @(0,0), page 480x800
   BMP soft=bmp 300x400 24bpp -> page 480x800
   ```
   当前**没有启用硬件 JPEG 解码**，全部是软件解码：baseline 是
@@ -398,7 +398,7 @@ r  重新扫描 SD 目录
 
 | 区域 | 大小 | 已用 | 占比 |
 | --- | --- | --- | --- |
-| AP FLASH（链接区） | 1088 KB（0x110000） | 1 002 312 B（约 979 KB） | **89.97%** |
+| AP FLASH（链接区） | 1088 KB（0x110000） | 1 002 744 B（约 979 KB） | **90.00%** |
 | AP RAM | 336 KB（0x54000） | 152 604 B | 44.35% |
 | AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
 
