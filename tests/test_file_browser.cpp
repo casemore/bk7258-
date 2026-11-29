@@ -1,0 +1,200 @@
+// 文件浏览扩展名识别回归测试。
+//
+// 用假的 bk_vfs_* 目录后端驱动真实的 Browser::refresh()，验证
+// .jpg / .jpeg / .JPG / .JPEG 都会被列入图片项，而隐藏文件、.ridx、
+// 未支持的扩展名仍被过滤。不需要 SD 卡。
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <utility>
+#include <vector>
+
+#include "bk_vfs_shim.h"
+#include "file_browser.h"
+
+namespace {
+
+struct FakeDir {
+  std::vector<std::string> names;
+  std::vector<bool> is_dir;
+  size_t index = 0;
+  struct dirent entry{};
+};
+
+std::vector<std::pair<std::string, bool>> g_entries;  // name -> is_dir
+std::map<std::string, std::string> g_heads;            // full path -> first bytes
+std::map<int, std::pair<std::string, size_t>> g_open_files;
+std::set<std::string> g_fail_stat;                     // 模拟 f_stat 失败
+int g_next_fd = 10;
+
+void add_entry(const char* name, bool is_dir) {
+  g_entries.emplace_back(name, is_dir);
+}
+
+void set_head(const char* name, std::string head) {
+  g_heads.emplace(std::string("/sdcard/") + name, std::move(head));
+}
+
+}  // namespace
+
+// bk_vfs_shim.h 只前置声明了 struct __dir；宿主测试里给出真实定义。
+struct __dir {
+  FakeDir data;
+};
+
+extern "C" {
+
+DIR* bk_vfs_opendir(const char* name) {
+  (void)name;
+  auto* dir = new __dir;
+  for (const auto& item : g_entries) {
+    dir->data.names.push_back(item.first);
+    dir->data.is_dir.push_back(item.second);
+  }
+  return dir;
+}
+
+int bk_vfs_closedir(DIR* dirp) {
+  delete dirp;
+  return 0;
+}
+
+struct dirent* bk_vfs_readdir(DIR* dirp) {
+  FakeDir& data = dirp->data;
+  if (data.index >= data.names.size()) return nullptr;
+  std::memset(&data.entry, 0, sizeof(data.entry));
+  data.entry.d_type = data.is_dir[data.index] ? 4 : 8;
+  std::snprintf(data.entry.d_name, sizeof(data.entry.d_name), "%s",
+                data.names[data.index].c_str());
+  ++data.index;
+  return &data.entry;
+}
+
+int bk_vfs_stat(const char* pathname, struct stat* statbuf) {
+  if (pathname == nullptr || statbuf == nullptr) return -1;
+  std::string path(pathname);
+  for (const auto& item : g_entries) {
+    const std::string full = std::string("/sdcard/") + item.first;
+    if (full == path) {
+      if (g_fail_stat.count(full) != 0) return -1;
+      std::memset(statbuf, 0, sizeof(*statbuf));
+      statbuf->st_mode = item.second ? S_IFDIR : S_IFREG;
+      statbuf->st_size = 1024;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+// 文件头嗅探用：只对 g_heads 里登记的文件返回内容。
+int bk_vfs_open(const char* pathname, int oflag) {
+  (void)oflag;
+  if (pathname == nullptr) return -1;
+  auto it = g_heads.find(pathname);
+  if (it == g_heads.end()) return -1;
+  const int fd = g_next_fd++;
+  g_open_files[fd] = {it->second, 0};
+  return fd;
+}
+
+ssize_t bk_vfs_read(int fd, void* buf, size_t count) {
+  auto it = g_open_files.find(fd);
+  if (it == g_open_files.end() || buf == nullptr) return -1;
+  std::string& data = it->second.first;
+  size_t& pos = it->second.second;
+  const size_t available = data.size() - pos;
+  const size_t take = count < available ? count : available;
+  std::memcpy(buf, data.data() + pos, take);
+  pos += take;
+  return static_cast<ssize_t>(take);
+}
+
+int bk_vfs_close(int fd) {
+  g_open_files.erase(fd);
+  return 0;
+}
+
+}  // extern "C"
+
+namespace reader::text {
+std::string gbk_to_utf8(std::string_view gbk) { return std::string(gbk); }
+}  // namespace reader::text
+
+namespace reader::recent {
+reader_err_t load(std::vector<std::string>& paths) {
+  paths.clear();
+  return READER_OK;
+}
+}  // namespace reader::recent
+
+namespace {
+
+}  // namespace
+
+int main() {
+  add_entry("sub", true);
+  add_entry("a.txt", false);
+  add_entry("b.epub", false);
+  add_entry("c.bmp", false);
+  add_entry("d.jpg", false);
+  add_entry("e.jpeg", false);
+  add_entry("F.JPG", false);
+  add_entry("G.JPEG", false);
+  add_entry("I.JPEG ", false);  // 尾部空格
+  add_entry("J.JPE", false);    // 8.3 截断别名
+  add_entry("h.png", false);
+  add_entry(".hidden.jpg", false);
+  add_entry("book.ridx", false);
+  add_entry("k.dat", false);   // 未知扩展名，靠 JPEG 文件头识别
+  add_entry("m.dat", false);   // 未知扩展名，靠 BMP 文件头识别
+  add_entry("L.JPG", false);   // 模拟 f_stat 失败，靠 d_type 兜底
+  set_head("k.dat", std::string("\xFF\xD8\xFF\xE0", 4));
+  set_head("m.dat", std::string("BM\x00\x00", 4));
+  g_fail_stat.insert("/sdcard/L.JPG");
+
+  reader::browser::Browser browser;
+  assert(browser.open("/sdcard") == READER_OK);
+
+  int dirs = 0, texts = 0, epubs = 0, bmps = 0, jpegs = 0;
+  for (const auto& entry : browser.entries()) {
+    switch (entry.kind) {
+      case reader::browser::EntryKind::Directory: ++dirs; break;
+      case reader::browser::EntryKind::TextFile: ++texts; break;
+      case reader::browser::EntryKind::EpubFile: ++epubs; break;
+      case reader::browser::EntryKind::BmpFile: ++bmps; break;
+      case reader::browser::EntryKind::JpegFile: ++jpegs; break;
+    }
+  }
+  assert(dirs == 1);
+  assert(texts == 1);
+  assert(epubs == 1);
+  assert(bmps == 2);   // c.bmp + m.dat(BM)
+  assert(jpegs == 8);  // d/e/F/G/I/J/L + k.dat(FF D8 FF)
+
+  const auto& entries = browser.entries();
+  auto kind_of = [&](const char* name) {
+    for (const auto& entry : entries) {
+      if (entry.name == name) return entry.kind;
+    }
+    return reader::browser::EntryKind::Directory;
+  };
+  assert(kind_of("d.jpg") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("e.jpeg") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("F.JPG") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("G.JPEG") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("I.JPEG ") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("J.JPE") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("k.dat") == reader::browser::EntryKind::JpegFile);
+  assert(kind_of("m.dat") == reader::browser::EntryKind::BmpFile);
+  assert(kind_of("L.JPG") == reader::browser::EntryKind::JpegFile);
+  assert(entries.size() == 13);  // sub + txt + epub + 2 bmp + 8 jpeg
+
+  std::printf("PASS file browser jpeg\n");
+  return 0;
+}

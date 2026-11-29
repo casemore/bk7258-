@@ -70,6 +70,10 @@ run_test test_index_pipeline \
 run_test test_reader_index \
     "$HERE/test_reader_index.cpp" "$CORE/reader_index.cpp"
 
+# 文件浏览：.jpg/.jpeg/.JPG/.JPEG 必须进入图片项（假 VFS，不需要 SD 卡）
+run_test test_file_browser \
+    "$HERE/test_file_browser.cpp" "$CORE/file_browser.cpp" "$AP/pal/pal_err.c"
+
 # 触摸手势识别：不含硬件依赖，可完整在宿主验证
 run_test test_gesture \
     "$HERE/test_gesture.cpp" "$CORE/touch/gesture.cpp"

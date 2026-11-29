@@ -15,6 +15,10 @@ namespace reader::browser {
 namespace {
 constexpr char TAG[] = "browser";
 
+// bk_vfs 的 dirent.d_type 取值（与 bk_std_header.h 的 DT_DIR/DT_REG 一致）。
+constexpr uint8_t kDTypeDir = 4;
+constexpr uint8_t kDTypeReg = 8;
+
 bool ends_with(const std::string& value, const char* suffix) {
   const std::string tail(suffix);
   return value.size() >= tail.size() && value.compare(value.size() - tail.size(), tail.size(), tail) == 0;
@@ -26,19 +30,63 @@ bool hidden_or_index(const char* name) {
   return ends_with(value, IDX_EXT) || ends_with(value, IDX_EXT IDX_TEMP_SUFFIX);
 }
 
-bool has_ext(const std::string& name, const char* target) {
-  if (name.size() < 4) return false;
+char ascii_lower(char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// 取小写扩展名，并去掉尾部空格 / '.' / 换行（相机和 U 盘文件常见）。
+// 不用 std::tolower：嵌入式 newlib 的 ctype 依赖全局 locale，直接用
+// ASCII 规则更可控。
+std::string extension_lower(const std::string& name) {
   const auto dot = name.find_last_of('.');
-  if (dot == std::string::npos) return false;
-  std::string ext = name.substr(dot);
-  std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return ext == target;
+  if (dot == std::string::npos) return {};
+  size_t end = name.size();
+  while (end > dot + 1) {
+    const char c = name[end - 1];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '.') {
+      --end;
+      continue;
+    }
+    break;
+  }
+  std::string ext;
+  ext.reserve(end - dot);
+  for (size_t i = dot; i < end; ++i) ext.push_back(ascii_lower(name[i]));
+  return ext;
+}
+
+bool has_ext(const std::string& name, const char* target) {
+  return extension_lower(name) == target;
 }
 
 bool is_txt(const std::string& name) { return has_ext(name, ".txt"); }
 bool is_epub(const std::string& name) { return has_ext(name, ".epub"); }
 bool is_bmp(const std::string& name) { return has_ext(name, ".bmp"); }
-bool is_jpeg(const std::string& name) { return has_ext(name, ".jpg") || has_ext(name, ".jpeg"); }
+bool is_jpeg(const std::string& name) {
+  const std::string ext = extension_lower(name);
+  // .jpe/.jfif 是相机和 Windows 常见的 JPEG 别名；FatFs 若退回 8.3
+  // 短名，.jpeg 也可能被截成 .JPE。
+  return ext == ".jpg" || ext == ".jpeg" || ext == ".jpe" || ext == ".jfif" ||
+         ext == ".jif" || ext == ".jfi";
+}
+
+// 扩展名不认识时读文件头兜底：无扩展名 / 未知扩展名的 JPEG、BMP 也能列出来。
+bool sniff_image(const std::string& path, EntryKind& kind) {
+  const int fd = bk_vfs_open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  unsigned char head[3] = {0, 0, 0};
+  const ssize_t got = bk_vfs_read(fd, head, sizeof(head));
+  bk_vfs_close(fd);
+  if (got >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) {
+    kind = EntryKind::JpegFile;
+    return true;
+  }
+  if (got >= 2 && head[0] == 'B' && head[1] == 'M') {
+    kind = EntryKind::BmpFile;
+    return true;
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -53,6 +101,8 @@ reader_err_t Browser::refresh() {
   entries_.clear();
   DIR* directory = bk_vfs_opendir(path_.c_str());
   if (directory == nullptr) return READER_ERR_NOT_FOUND;
+  unsigned counts[5] = {};  // 按 EntryKind 下标统计
+  size_t skipped = 0;
   while (struct dirent* item = bk_vfs_readdir(directory)) {
     if (hidden_or_index(item->d_name)) continue;
     /* FatFs（FF_CODE_PAGE=936）返回 GBK 文件名：path 原样保留给
@@ -61,20 +111,58 @@ reader_err_t Browser::refresh() {
     const std::string display_name = reader::text::gbk_to_utf8(raw_name);
     std::string full = path_ + "/" + raw_name;
     struct stat info{};
-    if (bk_vfs_stat(full.c_str(), &info) != 0) continue;
-    if (S_ISDIR(info.st_mode)) {
-      entries_.push_back({display_name, full, EntryKind::Directory});
-    } else if (S_ISREG(info.st_mode)) {
-      if (is_txt(raw_name)) {
-        entries_.push_back({display_name, full, EntryKind::TextFile});
-      } else if (is_epub(raw_name)) {
-        entries_.push_back({display_name, full, EntryKind::EpubFile});
-      } else if (is_bmp(raw_name)) {
-        entries_.push_back({display_name, full, EntryKind::BmpFile});
-      } else if (is_jpeg(raw_name)) {
-        entries_.push_back({display_name, full, EntryKind::JpegFile});
+    const bool stat_ok = bk_vfs_stat(full.c_str(), &info) == 0;
+    bool is_dir = false;
+    bool is_reg = false;
+    if (stat_ok) {
+      is_dir = S_ISDIR(info.st_mode) != 0;
+      is_reg = S_ISREG(info.st_mode) != 0;
+    } else {
+      /* Beken VFS 的 f_stat 对个别长文件名/异常目录项会失败，但
+       * bk_vfs_readdir 已经给了 d_type（4=目录，8=普通文件），
+       * 用它可以继续按扩展名分类，避免 JPEG 被 stat 失败直接丢掉。 */
+      is_dir = item->d_type == kDTypeDir;
+      is_reg = item->d_type == kDTypeReg;
+      PAL_LOGW(TAG, "stat failed (d_type=%u): %s",
+               static_cast<unsigned>(item->d_type), raw_name.c_str());
+      if (!is_dir && !is_reg) {
+        ++skipped;
+        continue;
       }
     }
+    EntryKind kind = EntryKind::TextFile;
+    bool recognized = false;
+    if (is_dir) {
+      kind = EntryKind::Directory;
+      recognized = true;
+    } else if (is_reg) {
+      if (is_txt(raw_name)) {
+        kind = EntryKind::TextFile;
+        recognized = true;
+      } else if (is_epub(raw_name)) {
+        kind = EntryKind::EpubFile;
+        recognized = true;
+      } else if (is_bmp(raw_name)) {
+        kind = EntryKind::BmpFile;
+        recognized = true;
+      } else if (is_jpeg(raw_name)) {
+        kind = EntryKind::JpegFile;
+        recognized = true;
+      } else if (stat_ok && info.st_size >= 2 &&
+                 info.st_size <= 16 * 1024 * 1024 &&
+                 sniff_image(full, kind)) {
+        // 扩展名不认识（无扩展名 / 8.3 截断 / 相机自定义后缀）时按文件头兜底。
+        PAL_LOGI(TAG, "sniffed image: %s", raw_name.c_str());
+        recognized = true;
+      }
+    }
+    if (!recognized) {
+      PAL_LOGD(TAG, "skip unsupported: %s", raw_name.c_str());
+      ++skipped;
+      continue;
+    }
+    entries_.push_back({display_name, full, kind});
+    ++counts[static_cast<unsigned>(kind)];
     if (entries_.size() >= MAX_DIR_ENTRIES) {
       bk_vfs_closedir(directory);
       PAL_LOGE(TAG, "directory exceeds %d visible entries", MAX_DIR_ENTRIES);
@@ -82,6 +170,13 @@ reader_err_t Browser::refresh() {
     }
   }
   bk_vfs_closedir(directory);
+  PAL_LOGI(TAG,
+           "%s: %u entries (dir=%u txt=%u epub=%u bmp=%u jpeg=%u), skipped=%u",
+           path_.c_str(), static_cast<unsigned>(entries_.size()), counts[0],
+           counts[1], counts[2], counts[3], counts[4],
+           static_cast<unsigned>(skipped));
+  (void)counts;  // 宿主测试的日志替身会把上面的参数优化掉
+  (void)skipped;
   std::vector<std::string> recent_paths;
   reader::recent::load(recent_paths);
   std::sort(entries_.begin(), entries_.end(),

@@ -97,16 +97,19 @@ python3 projects/reader/tools/flash_table.py
 ./projects/reader/tests/run_host_tests.sh
 ```
 
-当前 **19 项全绿**（`run_host_tests.sh` 的 `passed: 19`）：
+当前 **20 项全绿**（`run_host_tests.sh` 的 `passed: 20`）：
 
 - 基础内核：text_codec / chapter_detector / dirty_rect / text_layout /
-  reader_index / index_pipeline / gesture / image_pipeline / wifi_http；
+  reader_index / index_pipeline / gesture / image_pipeline / wifi_http /
+  **file_browser**；
 - EPUB 提取：epub_xml / epub_marker / epub_zip / epub_meta / epub_html /
   epub_layout / epub_cache / epub_fixtures / **epub_image**；
 - pytest（Python 原型）。
 
 其中 `test_epub_image` 用真实的 tjpgd 和 bmp_decoder 解码夹具里的
-JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里。
+JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
+`test_file_browser` 用假 VFS 验证 `.jpg/.jpeg/.JPG/.JPEG`（含尾随空格、
+8.3 短名和文件头嗅探）都会进入文件浏览的图片项。
 这些测试编译的是**同一份**固件源码，用来保证移植后排版、索引与图片
 行为不变。
 
@@ -119,6 +122,10 @@ JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里。
 | EPUB 内嵌 JPEG（`.jpg/.jpeg`） | ✅ baseline JPEG | tjpgd 流式解码 → `image_scale` → `dither16` → `frame16` |
 | EPUB 内嵌 BMP | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → `frame16`（1/2-bit 展开） |
 
+- 文件扩展名大小写不敏感（`.JPG/.JPEG` 也识别），并兼容 `.jpe/.jfif`
+  以及尾部空格/点；扩展名不认识时会读文件头，按 `FF D8 FF` / `BM`
+  兜底识别 JPEG/BMP。
+
 - 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
   默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
   `epd_display_gray16()`（校准矩阵，很慢，照片质量优先）。
@@ -129,6 +136,10 @@ JPEG/BMP，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里。
   上滑/下滑切换下一张/上一张，右滑、长按或点左上角返回文件列表。
 - WiFi 上传白名单是 `.txt / .bmp / .jpg / .jpeg / .epub`；Web 上传页的
   文件选择器、拖放校验和固件端 `upload_extension_allowed()` 已同步。
+- 目录刷新会在串口打印一行统计，例如
+  `browser: /sdcard: 12 entries (dir=1 txt=2 epub=0 bmp=1 jpeg=8), skipped=0`。
+  若卡上确有 JPEG 但 `jpeg=0`，日志里的 `stat failed` / `skip unsupported`
+  会指出是 VFS 统计失败还是扩展名/文件头未被识别。
 
 ## ★ 移植时必须知道的坑
 
@@ -311,8 +322,9 @@ SDK 已支持 GT911 / GT1151 / FT6336 / HY4633 / CST816D，可自动探测。
 - [x] **A6b** EPUB 内嵌 JPEG / BMP 插图：tjpgd 流式解码（1/1~1/8 IDCT 缩放）与
       `bmp_decoder`，行内 box 缩放 + 抖动写入 480x800 `frame16`，
       再走 `epd_display_image_gray4()`（详见 `PLAN_EPUB.md` P1）
-- [x] **A6c** 独立 `.jpg/.jpeg` 文件查看：文件浏览识别 JPEG，图片查看器走
-      tjpgd 流式解码 → `frame16` → 灰度波形；WiFi 上传白名单同步放行
+- [x] **A6c** 独立 `.jpg/.jpeg` 文件查看：文件浏览识别 JPEG（大小写/别名/
+      文件头嗅探），图片查看器走 tjpgd 流式解码 → `frame16` → 灰度波形；
+      WiFi 上传白名单同步放行
 - [x] **EPUB**：ZIP/deflate（tinfl）、XHTML→文本与标记行、`.reader_cache`
       持久化、插图抽取与显示（详见 `PLAN_EPUB.md` P0/P1）
 - [ ] 实机联调（触摸坐标标定、UI 手感微调、灰度波形调参）
@@ -362,7 +374,7 @@ r  重新扫描 SD 目录
 
 | 区域 | 大小 | 已用 | 占比 |
 | --- | --- | --- | --- |
-| AP FLASH（链接区） | 1088 KB（0x110000） | 979 848 B（约 957 KB） | **87.95%** |
+| AP FLASH（链接区） | 1088 KB（0x110000） | 979 568 B（约 957 KB） | **87.92%** |
 | AP RAM | 336 KB（0x54000） | 152 596 B | 44.35% |
 | AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
 
