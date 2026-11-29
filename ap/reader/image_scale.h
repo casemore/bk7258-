@@ -27,6 +27,11 @@ struct Cover {
 
 Cover compute_cover(int src_w, int src_h, int page_w, int page_h);
 
+// contain 几何：完整显示整张图，只缩小不放大，居中留白。
+// 与 compute_cover 不同，它会保留全部源像素，不做中心裁剪；
+// 图片查看器/插图使用这个版本，避免横图被裁成窄条后大幅放大。
+Cover compute_contain(int src_w, int src_h, int page_w, int page_h);
+
 // bounds[i] = src_begin + i * src_count / dst_count，长度 dst_count + 1。
 // 目标像素 i 取源区间 [bounds[i], bounds[i+1]) 的 box 平均；
 // 源行方向（垂直）也用同一函数，得到每个目标行覆盖的源行区间。

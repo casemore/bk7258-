@@ -18,6 +18,7 @@
 #include "epub_image.h"
 #include "epub_meta.h"
 #include "epub_zip.h"
+#include "image_scale.h"
 #include "pal/pal_file.h"
 
 #ifndef EPUB_FIXTURE_DIR
@@ -147,6 +148,41 @@ void check_progressive() {
   std::free(frame16);
 }
 
+// 640x480 横图 contain 到 480x800：缩小为 480x360，上下留白。
+// 旧实现 baseline 走 cover（裁成 288x480 再放大，垂直空区间留白行），
+// progressive 则只做中心裁剪、不缩放。这里检查图像区域每一行都有内容，
+// 且上下确实留白。
+void check_upscale(const char* name) {
+  const std::string path = std::string(EPUB_FIXTURE_DIR) + "/" + name;
+  auto* frame16 = static_cast<uint8_t*>(std::malloc(kWidth * kHeight));
+  assert(frame16 != nullptr);
+  std::memset(frame16, 15, kWidth * kHeight);
+  assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
+                                         frame16, kWidth, kHeight, true, 1.0f) ==
+         READER_OK);
+
+  const reader::image::Cover cover =
+      reader::image::compute_contain(640, 480, kWidth, kHeight);
+  assert(cover.dst_w == kWidth);
+  assert(cover.dst_h > 0 && cover.dst_h < kHeight);
+  for (int y = cover.offset_y; y < cover.offset_y + cover.dst_h; ++y) {
+    bool has_ink = false;
+    for (int x = 0; x < cover.dst_w; ++x) {
+      if (frame16[static_cast<size_t>(y) * kWidth + x] < 15) {
+        has_ink = true;
+        break;
+      }
+    }
+    assert(has_ink);
+  }
+  assert(frame16[0] == 15);
+  assert(frame16[static_cast<size_t>(cover.offset_y - 1) * kWidth + kWidth / 2] ==
+         15);
+  assert(frame16[static_cast<size_t>(cover.offset_y + cover.dst_h) * kWidth +
+                 kWidth / 2] == 15);
+  std::free(frame16);
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +218,10 @@ int main() {
 
   // progressive JPEG（SOF2）：tjpgd 不支持，走 stb_image 兜底。
   check_progressive();
+
+  // 放大路径：baseline 和 progressive 都必须真正缩放，且不能有白行。
+  check_upscale("upscale_baseline.jpg");
+  check_upscale("upscale_progressive.jpg");
 
   // BMP：300x400，两轴都装得下 → 1:1 居中，四角留白。
   std::memset(frame16, 0, kWidth * kHeight);

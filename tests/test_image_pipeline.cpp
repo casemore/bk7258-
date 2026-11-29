@@ -131,6 +131,52 @@ static void test_scale() {
     scale_row_gray(row, bounds, 2, luma);
     expect(luma[0] == 100 && luma[1] == 100, "scale_row_gray: box average");
   }
+  {
+    // 2 个源像素放大到 4 个：按目标中心做双线性，不能是 0,200,200,200。
+    uint8_t row[2] = {0, 200};
+    int bounds[5];
+    build_bounds(0, 2, 4, bounds);
+    uint8_t luma[4];
+    scale_row_gray(row, bounds, 4, luma);
+    expect(luma[0] >= 40 && luma[0] <= 60, "scale_row_gray: bilinear upscale left");
+    expect(luma[1] >= 140 && luma[1] <= 160,
+           "scale_row_gray: bilinear upscale right");
+    expect(luma[2] == 200 && luma[3] == 200,
+           "scale_row_gray: bilinear clamps right edge");
+  }
+}
+
+// ── contain 几何（图片查看器使用）────────────────────────────
+static void test_contain() {
+  {
+    const Cover c = compute_contain(640, 480, 480, 800);
+    expect(c.scaled, "contain: 640x480 scaled");
+    expect_eq(c.dst_w, 480, "contain: 640x480 dst_w");
+    expect_eq(c.dst_h, 360, "contain: 640x480 dst_h");
+    expect_eq(c.offset_y, 220, "contain: 640x480 centred y");
+    expect_eq(c.src_w, 640, "contain: keeps full width");
+    expect_eq(c.src_h, 480, "contain: keeps full height");
+  }
+  {
+    const Cover c = compute_contain(1080, 1600, 480, 800);
+    expect_eq(c.dst_w, 480, "contain: 1080x1600 dst_w");
+    expect_eq(c.dst_h, 711, "contain: 1080x1600 dst_h");
+    expect_eq(c.offset_y, 44, "contain: 1080x1600 centred y");
+  }
+  {
+    const Cover c = compute_contain(400, 1000, 480, 800);
+    expect_eq(c.dst_w, 320, "contain: 400x1000 dst_w");
+    expect_eq(c.dst_h, 800, "contain: 400x1000 dst_h");
+    expect_eq(c.offset_x, 80, "contain: 400x1000 centred x");
+  }
+  {
+    const Cover c = compute_contain(300, 400, 480, 800);
+    expect(!c.scaled, "contain: small image stays 1:1");
+    expect_eq(c.dst_w, 300, "contain: small image dst_w");
+    expect_eq(c.dst_h, 400, "contain: small image dst_h");
+    expect_eq(c.offset_x, 90, "contain: small image centred x");
+    expect_eq(c.offset_y, 200, "contain: small image centred y");
+  }
 }
 
 // ── 抖动 + 桶位平面 ──────────────────────────────────────────
@@ -274,6 +320,7 @@ static void test_pack() {
 
 int main() {
   test_cover();
+  test_contain();
   test_scale();
   test_dither();
   test_pack();

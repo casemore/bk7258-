@@ -93,16 +93,26 @@ size_t jpeg_in(JDEC* jd, uint8_t* buf, size_t len) {
 
 bool finalize_row(JpegCtx& ctx) {
   if (ctx.next_row >= ctx.dst_h) return true;
-  if (ctx.acc_count > 0) {
-    const uint32_t count = static_cast<uint32_t>(ctx.acc_count);
-    for (int x = 0; x < ctx.dst_w; ++x) {
-      ctx.line[x] = static_cast<uint8_t>(ctx.acc[x] / count);
-    }
-    image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
-                        ctx.line, ctx.offset_x, ctx.dst_w);
+  // 空源区间的目标行由 emit_line() 用当前行补齐；这里只处理有累计数据的行。
+  if (ctx.acc_count == 0) return true;
+  const uint32_t count = static_cast<uint32_t>(ctx.acc_count);
+  for (int x = 0; x < ctx.dst_w; ++x) {
+    ctx.line[x] = static_cast<uint8_t>(ctx.acc[x] / count);
   }
+  image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
+                      ctx.line, ctx.offset_x, ctx.dst_w);
   std::memset(ctx.acc, 0, sizeof(uint32_t) * static_cast<size_t>(ctx.dst_w));
   ctx.acc_count = 0;
+  ++ctx.next_row;
+  return true;
+}
+
+// 放大时一个源行要覆盖多个目标行，空区间的目标行直接复制当前缩放行，
+// 不能留白（旧实现会 finalize 一个 acc_count==0 的行，导致白条）。
+bool emit_line(JpegCtx& ctx, const uint8_t* line) {
+  if (ctx.next_row >= ctx.dst_h) return true;
+  image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
+                      line, ctx.offset_x, ctx.dst_w);
   ++ctx.next_row;
   return true;
 }
@@ -122,11 +132,33 @@ bool flush_band(JpegCtx& ctx) {
 
     const uint8_t* src = ctx.band + static_cast<size_t>(i) * ctx.band_stride;
     image::scale_row_gray(src, ctx.hbounds, ctx.dst_w, ctx.line);
-    for (int x = 0; x < ctx.dst_w; ++x) ctx.acc[x] += ctx.line[x];
-    ++ctx.acc_count;
 
-    if (y + 1 >= ctx.vbounds[ctx.next_row + 1]) {
+    // 先结算已经到达/越过右边界的行。正常行用累计平均；空区间
+    // （放大时同一源行对应多个目标行）用当前行补齐，避免白条。
+    while (ctx.next_row < ctx.dst_h && y >= ctx.vbounds[ctx.next_row + 1]) {
+      if (ctx.acc_count > 0) {
+        if (!finalize_row(ctx)) return false;
+      } else if (!emit_line(ctx, ctx.line)) {
+        return false;
+      }
+    }
+    if (ctx.next_row >= ctx.dst_h) break;
+
+    // 当前源行仍属于 next_row 的源区间，累加进去。
+    if (y < ctx.vbounds[ctx.next_row + 1]) {
+      for (int x = 0; x < ctx.dst_w; ++x) ctx.acc[x] += ctx.line[x];
+      ++ctx.acc_count;
+    }
+
+    // 这是当前目标行的最后一个源行：立即结算。
+    if (y + 1 >= ctx.vbounds[ctx.next_row + 1] && ctx.acc_count > 0) {
       if (!finalize_row(ctx)) return false;
+    }
+
+    // 末尾连续的空区间：继续复制当前行。
+    while (ctx.next_row < ctx.dst_h && ctx.acc_count == 0 &&
+           y + 1 >= ctx.vbounds[ctx.next_row + 1]) {
+      if (!emit_line(ctx, ctx.line)) return false;
     }
   }
 
@@ -210,7 +242,8 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
     release_jpeg(ctx, pool);
     return READER_ERR_INVALID_SIZE;
   }
-  const image::Cover cover = image::compute_cover(src_w, src_h, page_width, page_height);
+  const image::Cover cover =
+      image::compute_contain(src_w, src_h, page_width, page_height);
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 || cover.src_h <= 0) {
     release_jpeg(ctx, pool);
     return READER_ERR_INVALID_SIZE;
@@ -240,6 +273,12 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
   int dy0 = std::min(dec_h - 1, cover.src_y0 >> scale);
   int dy1 = std::min(dec_h, (cover.src_y0 + cover.src_h) >> scale);
   if (dy1 <= dy0) dy1 = dy0 + 1;
+
+  PAL_LOGI(TAG,
+           "JPEG soft=tjpgd %dx%d -> idct 1/%d %dx%d, crop x[%d,%d) y[%d,%d) "
+           "-> %dx%d @(%d,%d) %s",
+           src_w, src_h, 1 << scale, dec_w, dec_h, dx0, dx1, dy0, dy1,
+           cover.dst_w, cover.dst_h, cover.offset_x, cover.offset_y, path);
 
   ctx.dx0 = dx0;
   ctx.dx1 = dx1;
@@ -319,6 +358,8 @@ reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
   reader::bmp::ImageInfo info;
   reader_err_t err = reader::bmp::parse_header(data, size, info);
   if (err == READER_OK) {
+    PAL_LOGI(TAG, "BMP soft=bmp %dx%d %dbpp -> page %dx%d %s", info.width,
+             info.height, info.bpp, page_width, page_height, path);
     if (info.bpp == 24) {
       err = reader::bmp::render_24bit_gray16(data, size, info, frame16,
                                              page_width, page_height, floyd, gamma);

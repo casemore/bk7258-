@@ -58,6 +58,47 @@ Cover compute_cover(int src_w, int src_h, int page_w, int page_h) {
   return c;
 }
 
+Cover compute_contain(int src_w, int src_h, int page_w, int page_h) {
+  Cover c;
+  if (src_w <= 0 || src_h <= 0 || page_w <= 0 || page_h <= 0) return c;
+
+  // 两边都装得下：1:1 居中，不放大。
+  if (src_w <= page_w && src_h <= page_h) {
+    c.src_w = src_w;
+    c.src_h = src_h;
+    c.dst_w = src_w;
+    c.dst_h = src_h;
+    c.offset_x = (page_w - src_w) / 2;
+    c.offset_y = (page_h - src_h) / 2;
+    return c;
+  }
+
+  // 只缩小，不裁剪：按较小的缩放比贴合页面，另一边留白。
+  const long long ratio_w = static_cast<long long>(page_w) * src_h;  // page_w/src_w
+  const long long ratio_h = static_cast<long long>(page_h) * src_w;  // page_h/src_h
+  c.src_w = src_w;
+  c.src_h = src_h;
+  c.src_x0 = 0;
+  c.src_y0 = 0;
+  if (ratio_w <= ratio_h) {
+    c.dst_w = page_w;
+    c.dst_h = static_cast<int>(
+        (static_cast<long long>(src_h) * page_w) / src_w);
+    c.offset_x = 0;
+    c.offset_y = (page_h - c.dst_h) / 2;
+  } else {
+    c.dst_h = page_h;
+    c.dst_w = static_cast<int>(
+        (static_cast<long long>(src_w) * page_h) / src_h);
+    c.offset_x = (page_w - c.dst_w) / 2;
+    c.offset_y = 0;
+  }
+  if (c.dst_w < 1) c.dst_w = 1;
+  if (c.dst_h < 1) c.dst_h = 1;
+  c.scaled = true;
+  return c;
+}
+
 void build_bounds(int src_begin, int src_count, int dst_count, int* bounds) {
   if (bounds == nullptr) return;
   if (dst_count <= 0) {
@@ -92,6 +133,28 @@ void scale_row_yuyv(const uint8_t* row, const int* bounds, int dst_count, int y_
 }
 
 void scale_row_gray(const uint8_t* row, const int* bounds, int dst_count, uint8_t* luma) {
+  if (row == nullptr || bounds == nullptr || luma == nullptr || dst_count <= 0) return;
+
+  // 放大时源区间会出现空区间（bounds[i] == bounds[i+1]）。直接取 row[x0]
+  // 等价于最近邻且整体偏半像素，边缘会呈阶梯/错位；这里改成按目标像素
+  // 中心做双线性插值。缩小仍用 box 平均，避免摩尔纹。
+  const int src_count = bounds[dst_count] - bounds[0];
+  if (src_count > 0 && src_count < dst_count) {
+    const long long denom = 2LL * dst_count;
+    for (int i = 0; i < dst_count; ++i) {
+      const long long center = (2LL * i + 1) * src_count;
+      int x0 = static_cast<int>(center / denom);
+      const long long frac = center % denom;
+      int x1 = x0 + 1;
+      if (x1 >= src_count) x1 = src_count - 1;
+      const long long value =
+          static_cast<long long>(row[x0]) * (denom - frac) +
+          static_cast<long long>(row[x1]) * frac;
+      luma[i] = static_cast<uint8_t>((value + denom / 2) / denom);
+    }
+    return;
+  }
+
   for (int i = 0; i < dst_count; ++i) {
     const int x0 = bounds[i];
     const int x1 = bounds[i + 1];
