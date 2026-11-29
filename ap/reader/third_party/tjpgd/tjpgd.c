@@ -855,36 +855,41 @@ JRESULT jd_mcu_output(
     rect.top = y;
     rect.bottom = y + ry - 1;
 
+    /* Build the RGB MCU at full resolution.
+       The old code skipped this for jd->scale == 3 and then handed an
+       uninitialized workbuf to the output function. The RGB data always has
+       to be built because it is the source of the squeezing step below.
+       With JD_USE_SCALE and scale 1..3 the data in workbuf stays at full
+       resolution and only the pixel table at the right/bottom edge of the
+       image is squeezed up. The output function has to pick the pixels with
+       the stride of 1 << jd->scale when scale is not zero. */
+    pix = (uint8_t *)jd->workbuf;
 
-    if(!JD_USE_SCALE || jd->scale != 3) {   /* Not for 1/8 scaling */
-        pix = (uint8_t *)jd->workbuf;
-
-        if(JD_FORMAT != 2) {    /* RGB output (build an RGB MCU from Y/C component) */
-            for(iy = 0; iy < my; iy++) {
-                pc = py = jd->mcubuf;
-                if(my == 16) {      /* Double block height? */
-                    pc += 64 * 4 + (iy >> 1) * 8;
-                    if(iy >= 8) py += 64;
+    if(JD_FORMAT != 2) {    /* RGB output (build an RGB MCU from Y/C component) */
+        for(iy = 0; iy < my; iy++) {
+            pc = py = jd->mcubuf;
+            if(my == 16) {      /* Double block height? */
+                pc += 64 * 4 + (iy >> 1) * 8;
+                if(iy >= 8) py += 64;
+            }
+            else {              /* Single block height */
+                pc += mx * 8 + iy * 8;
+            }
+            py += iy * 8;
+            for(ix = 0; ix < mx; ix++) {
+                cb = pc[0] - 128;   /* Get Cb/Cr component and remove offset */
+                cr = pc[64] - 128;
+                if(mx == 16) {                  /* Double block width? */
+                    if(ix == 8) py += 64 - 8;   /* Jump to next block if double block height */
+                    pc += ix & 1;               /* Step forward chroma pointer every two pixels */
                 }
-                else {              /* Single block height */
-                    pc += mx * 8 + iy * 8;
+                else {                          /* Single block width */
+                    pc++;                       /* Step forward chroma pointer every pixel */
                 }
-                py += iy * 8;
-                for(ix = 0; ix < mx; ix++) {
-                    cb = pc[0] - 128;   /* Get Cb/Cr component and remove offset */
-                    cr = pc[64] - 128;
-                    if(mx == 16) {                  /* Double block width? */
-                        if(ix == 8) py += 64 - 8;   /* Jump to next block if double block height */
-                        pc += ix & 1;               /* Step forward chroma pointer every two pixels */
-                    }
-                    else {                          /* Single block width */
-                        pc++;                       /* Step forward chroma pointer every pixel */
-                    }
-                    yy = *py++;         /* Get Y component */
-                    *pix++ = /*B*/ BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
-                    *pix++ = /*G*/ BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
-                    *pix++ = /*R*/ BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
-                }
+                yy = *py++;         /* Get Y component */
+                *pix++ = /*B*/ BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
+                *pix++ = /*G*/ BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
+                *pix++ = /*R*/ BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
             }
         }
     }
@@ -894,17 +899,14 @@ JRESULT jd_mcu_output(
     if(rx < mx) {   /* Is the MCU spans right edge? */
         uint8_t * s, * d;
         unsigned int xi, yi;
+        unsigned int nch = (JD_FORMAT != 2) ? 3 : 1;    /* Bytes per pixel */
 
         s = d = (uint8_t *)jd->workbuf;
         for(yi = 0; yi < ry; yi++) {
-            for(xi = 0; xi < rx; xi++) {   /* Copy effective pixels */
+            for(xi = 0; xi < rx * nch; xi++) {  /* Copy effective pixels */
                 *d++ = *s++;
-                if(JD_FORMAT != 2) {
-                    *d++ = *s++;
-                    *d++ = *s++;
-                }
             }
-            s += (mx - rx) * (JD_FORMAT != 2 ? 3 : 1);  /* Skip truncated pixels */
+            s += (mx - rx) * nch;  /* Skip truncated pixels */
         }
     }
 
@@ -1053,10 +1055,21 @@ JRESULT jd_prepare(
                 /* Allocate working buffer for MCU and pixel output */
                 n = jd->msy * jd->msx;                      /* Number of Y blocks in the MCU */
                 if(!n) return JDR_FMT1;                     /* Err: SOF0 has not been loaded */
-                len = n * 64 * 2 + 64;                      /* Allocate buffer for IDCT and RGB output */
+                /*
+                   The pixel output holds one full MCU, i.e. n * 64 pixels.
+                   RGB888 needs 3 bytes per pixel, RGB565 2 and grayscale 1.
+                   The old expression (n * 64 * 2 + 64) was too small for
+                   RGB888: a 4:2:0 MCU is 16 * 16 pixels and the RGB build
+                   writes 16 * 16 * 3 = 768 bytes while only 576 bytes were
+                   allocated. That made the output run past the end of this
+                   block into the MCU buffer allocated right after it and
+                   overwrite Y/Cb/Cr samples of the current MCU, which showed
+                   up as small blocks of wrong pixels (jagged "pixel-art"
+                   artifacts) in the decoded image.
+                 */
+                len = (size_t)n * 64 * ((JD_FORMAT == 0) ? 3 : ((JD_FORMAT == 1) ? 2 : 1)) + 64;
                 if(len < 256) len = 256;                    /* but at least 256 byte is required for IDCT */
-                jd->workbuf = alloc_pool(jd,
-                                         len);          /* and it may occupy a part of following MCU working buffer for RGB output */
+                jd->workbuf = alloc_pool(jd, len);
                 if(!jd->workbuf) return JDR_MEM1;           /* Err: not enough memory */
                 jd->mcubuf = alloc_pool(jd, (n + 2) * 64 * sizeof(jd_yuv_t));   /* Allocate MCU working buffer */
                 if(!jd->mcubuf) return JDR_MEM1;            /* Err: not enough memory */
