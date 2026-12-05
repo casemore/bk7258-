@@ -20,6 +20,24 @@ float clamp_float(float v) {
   return v;
 }
 
+constexpr int kOutStageRows = 16;
+
+// staging 到 frame16 的连续写；行对齐时用 32-bit 存取。
+void copy_out_stage(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  size_t i = 0;
+  const bool aligned =
+      ((reinterpret_cast<std::uintptr_t>(dst) |
+        reinterpret_cast<std::uintptr_t>(src)) & 0x3u) == 0;
+  if (aligned) {
+    for (; i + 4 <= bytes; i += 4) {
+      uint32_t word = 0;
+      std::memcpy(&word, src + i, sizeof(word));
+      std::memcpy(dst + i, &word, sizeof(word));
+    }
+  }
+  for (; i < bytes; ++i) dst[i] = src[i];
+}
+
 }  // namespace
 
 reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_height,
@@ -47,13 +65,27 @@ reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_h
   // 1.5 MiB，在 SD 字库占用 PSRAM 后经常分配失败。
   const int buf_w = copy_w;
   constexpr int buf_rows = 3;
-  float* luminance = static_cast<float*>(pal_psram_malloc(
-      static_cast<size_t>(buf_w) * buf_rows * sizeof(float)));
+  const size_t luminance_bytes =
+      static_cast<size_t>(buf_w) * buf_rows * sizeof(float);
+  // 3 行误差环是逐像素热数据，优先内部 SRAM；失败才回退 PSRAM。
+  float* luminance = static_cast<float*>(pal_internal_malloc(luminance_bytes));
+  bool luminance_in_psram = false;
   if (luminance == nullptr) {
+    luminance = static_cast<float*>(pal_psram_malloc(luminance_bytes));
+    luminance_in_psram = true;
+  }
+  // progressive / BMP 的 frame16 也先写 16 行 SRAM staging，再 32-bit 连续写。
+  uint8_t* out_stage = nullptr;
+  if (clear_output) {
+    out_stage = static_cast<uint8_t*>(pal_internal_malloc(
+        static_cast<size_t>(frame_width) * kOutStageRows));
+  }
+  if (luminance == nullptr) {
+    if (out_stage != nullptr) pal_internal_free(out_stage);
     PAL_LOGE(TAG, "cannot allocate luminance rows (%d x %d floats)", buf_w, buf_rows);
     return READER_ERR_NO_MEM;
   }
-  std::memset(luminance, 0, static_cast<size_t>(buf_w) * buf_rows * sizeof(float));
+  std::memset(luminance, 0, luminance_bytes);
 
   // gamma 曲线在量化前查表，量化与误差扩散都工作在 gamma 校正后的域。
   float gamma_lut[256];
@@ -77,14 +109,24 @@ reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_h
     float* row = luminance + static_cast<size_t>(y % buf_rows) * buf_w;
     float* row_next = luminance + static_cast<size_t>((y + 1) % buf_rows) * buf_w;
     float* row_next2 = luminance + static_cast<size_t>((y + 2) % buf_rows) * buf_w;
+    uint8_t* stage_row = nullptr;
+    if (out_stage != nullptr) {
+      stage_row = out_stage +
+                  static_cast<size_t>(y % kOutStageRows) * frame_width;
+      std::memset(stage_row, 15, static_cast<size_t>(frame_width));
+    }
     for (int x = 0; x < copy_w; ++x) {
       const float old_pixel = clamp_float(row[x]);
       const int quantized_lum = static_cast<int>(
           std::min(15.0f, std::round(old_pixel * 15.0f / 255.0f)));
       const float new_pixel = quantized_lum * 255.0f / 15.0f;
       const float error = old_pixel - new_pixel;
-      frame16[static_cast<size_t>(offset_y + y) * frame_width + offset_x + x] =
-          static_cast<uint8_t>(quantized_lum);
+      if (stage_row != nullptr) {
+        stage_row[offset_x + x] = static_cast<uint8_t>(quantized_lum);
+      } else {
+        frame16[static_cast<size_t>(offset_y + y) * frame_width + offset_x + x] =
+            static_cast<uint8_t>(quantized_lum);
+      }
 
       if (floyd_steinberg) {
         if (x + 1 < copy_w) row[x + 1] += error * (7.0f / 16.0f);
@@ -101,11 +143,25 @@ reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_h
         if (y + 2 < copy_h) row_next2[x] += err_frac;
       }
     }
+    if (out_stage != nullptr) {
+      const int slot = y % kOutStageRows;
+      if (slot == kOutStageRows - 1 || y == copy_h - 1) {
+        const int base = y - slot;
+        const int rows = slot + 1;
+        copy_out_stage(frame16 + static_cast<size_t>(offset_y + base) * frame_width,
+                       out_stage, static_cast<size_t>(rows) * frame_width);
+      }
+    }
     // 这一槽不再被后续误差引用，直接装下一行。
     load_row(y + buf_rows, row);
   }
 
-  pal_psram_free(luminance);
+  if (luminance_in_psram) {
+    pal_psram_free(luminance);
+  } else {
+    pal_internal_free(luminance);
+  }
+  if (out_stage != nullptr) pal_internal_free(out_stage);
   return READER_OK;
 }
 

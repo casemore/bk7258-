@@ -126,6 +126,12 @@ bool g_ui_ready = false;
 /* 1bpp 帧缓冲：480x800 / 8 = 48000 字节。放静态区，避免 PSRAM 碎片影响。
  * ESP 版用 std::array，这里保留同样的写法。 */
 uint8_t g_frame[EPD_BUFFER_SIZE];
+/* 预渲染的下一页 1bpp 帧；只在 Reader 纯文本页使用。 */
+uint8_t g_prefetch_frame[EPD_BUFFER_SIZE];
+bool g_prefetch_valid = false;
+bool g_use_prefetch_frame = false;
+uint32_t g_prefetch_page = 0;
+std::string g_prefetch_text;
 
 reader::ui::Frame frame_view() {
   return reader::ui::Frame{g_frame, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 8};
@@ -563,8 +569,82 @@ reader_err_t show_image_file(const std::string& path,
   return show_bmp_image(path);
 }
 
+void invalidate_prefetch() {
+  g_prefetch_valid = false;
+  g_use_prefetch_frame = false;
+  g_prefetch_text.clear();
+}
+
+/* 空闲时预读并预渲染下一页。只处理 1bpp 纯文本页；灰度抗锯齿、
+ * EPUB 插图页和边界页都跳过。这样下一次 +1 翻页可直接提交正文 +
+ * 复用帧，省掉 read_page + layout + 画字的时间。 */
+void prefetch_next_reader_page() {
+  if (!g_ui_ready || g_present_batch_depth > 0 ||
+      g_ui.state() != reader::ui::State::Reader || !g_session.is_open()) {
+    return;
+  }
+  if (reader::display::reader_gray_antialias()) return;
+
+  if (g_session.explicit_markers()) {
+    uint32_t image_index = 0;
+    if (reader::epub::page_image_index(g_session.text(), image_index)) {
+      invalidate_prefetch();
+      return;
+    }
+  }
+
+  const uint32_t next = g_session.page() + 1;
+  if (next >= g_session.page_count()) {
+    invalidate_prefetch();
+    return;
+  }
+  if (g_prefetch_valid && g_prefetch_page == next) return;
+
+  const uint32_t prefetch_start = pal_now_ms();
+  std::string next_text;
+  if (g_session.preview_page(next, next_text) != READER_OK) return;
+
+  if (g_session.explicit_markers()) {
+    uint32_t image_index = 0;
+    if (reader::epub::page_image_index(next_text, image_index)) {
+      invalidate_prefetch();
+      return;
+    }
+  }
+
+  reader::ui::Frame prefetch{g_prefetch_frame, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 8};
+  reader::ui::clear(prefetch);
+  if (reader::ui::render_reader_page(prefetch, g_session.path(), next_text, next,
+                                     g_session.page_count()) != READER_OK) {
+    invalidate_prefetch();
+    return;
+  }
+
+  g_prefetch_text = std::move(next_text);
+  g_prefetch_page = next;
+  g_prefetch_valid = true;
+  PAL_LOGI(TAG, "prefetched reader page %u/%u in %u ms", (unsigned)(next + 1),
+           (unsigned)g_session.page_count(),
+           (unsigned)(pal_now_ms() - prefetch_start));
+}
+
+/* EPD 局刷在 BUSY 等待期间回调：把预渲染塞进这段本来空闲的 500ms。 */
+extern "C" void reader_prefetch_busy_hook() {
+  prefetch_next_reader_page();
+}
+
 /* 把当前状态渲染进帧缓冲，打印校验和。 */
 void render_current(reader::ui::StateMachine& ui) {
+  if (g_use_prefetch_frame) {
+    g_use_prefetch_frame = false;
+    if (ui.state() == reader::ui::State::Reader) {
+      std::memcpy(g_frame, g_prefetch_frame, sizeof(g_frame));
+      present_frame();
+      prefetch_next_reader_page();
+      return;
+    }
+    invalidate_prefetch();
+  }
   const reader::ui::Frame frame = frame_view();
   reader::ui::clear(frame);
 
@@ -580,7 +660,7 @@ void render_current(reader::ui::StateMachine& ui) {
       const auto& entries = ui.browser().entries();
       names.reserve(entries.size());
       for (const auto& entry : entries) names.push_back(entry.name);
-      result = reader::ui::render_file_browser(frame, names, static_cast<int>(ui.browser().selected()));
+      result = reader::ui::render_file_browser(frame, names, static_cast<int>(ui.browser().first()));
       break;
     }
 
@@ -698,6 +778,7 @@ void render_current(reader::ui::StateMachine& ui) {
             else
               ui.browser().select_previous();
           }
+          ui.browser().ensure_selected_visible(reader::touch::list_rows());
           PAL_LOGI(TAG, "image viewer nav -> %s", ui.selected_file()->path.c_str());
         }
       }
@@ -705,7 +786,7 @@ void render_current(reader::ui::StateMachine& ui) {
       const reader::browser::Entry* entry = ui.selected_file();
       if (entry == nullptr || !is_image_entry(entry->kind)) {
         result = reader::ui::render_file_browser(frame, browser_names(ui),
-                                                 static_cast<int>(ui.browser().selected()));
+                                                 static_cast<int>(ui.browser().first()));
         break;
       }
       if (g_image_path == entry->path) {
@@ -741,6 +822,9 @@ void render_current(reader::ui::StateMachine& ui) {
            (unsigned)frame_checksum());
 
   present_frame();
+  if (ui.state() == reader::ui::State::Reader) {
+    prefetch_next_reader_page();
+  }
 }
 
 /* 状态机消费完输入后，把"待执行的阅读动作"落实到 Session 上。 */
@@ -748,7 +832,18 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
   /* 翻页：状态机只记录 delta，真正的读页在这里做。 */
   const int delta = ui.take_reader_page_delta();
   if (delta != 0) {
-    if (g_session.turn(delta)) {
+    bool used_prefetch = false;
+    if (delta == 1 && g_prefetch_valid &&
+        g_prefetch_page == g_session.page() + 1 &&
+        g_session.commit_preview(g_prefetch_page, std::move(g_prefetch_text))) {
+      g_prefetch_valid = false;
+      g_use_prefetch_frame = true;
+      used_prefetch = true;
+      PAL_LOGI(TAG, "page %u/%u (prefetched)", (unsigned)g_session.page(),
+               (unsigned)g_session.page_count());
+      g_session.maybe_save_progress(pal_now_ms());
+      g_next_refresh = EPD_REFRESH_PARTIAL;
+    } else if (g_session.turn(delta)) {
       PAL_LOGI(TAG, "page %u/%u", (unsigned)g_session.page(),
                (unsigned)g_session.page_count());
       g_session.maybe_save_progress(pal_now_ms());
@@ -757,11 +852,13 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
     } else {
       PAL_LOGI(TAG, "page turn at boundary (delta=%d)", delta);
     }
+    if (!used_prefetch) invalidate_prefetch();
   }
 
   /* 跳转菜单里选中的页。 */
   const int target = ui.take_jump_target_page();
   if (target >= 0 && g_session.is_open()) {
+    invalidate_prefetch();
     if (g_session.go_to_page((uint32_t)target) == READER_OK) {
       PAL_LOGI(TAG, "jumped to page %u", (unsigned)target);
       g_session.maybe_save_progress(pal_now_ms());
@@ -778,6 +875,7 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
 
   if (ui.take_settings_changed()) {
     PAL_LOGI(TAG, "display/font settings changed");
+    invalidate_prefetch();
   }
 }
 
@@ -824,6 +922,7 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
   /* 换界面也走局刷：FAST 只留给上电首屏和阅读界面的显式清残影请求。 */
   if (ui.state() != before) {
     g_next_refresh = EPD_REFRESH_PARTIAL;
+    invalidate_prefetch();
     /* 屏上已经不是插图页（跳转菜单/列表/设置…）：回到同一页要重新上屏。 */
     if (ui.state() != reader::ui::State::Reader) {
       g_epub_image_shown = 0xffffffffu;
@@ -899,23 +998,57 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
   using reader::touch::SwipeDir;
 
   if (gesture.type == GestureType::Swipe) {
-    switch (gesture.swipe) {
-      case SwipeDir::Up:
-        dispatch(ui, reader::input::Button::Down, reader::input::EventType::Release);
-        return true;
-      case SwipeDir::Down:
-        dispatch(ui, reader::input::Button::Up, reader::input::EventType::Release);
-        return true;
-      case SwipeDir::Right:
-        /* 右滑 = 返回上一层（阅读界面里回文件列表） */
-        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
-        return true;
-      case SwipeDir::Left:
-        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
-        return true;
-      default:
-        return false;
+    if (ui.state() == reader::ui::State::ImageViewer &&
+        gesture.swipe == SwipeDir::Right) {
+      dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+      return true;
     }
+    if (ui.state() == reader::ui::State::Reader) {
+      if (gesture.swipe == SwipeDir::Right) {
+        dispatch(ui, reader::input::Button::Confirm,
+                 reader::input::EventType::TouchExit);
+      } else if ((gesture.swipe == SwipeDir::Up || gesture.swipe == SwipeDir::Down) &&
+                 gesture.at.y < reader::touch::reader_top_bar_height()) {
+        dispatch(ui, reader::input::Button::Confirm,
+                 reader::input::EventType::TouchOpenJump);
+      } else if (gesture.swipe == SwipeDir::Up || gesture.swipe == SwipeDir::Left) {
+        dispatch(ui, reader::input::Button::Confirm,
+                 reader::input::EventType::TouchPageNext);
+      } else {
+        dispatch(ui, reader::input::Button::Confirm,
+                 reader::input::EventType::TouchPagePrevious);
+      }
+      return true;
+    }
+    if (ui.state() == reader::ui::State::JumpMenu &&
+        (gesture.swipe == SwipeDir::Up || gesture.swipe == SwipeDir::Down)) {
+      const int count = static_cast<int>(g_session.chapters().size());
+      if (gesture.swipe == SwipeDir::Up) {
+        ui.jump_page_next(CHAPTER_VISIBLE_ROWS, count);
+      } else {
+        ui.jump_page_previous(CHAPTER_VISIBLE_ROWS, count);
+      }
+      render_current(ui);
+      return true;
+    }
+    if (ui.state() == reader::ui::State::FileBrowser &&
+        (gesture.swipe == SwipeDir::Up || gesture.swipe == SwipeDir::Down)) {
+      const size_t rows = static_cast<size_t>(reader::touch::list_rows());
+      if (gesture.swipe == SwipeDir::Up) {
+        ui.browser().page_next(rows);
+      } else {
+        ui.browser().page_previous(rows);
+      }
+      render_current(ui);
+      return true;
+    }
+    if (ui.state() == reader::ui::State::ImageViewer) {
+      dispatch(ui, (gesture.swipe == SwipeDir::Up || gesture.swipe == SwipeDir::Left)
+                       ? reader::input::Button::Down : reader::input::Button::Up,
+               reader::input::EventType::Release);
+      return true;
+    }
+    return false;
   }
 
   const int x = gesture.at.x;
@@ -933,8 +1066,17 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
 
   if (gesture.type != GestureType::Tap) return false;
 
-  /* 任何界面：左上角顶栏 = 返回 */
-  if (y < reader::touch::top_bar_height() && x < 120) {
+  if (ui.state() == reader::ui::State::ImageViewer &&
+      x < 120 && y < reader::touch::top_bar_height()) {
+    dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+    return true;
+  }
+  if (ui.state() != reader::ui::State::MainMenu &&
+      ui.state() != reader::ui::State::Reader &&
+      x >= TOUCH_BACK_BUTTON_X &&
+      x < TOUCH_BACK_BUTTON_X + TOUCH_BACK_BUTTON_W &&
+      y >= TOUCH_BACK_BUTTON_Y &&
+      y < TOUCH_BACK_BUTTON_Y + TOUCH_BACK_BUTTON_H) {
     dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
     return true;
   }
@@ -945,45 +1087,36 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
       return true;
 
     case reader::ui::State::FileBrowser: {
+      if (y < reader::touch::submenu_header_height()) return true;
       const int count = static_cast<int>(ui.browser().entries().size());
-      const int selected = static_cast<int>(ui.browser().selected());
       const int rows = reader::touch::list_rows();
-      const int first = std::max(0, std::min(selected - rows + 1, std::max(0, count - rows)));
+      const int first = std::max(
+          0, std::min(static_cast<int>(ui.browser().first()),
+                      std::max(0, count - rows)));
       tap_list_row(ui, reader::touch::list_row_at_y(y, first, count));
       return true;
     }
-
     case reader::ui::State::Reader:
-      if (y < reader::touch::reader_top_bar_height()) {
-        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::DoubleClick);
-      } else if (y > EPD_HEIGHT - reader::touch::reader_bottom_bar_height()) {
-        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::DoubleClick);
-      } else {
-        /* 点正文：快速刷新清残影 */
-        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
-      }
+      dispatch(ui, reader::input::Button::Confirm,
+               x < EPD_WIDTH / 2
+                   ? reader::input::EventType::TouchPagePrevious
+                   : reader::input::EventType::TouchPageNext);
       return true;
 
     case reader::ui::State::JumpMenu: {
+      if (y < reader::touch::submenu_header_height()) return true;
       const int count = static_cast<int>(g_session.chapters().size());
       tap_chapter_row(ui, reader::touch::chapter_row_at_y(y, ui.jump_first(), count));
       return true;
     }
 
-    case reader::ui::State::Settings:
-      tap_settings_row(ui, reader::touch::settings_row_at_y(y, 9));
+    case reader::ui::State::Settings: {
+      const int row = reader::touch::settings_row_at_y(y);
+      if (row >= 0 && row < 8) tap_settings_row(ui, row);
       return true;
-
-    case reader::ui::State::WiFiFileMgr:
-      /* 屏幕提示是“长按确认返回”：普通点击不退出，避免误触把 AP 停掉。
-       * 左上角顶栏的返回手势在上面统一处理。 */
-      if (gesture.type == reader::touch::GestureType::LongPress) {
-        dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
-      }
-      return true;
+    }
 
     default:
-      dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
       return true;
   }
 }
@@ -1083,8 +1216,15 @@ extern "C" void reader_ui_rescan(void) {
 extern "C" int reader_app_start(void) {
   PAL_LOGI(TAG, "starting READER core");
 
+  /* JPEG 解码固定到 core0，工作区进 .dtcm_cpu0；失败时 render_image_file
+   * 自动退回 SRAM 解码，不阻塞应用启动。 */
+  if (reader::epub::image_worker_init() != READER_OK) {
+    PAL_LOGW(TAG, "jpeg worker unavailable; using SRAM decode");
+  }
+
   /* 墨水屏优先：它是唯一的输出设备，起不来后面全白搭。 */
   if (epd_init() == 0) {
+    epd_set_partial_busy_hook(reader_prefetch_busy_hook);
     PAL_LOGI(TAG, "EPD ready");
   } else {
     PAL_LOGE(TAG, "EPD init failed; check board_pins.h pins and SPI1 wiring");

@@ -25,9 +25,15 @@ class Browser {
   reader_err_t parent();
   void select_previous();
   void select_next();
+  // 列表按“可见页”滚动：first_ 是当前页第一项。rows 由 UI 的
+  // touch::list_rows() 给出（字体变化时会变）。
+  void page_previous(size_t rows);
+  void page_next(size_t rows);
+  void ensure_selected_visible(size_t rows);
   const std::vector<Entry>& entries() const { return entries_; }
   const std::string& path() const { return path_; }
   size_t selected() const { return selected_; }
+  size_t first() const { return first_; }
   const Entry* selected_entry() const;
 
  private:
@@ -37,6 +43,7 @@ class Browser {
   std::string path_;
   std::vector<Entry> entries_;
   size_t selected_ = 0;
+  size_t first_ = 0;
 };
 
 }  // namespace reader::browser

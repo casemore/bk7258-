@@ -76,7 +76,7 @@ set(srcs
     )
 
 armino_component_register(SRCS "${srcs}" INCLUDE_DIRS "${incs}"
-                          PRIV_REQUIRES "bk_cli;bk_vfs;fatfs;bk_pm;bk_system;os;driver;bk_wifi;bk_netif;lwip_intf_v2_1")
+                          PRIV_REQUIRES "bk_cli;bk_vfs;fatfs;bk_pm;bk_system;os;driver;bk_peripheral;bk_wifi;bk_netif;lwip_intf_v2_1")
 
 # SDK 全局 CXX 选项带 -std=gnu++11 且排在后面（后出现的 -std 生效）。
 # 用 target_compile_options 追加到目标自己的选项末尾才能覆盖成功。
@@ -91,6 +91,12 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     # 目标级选项排在全局 -Os 之后，后出现的 -O 生效。
     # 只对 reader 组件生效：SDK 第三方代码（FatFs/EasyFlash/backtrace）在 -O3
     # 下会触发 -Werror 的启发式告警，而且不在性能热路径上。
+    #
+    # 尝试启用 Cortex-M33 的可选 DSP 扩展：SDK 全局是 +nodsp，这里在目标
+    # 选项末尾覆盖；只影响 reader 组件，预编译 SDK 库仍按 nodsp 编译。
+    # 硬件必须实际实现 DSP，否则会跑出未定义指令。
+    $<$<COMPILE_LANGUAGE:C>:-mcpu=cortex-m33>
+    $<$<COMPILE_LANGUAGE:CXX>:-mcpu=cortex-m33>
     $<$<COMPILE_LANGUAGE:C>:-O3>
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
     )

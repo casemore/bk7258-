@@ -94,6 +94,7 @@ reader_err_t Browser::open(const char* path) {
   if (path == nullptr || std::strlen(path) >= MAX_PATH_LEN) return READER_ERR_INVALID_ARG;
   path_ = path;
   selected_ = 0;
+  first_ = 0;
   return refresh();
 }
 
@@ -183,7 +184,13 @@ reader_err_t Browser::refresh() {
             [&recent_paths](const Entry& left, const Entry& right) {
               return recency_less(left, right, recent_paths);
             });
-  if (selected_ >= entries_.size()) selected_ = entries_.empty() ? 0 : entries_.size() - 1;
+  if (entries_.empty()) {
+    selected_ = 0;
+    first_ = 0;
+  } else {
+    if (selected_ >= entries_.size()) selected_ = entries_.size() - 1;
+    if (first_ >= entries_.size()) first_ = entries_.size() - 1;
+  }
   return READER_OK;
 }
 
@@ -241,6 +248,34 @@ reader_err_t Browser::parent() {
 
 void Browser::select_previous() { if (!entries_.empty()) selected_ = selected_ == 0 ? entries_.size() - 1 : selected_ - 1; }
 void Browser::select_next() { if (!entries_.empty()) selected_ = (selected_ + 1) % entries_.size(); }
+
+void Browser::page_previous(size_t rows) {
+  if (entries_.empty() || rows == 0) return;
+  first_ = first_ > rows ? first_ - rows : 0;
+  selected_ = first_;
+}
+
+void Browser::page_next(size_t rows) {
+  if (entries_.empty() || rows == 0) return;
+  const size_t max_first = entries_.size() > rows ? entries_.size() - rows : 0;
+  first_ = std::min(max_first, first_ + rows);
+  selected_ = first_;
+}
+
+void Browser::ensure_selected_visible(size_t rows) {
+  if (entries_.empty() || rows == 0) {
+    first_ = 0;
+    return;
+  }
+  const size_t max_first = entries_.size() > rows ? entries_.size() - rows : 0;
+  if (selected_ < first_) {
+    first_ = selected_;
+  } else if (selected_ >= first_ + rows) {
+    first_ = selected_ - rows + 1;
+  }
+  if (first_ > max_first) first_ = max_first;
+}
+
 const Entry* Browser::selected_entry() const { return entries_.empty() ? nullptr : &entries_[selected_]; }
 
 }  // namespace reader::browser

@@ -62,6 +62,9 @@ struct JDEC {
     uint16_t rst;              /* Restart count*/
     uint16_t rsc;               /* Expected restart sequence ID*/
     uint16_t width, height;     /* Size of the input image (pixel) */
+    uint16_t crop_x0, crop_y0;  /* Source-pixel crop origin [x0, x1) */
+    uint16_t crop_x1, crop_y1;  /* Source-pixel crop end */
+    uint16_t mcu_x, mcu_y;      /* Current MCU origin (set by jd_decomp) */
     uint8_t * huffbits[2][2];   /* Huffman bit distribution tables [id][dcac] */
     uint16_t * huffcode[2][2];  /* Huffman code word tables [id][dcac] */
     uint8_t * huffdata[2][2];   /* Huffman decoded data tables [id][dcac] */

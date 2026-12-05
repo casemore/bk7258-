@@ -400,25 +400,30 @@ int draw_utf8_wrapped(Frame frame, int x, int baseline, const font::Font& font, 
   return baseline;
 }
 
-// Draw a full-width selectable list row. When selected, fills a black
-// highlight band and renders the label inverted. Shared by the main menu and
-// the settings screen so every list uses one visual language. text_reserve
-// leaves room on the right for an inline value/preview drawn by the caller.
+// Draw a menu or settings row without a persistent keyboard-focus highlight.
+// text_reserve leaves room on the right for an inline value/preview.
 void draw_menu_row(Frame frame, const font::Font& font, int baseline,
-                   std::string_view text, bool selected, int text_reserve = 0) {
-  constexpr int kLeft = 12;
-  constexpr int kRight = 468;
+                   std::string_view text, int text_reserve = 0) {
   constexpr int kTextX = 28;
-  constexpr int kPadTop = 6;
-  constexpr int kPadBottom = 6;
-  if (selected) {
-    const int top = baseline - static_cast<int>(font.ascender) - kPadTop;
-    const int bottom = baseline + static_cast<int>(font.descender) + kPadBottom;
-    for (int yy = top; yy < bottom; ++yy)
-      for (int xx = kLeft; xx < kRight; ++xx) pixel(frame, xx, yy, true);
-  }
+  constexpr int kRight = 468;
   const int max_width = kRight - kTextX - 8 - text_reserve;
-  draw_utf8(frame, kTextX, baseline, font, fit_utf8(font, text, max_width), selected);
+  draw_utf8(frame, kTextX, baseline, font, fit_utf8(font, text, max_width));
+}
+
+void draw_back_label(Frame frame, const font::Font& font) {
+  const int left = TOUCH_BACK_BUTTON_X;
+  const int top = TOUCH_BACK_BUTTON_Y;
+  const int right = left + TOUCH_BACK_BUTTON_W - 1;
+  const int bottom = top + TOUCH_BACK_BUTTON_H - 1;
+  for (int x = left; x <= right; ++x) {
+    pixel(frame, x, top, true);
+    pixel(frame, x, bottom, true);
+  }
+  for (int y = top; y <= bottom; ++y) {
+    pixel(frame, left, y, true);
+    pixel(frame, right, y, true);
+  }
+  draw_utf8(frame, left + 16, top + 36, font, "返回");
 }
 
 }  // namespace
@@ -439,6 +444,7 @@ void draw_text(Frame frame, int x, int y, std::string_view text, bool inverted) 
 // ── Main menu ─────────────────────────────────────────────────────
 
 reader_err_t render_main_menu(Frame frame, int selected_item) {
+  (void)selected_item;
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& font = font::body_font();
   clear(frame, true);
@@ -457,7 +463,7 @@ reader_err_t render_main_menu(Frame frame, int selected_item) {
   const int first_row_y = rule_y + 36;
   for (int i = 0; i < kItems; ++i) {
     const int baseline = first_row_y + i * row_step + font.ascender;
-    draw_menu_row(frame, font, baseline, items[i], i == selected_item);
+    draw_menu_row(frame, font, baseline, items[i]);
   }
 
   return READER_OK;
@@ -474,7 +480,7 @@ reader_err_t render_ble_receiver(Frame frame, std::string_view device_name, bool
   draw_utf8(frame, 24, 170, font, "传输: 图片 / 任意文件");
   draw_utf8(frame, 24, 220, font, "协议: RIKKA-INK BLE");
   draw_utf8(frame, 24, 320, font, client_connected ? "状态: 已连接" : "状态: 等待连接...");
-  draw_utf8(frame, 24, 420, font, "长按确认返回主菜单");
+  draw_back_label(frame, font);
   return READER_OK;
 }
 
@@ -514,6 +520,7 @@ reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::strin
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& font = font::body_font();
   clear(frame, true);
+  draw_back_label(frame, font);
   draw_utf8(frame, 24, 56, font, "WiFi 文件管理");
   draw_utf8(frame, 24, 120, font, "WiFi: " + std::string(ssid));
   draw_utf8(frame, 24, 170, font, "密码: " + std::string(password));
@@ -526,74 +533,58 @@ reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::strin
   }
   draw_utf8(frame, 24, 430, font, "手机浏览器打开上面的地址");
   draw_utf8(frame, 24, 480, font, "支持 .txt / .epub / .bmp");
-  draw_utf8(frame, 24, 520, font, ".jpg / .jpeg 图片");
-  draw_utf8(frame, 24, 560, font, "长按确认返回主菜单");
   return READER_OK;
 }
 
 // ── File browser ──────────────────────────────────────────────────
 
-reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view>& names, int selected_item) {
+reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view>& names, int first_item) {
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& font = font::body_font();
   clear(frame, true);
 
   constexpr int kHeaderBaseline = 56;
-  // Rows start at x=28 and the highlight ends at x=468; keep an 8px gap so
-  // the ellipsis never touches the band edge.
+  // Rows start at x=28 with room for ellipsis at the right edge.
   constexpr int kTextX = 28;
   constexpr int kHighlightRight = 468;
   constexpr int kTextMaxWidth = kHighlightRight - kTextX - 8;
   constexpr int kHighlightPadding = 6;
 
-  const int item_count = static_cast<int>(names.size());
   draw_utf8(frame, 24, kHeaderBaseline, font, "FILES");
+  draw_back_label(frame, font);
+  // Keep the entry count on the right, clear of the return button.
 
   // A footer line at the very bottom shows how many entries the current folder
   // has, right-aligned so it reads as a counter rather than another row.
   constexpr int kFooterBottomMargin = 22;
   const int footer_baseline = frame.height - kFooterBottomMargin;
   const int footer_top = footer_baseline - font.ascender;
+  const int item_count = static_cast<int>(names.size());
   const std::string count_text = "共 " + std::to_string(item_count) + " 项";
   const int count_x = std::max(24, frame.width - 24 - utf8_width(font, count_text));
   draw_utf8(frame, count_x, footer_baseline, font, count_text);
 
-  // Lay the list out from the real font metrics and the panel height instead of
-  // a fixed 8-row / 72px grid. The old constants left ~150px unused below the
-  // last row, so only 8 entries were shown. One highlight band is
-  // ascender+descender+2*padding tall; place bands a small gap apart and use
-  // every row that fits between the header and the footer. This also adapts
-  // when an SD font changes the metrics.
+  // Keep list rows above the visible lower-left return hitbox.
+  constexpr int kListBottomGap = 10;
+  const int content_bottom = std::min(footer_top - 10, TOUCH_BACK_BUTTON_Y - kListBottomGap);
+  // Lay the list out from the real font metrics instead of a fixed row count.
+  // This also adapts when an SD font changes the metrics.
   const int row_extent = font.ascender + font.descender + 2 * kHighlightPadding;
   constexpr int kRowGap = 6;
   const int row_pitch = row_extent + kRowGap;
-  const int content_top = kHeaderBaseline + font.descender + 16;  // top of first band
-  const int content_bottom = footer_top - 10;                     // keep clear of the footer
+  const int content_top = kHeaderBaseline + font.descender + 16;
   int rows = (content_bottom - content_top - row_extent) / row_pitch + 1;
   rows = std::max(rows, 1);
 
-  const int selected = item_count == 0 ? 0 : std::clamp(selected_item, 0, item_count - 1);
   const int max_first = std::max(0, item_count - rows);
-  const int first = std::clamp(selected - rows + 1, 0, max_first);
+  const int first = item_count == 0 ? 0 : std::clamp(first_item, 0, max_first);
   const int visible = std::min(rows, item_count - first);
   for (int row = 0; row < visible; ++row) {
     const int item = first + row;
     const int baseline = content_top + font.ascender + kHighlightPadding + row * row_pitch;
-    // Long names are measured with the current (possibly SD-loaded) font and
-    // shortened with an ellipsis instead of running off the screen.
     const std::string label = fit_utf8(font, names[item], kTextMaxWidth);
-    if (item == selected) {
-      const int highlight_top = baseline - static_cast<int>(font.ascender) - kHighlightPadding;
-      const int highlight_bottom = baseline + static_cast<int>(font.descender) + kHighlightPadding;
-      for (int yy = highlight_top; yy < highlight_bottom; ++yy) {
-        for (int xx = 12; xx < kHighlightRight; ++xx) pixel(frame, xx, yy, true);
-      }
-      draw_utf8(frame, kTextX, baseline, font, label, true);
-    } else {
-      draw_utf8(frame, kTextX, baseline, font, label);
-    }
+    draw_utf8(frame, kTextX, baseline, font, label);
   }
-
   // When some entries do not fit, they are "folded" out of view. Draw a tiny
   // triangle to hint that more exist above / below: an up arrow above the first
   // row when the list is scrolled down, and a down arrow below the last row when
@@ -639,6 +630,7 @@ reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_
     }
     baseline += body_font.line_height;
   }
+  // Reader navigation is touch-only; no button labels on the page.
 
   // ── Status bar (configurable): separator, page number, progress ─
   if (display::show_progress_bar()) {
@@ -712,8 +704,7 @@ reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
     }
     baseline += layout_font.line_height;
   }
-
-  // Keep status elements solid for maximum readability.
+  // Reader navigation is touch-only; no button labels on the page.
   if (display::show_progress_bar()) {
     if (display::show_separator()) {
       draw_solid_gray(frame, 0, frame.height - LAYOUT_MARGIN_BOTTOM + 10,
@@ -758,6 +749,7 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
   const int max_width = frame.width - kLeft * 2;
   int baseline = 56;
 
+  draw_back_label(frame, font);
   draw_utf8(frame, kLeft, baseline, font, "ABOUT");
 
   baseline += 80;
@@ -793,8 +785,6 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
   baseline += 44;
   draw_utf8(frame, kLeft, baseline, font, "WiFi 文件管理: 网页上传");
 
-  baseline += 80;
-  draw_utf8(frame, kLeft, baseline, font, "长按确认返回");
   return READER_OK;
 }
 
@@ -806,40 +796,28 @@ reader_err_t render_jump_menu(Frame frame, const std::vector<std::string_view>& 
   clear(frame, true);
 
   draw_utf8(frame, 24, 56, font, "章节跳转");
+  draw_back_label(frame, font);
 
   if (chapter_titles.empty()) {
     draw_utf8(frame, 24, 180, font, "无章节信息");
     return READER_OK;
   }
 
-  constexpr int kVisibleRows = 8;
-  constexpr int kTitleMaxWidth = 440;  // x=28 through the 468px highlight edge.
-  constexpr int kHighlightPaddingTop = 6;
-  constexpr int kHighlightPaddingBottom = 6;
+  constexpr int kVisibleRows = CHAPTER_VISIBLE_ROWS;
+  constexpr int kTitleMaxWidth = 440;
   const int item_count = static_cast<int>(chapter_titles.size());
-  const int selected = std::clamp(selected_item, 0, item_count - 1);
+  (void)selected_item;
   const int max_first = std::max(0, item_count - kVisibleRows);
   const int first = std::clamp(first_visible, 0, max_first);
   const int visible = std::min(kVisibleRows, item_count - first);
 
   for (int row = 0; row < visible; ++row) {
     const int item = first + row;
-    const int y = 100 + row * 72;
-    const int baseline = y + 30;
+    const int baseline = 130 + row * 72;
     const std::string title = fit_utf8(font, chapter_titles[item], kTitleMaxWidth);
-    if (item == selected) {
-      const int highlight_top = baseline - static_cast<int>(font.ascender) - kHighlightPaddingTop;
-      const int highlight_bottom = baseline + static_cast<int>(font.descender) + kHighlightPaddingBottom;
-      for (int yy = highlight_top; yy < highlight_bottom; ++yy) {
-        for (int xx = 12; xx < 468; ++xx) pixel(frame, xx, yy, true);
-      }
-      draw_utf8(frame, 28, baseline, font, title, true);
-    } else {
-      draw_utf8(frame, 28, baseline, font, title);
-    }
+    draw_utf8(frame, 28, baseline, font, title);
   }
-
-  draw_utf8(frame, 24, 760, font, "确认跳转  长按返回");
+  draw_utf8(frame, 170, 760, font, "点击章节跳转");
   return READER_OK;
 }
 
@@ -853,17 +831,16 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
   const auto& font = font::body_font();
   (void)current_face;
   (void)current_size;
+  (void)selected_item;
   clear(frame, true);
 
   // Title with underline rule.
   const int title_baseline = 40 + font.ascender;
+  draw_back_label(frame, font);
   draw_utf8(frame, 24, title_baseline, font, "阅读设置");
   const int rule_y = title_baseline + static_cast<int>(font.descender) + 10;
   for (int x = 24; x < frame.width - 24; ++x) pixel(frame, x, rule_y, true);
-
-  // Vertical budget: with a tall font (ascender 37) the back row's text ran
-  // into the bottom hint line. Compress row and section spacing until the
-  // content, including the selection band, clears the hint.
+  // Reserve vertical space for the bottom touch hint and fit the settings rows.
   const int hint_baseline = frame.height - static_cast<int>(font.descender) / 2 - 14;
   const int hint_top = hint_baseline - static_cast<int>(font.ascender) / 2 - 4;
   const int content_top = rule_y + 26;
@@ -893,14 +870,13 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
     y += section_step;
   };
 
-  // One selectable row with an inline right-aligned value. Selection inverts
-  // the whole band including the value.
+  // One settings row with an inline right-aligned value.
   auto row = [&](int index, std::string_view label, std::string_view value) {
+    (void)index;
     const int baseline = y + font.ascender;
-    const bool selected = (selected_item == index);
     const int value_w = utf8_width(font, value);
-    draw_menu_row(frame, font, baseline, label, selected, value_w + 16);
-    draw_utf8(frame, frame.width - 28 - value_w, baseline, font, value, selected);
+    draw_menu_row(frame, font, baseline, label, value_w + 16);
+    draw_utf8(frame, frame.width - 28 - value_w, baseline, font, value);
     y += row_step;
   };
 
@@ -920,13 +896,7 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
   row(6, "进度条", show_progress_bar ? "开启" : "关闭");
   row(7, "分割线", show_separator ? "开启" : "关闭");
 
-  // Back sits in its own band, no section heading.
-  y += kBackGap;
-  draw_menu_row(frame, font, y + font.ascender, "返回", selected_item == 8);
-
-  // Bottom hint, half scale.
-  draw_utf8_half(frame, 24, hint_baseline, font,
-                 "上下键选择  确认键切换  长按确认返回");
+  draw_utf8_half(frame, 170, hint_baseline, font, "点击选项切换");
   return READER_OK;
 }
 

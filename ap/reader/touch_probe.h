@@ -12,9 +12,9 @@
 extern "C" {
 #endif
 
-/* 硬复位 TP（RST 低 → 20ms → 高），读 CIPHER 寄存器验证 IC；
- * 失败时扫一遍常见地址，区分「总线不通」和「型号不对」。
- * 全程用日志输出，不影响返回值（驱动失败仍由 driver_init 决定）。 */
+/* 硬复位 TP（RST 低 50ms → 高 → 等待至少 300ms），校验寄存器读写并读取 ID。
+ * 失败时扫描常见地址，输出通信结果供实板排查。
+ * 驱动初始化是否成功仍由 driver_init 决定。 */
 void reader_touch_probe(void);
 
 #ifdef __cplusplus

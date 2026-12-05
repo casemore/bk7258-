@@ -31,6 +31,8 @@ class StateMachine {
   void set_jump_selected(int n) { jump_selected_ = n; }
   int jump_first() const { return jump_first_; }
   void set_jump_first(int n) { jump_first_ = n; }
+  void jump_page_previous(int rows, int item_count);
+  void jump_page_next(int rows, int item_count);
   int take_jump_target_page() { const int value = jump_target_page_; jump_target_page_ = -1; return value; }
   int settings_selected() const { return settings_selected_; }
   bool settings_changed() const { return settings_changed_; }

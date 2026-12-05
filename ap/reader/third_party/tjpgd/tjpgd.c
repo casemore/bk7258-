@@ -737,10 +737,10 @@ JRESULT jd_mcu_load(
 )
 {
     int32_t * tmp = (int32_t *)jd->workbuf; /* Block working buffer for de-quantize and IDCT */
-    int d, e;
-    unsigned int blk, nby, i, bc, z, id, cmp;
+    int d, e, keep;
+    unsigned int blk, nby, i, bc, z, id, cmp, bx, by;
     jd_yuv_t * bp;
-    const int32_t * dqf;
+    const int32_t * dqf = 0;
 
 
     nby = jd->msx * jd->msy;    /* Number of Y blocks (1, 2 or 4) */
@@ -748,6 +748,23 @@ JRESULT jd_mcu_load(
 
     for(blk = 0; blk < nby + 2; blk++) {    /* Get nby Y blocks and two C blocks */
         cmp = (blk < nby) ? 0 : blk - nby + 1;  /* Component number 0:Y, 1:Cb, 2:Cr */
+
+        /* JD_FORMAT=2: Cb/Cr 不参与灰度输出；crop 外的 Y block 也不做
+           dequant/IDCT。Huffman 仍要解析，否则无法推进码流。 */
+        keep = 1;
+        if(JD_FORMAT == 2) {
+            if(cmp != 0) {
+                keep = 0;
+            }
+            else {
+                bx = jd->mcu_x + (blk % jd->msx) * 8;
+                by = jd->mcu_y + (blk / jd->msx) * 8;
+                if(bx + 8 <= jd->crop_x0 || bx >= jd->crop_x1 ||
+                   by + 8 <= jd->crop_y0 || by >= jd->crop_y1) {
+                    keep = 0;
+                }
+            }
+        }
 
         if(cmp && jd->ncomp != 3) {         /* Clear C blocks if not exist (monochrome image) */
             for(i = 0; i < 64; bp[i++] = 128) ;
@@ -769,11 +786,13 @@ JRESULT jd_mcu_load(
                 d += e;                             /* Get current value */
                 jd->dcv[cmp] = (int16_t)d;          /* Save current DC value for next block */
             }
-            dqf = jd->qttbl[jd->qtid[cmp]];         /* De-quantizer table ID for this component */
-            tmp[0] = d * dqf[0] >> 8;               /* De-quantize, apply scale factor of Arai algorithm and descale 8 bits */
+            if(keep) {
+                dqf = jd->qttbl[jd->qtid[cmp]];     /* De-quantizer table ID for this component */
+                tmp[0] = d * dqf[0] >> 8;           /* De-quantize, apply scale factor of Arai algorithm and descale 8 bits */
 
-            /* Extract following 63 AC elements from input stream */
-            memset(&tmp[1], 0, 63 * sizeof(int32_t));   /* Initialize all AC elements */
+                /* Extract following 63 AC elements from input stream */
+                memset(&tmp[1], 0, 63 * sizeof(int32_t));   /* Initialize all AC elements */
+            }
             z = 1;      /* Top of the AC elements (in zigzag-order) */
             do {
                 d = huffext(jd, id, 1);             /* Extract a huffman coded value (zero runs and bit length) */
@@ -788,11 +807,13 @@ JRESULT jd_mcu_load(
                     bc = 1 << (bc - 1);             /* MSB position */
                     if(!(d & bc)) d -= (bc << 1) - 1;   /* Restore negative value if needed */
                     i = Zig[z];                     /* Get raster-order index */
-                    tmp[i] = d * dqf[i] >> 8;       /* De-quantize, apply scale factor of Arai algorithm and descale 8 bits */
+                    if(keep) {
+                        tmp[i] = d * dqf[i] >> 8;   /* De-quantize, apply scale factor of Arai algorithm and descale 8 bits */
+                    }
                 }
             } while(++z < 64);      /* Next AC element */
 
-            if(JD_FORMAT != 2 || !cmp) {    /* C components may not be processed if in grayscale output */
+            if(keep) {
                 if(z == 1 || (JD_USE_SCALE &&
                               jd->scale ==
                               3)) {    /* If no AC element or scale ratio is 1/8, IDCT can be omitted and the block is filled with DC value */
@@ -840,6 +861,11 @@ JRESULT jd_mcu_output(
 
     mx = jd->msx * 8;
     my = jd->msy * 8;                 /* MCU size (pixel) */
+    if(JD_FORMAT == 2 &&
+       (x + mx <= jd->crop_x0 || x >= jd->crop_x1 ||
+        y + my <= jd->crop_y0 || y >= jd->crop_y1)) {
+        return JDR_OK;                /* Entire MCU outside the decoded crop */
+    }
     rx = (x + mx <= jd->width) ? mx : jd->width -
          x;    /* Output rectangular size (it may be clipped at right/bottom end of image) */
     ry = (y + my <= jd->height) ? my : jd->height - y;
@@ -855,41 +881,115 @@ JRESULT jd_mcu_output(
     rect.top = y;
     rect.bottom = y + ry - 1;
 
-    /* Build the RGB MCU at full resolution.
-       The old code skipped this for jd->scale == 3 and then handed an
-       uninitialized workbuf to the output function. The RGB data always has
-       to be built because it is the source of the squeezing step below.
-       With JD_USE_SCALE and scale 1..3 the data in workbuf stays at full
-       resolution and only the pixel table at the right/bottom edge of the
-       image is squeezed up. The output function has to pick the pixels with
-       the stride of 1 << jd->scale when scale is not zero. */
-    pix = (uint8_t *)jd->workbuf;
+    if(!JD_USE_SCALE || jd->scale != 3) {   /* Not for 1/8 scaling */
+        pix = (uint8_t *)jd->workbuf;
 
-    if(JD_FORMAT != 2) {    /* RGB output (build an RGB MCU from Y/C component) */
-        for(iy = 0; iy < my; iy++) {
-            pc = py = jd->mcubuf;
-            if(my == 16) {      /* Double block height? */
-                pc += 64 * 4 + (iy >> 1) * 8;
-                if(iy >= 8) py += 64;
-            }
-            else {              /* Single block height */
-                pc += mx * 8 + iy * 8;
-            }
-            py += iy * 8;
-            for(ix = 0; ix < mx; ix++) {
-                cb = pc[0] - 128;   /* Get Cb/Cr component and remove offset */
-                cr = pc[64] - 128;
-                if(mx == 16) {                  /* Double block width? */
-                    if(ix == 8) py += 64 - 8;   /* Jump to next block if double block height */
-                    pc += ix & 1;               /* Step forward chroma pointer every two pixels */
+        if(JD_FORMAT != 2) {    /* RGB output (build an RGB MCU from Y/C component) */
+            for(iy = 0; iy < my; iy++) {
+                pc = py = jd->mcubuf;
+                if(my == 16) {      /* Double block height? */
+                    pc += 64 * 4 + (iy >> 1) * 8;
+                    if(iy >= 8) py += 64;
                 }
-                else {                          /* Single block width */
-                    pc++;                       /* Step forward chroma pointer every pixel */
+                else {              /* Single block height */
+                    pc += mx * 8 + iy * 8;
                 }
-                yy = *py++;         /* Get Y component */
-                *pix++ = /*B*/ BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
-                *pix++ = /*G*/ BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
-                *pix++ = /*R*/ BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
+                py += iy * 8;
+                for(ix = 0; ix < mx; ix++) {
+                    cb = pc[0] - 128;   /* Get Cb/Cr component and remove offset */
+                    cr = pc[64] - 128;
+                    if(mx == 16) {                  /* Double block width? */
+                        if(ix == 8) py += 64 - 8;   /* Jump to next block if double block height */
+                        pc += ix & 1;               /* Step forward chroma pointer every two pixels */
+                    }
+                    else {                          /* Single block width */
+                        pc++;                       /* Step forward chroma pointer every pixel */
+                    }
+                    yy = *py++;         /* Get Y component */
+                    /* R,G,B order: the output callback converts to luma with
+                       BT.601 weights (77/150/29 for pixel[0..2]). */
+                    *pix++ = /*R*/ BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
+                    *pix++ = /*G*/ BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
+                    *pix++ = /*B*/ BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
+                }
+            }
+        } else {    /* Monochrome output (build a grayscale MCU from Y component) */
+            for(iy = 0; iy < my; iy++) {
+                py = jd->mcubuf + iy * 8;
+                if(my == 16) {      /* Double block height? */
+                    if(iy >= 8) py += 64;
+                }
+                for(ix = 0; ix < mx; ix++) {
+                    if(mx == 16) {                  /* Double block width? */
+                        if(ix == 8) py += 64 - 8;   /* Jump to next block if double block height */
+                    }
+                    if(JD_FASTDECODE >= 1) {
+                        *pix++ = BYTECLIP(*py++);   /* Get and store a Y value as grayscale */
+                    }
+                    else {
+                        *pix++ = *py++;             /* Get and store a Y value as grayscale */
+                    }
+                }
+            }
+        }
+
+        /* Descale the MCU rectangular if needed.
+           workbuf 此时是 2^scale 见方像素块的 box 平均结果，按 rect 尺寸
+           紧密排布（rx*ry 像素）。输出回调按 rect 宽度取行、按 1:1 读像素；
+           不做这一步会把整块全分辨率 MCU 交给回调，4 像素块只取到一行。 */
+        if(JD_USE_SCALE && jd->scale) {
+            unsigned int x, y, r, g, b, s, w, a;
+            uint8_t * op;
+
+            s = jd->scale * 2;      /* Number of shifts for averaging */
+            w = 1 << jd->scale;     /* Width of square */
+            a = (mx - w) * (JD_FORMAT != 2 ? 3 : 1);  /* Bytes to skip for next line */
+            op = (uint8_t *)jd->workbuf;
+            for(iy = 0; iy < my; iy += w) {
+                for(ix = 0; ix < mx; ix += w) {
+                    pix = (uint8_t *)jd->workbuf +
+                          (iy * mx + ix) * (JD_FORMAT != 2 ? 3 : 1);
+                    r = g = b = 0;
+                    for(y = 0; y < w; y++) {    /* Accumulate RGB/Y value in the square */
+                        for(x = 0; x < w; x++) {
+                            r += *pix++;        /* Accumulate R or Y */
+                            if(JD_FORMAT != 2) {
+                                g += *pix++;    /* Accumulate G */
+                                b += *pix++;    /* Accumulate B */
+                            }
+                        }
+                        pix += a;
+                    }
+                    *op++ = (uint8_t)(r >> s);  /* Put R or Y */
+                    if(JD_FORMAT != 2) {
+                        *op++ = (uint8_t)(g >> s);
+                        *op++ = (uint8_t)(b >> s);
+                    }
+                }
+            }
+        }
+    } else {    /* For only 1/8 scaling (left-top pixel in each block is the DC value of the block) */
+
+        /* Build a 1/8 descaled MCU from discrete components */
+        pix = (uint8_t *)jd->workbuf;
+        if(JD_FORMAT != 2) {
+            pc = jd->mcubuf + mx * my;
+            cb = pc[0] - 128;   /* Get Cb/Cr component and restore right level */
+            cr = pc[64] - 128;
+        }
+        for(iy = 0; iy < my; iy += 8) {
+            py = jd->mcubuf;
+            if(iy == 8) py += 64 * 2;
+            for(ix = 0; ix < mx; ix += 8) {
+                yy = *py;       /* Get Y component */
+                py += 64;
+                if(JD_FORMAT != 2) {
+                    *pix++ = /*R*/ BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
+                    *pix++ = /*G*/ BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
+                    *pix++ = /*B*/ BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
+                } else {
+                    *pix++ = BYTECLIP(yy);
+                }
             }
         }
     }
@@ -988,6 +1088,10 @@ JRESULT jd_prepare(
 
                 jd->width = LDB_WORD(&seg[3]);      /* Image width in unit of pixel */
                 jd->height = LDB_WORD(&seg[1]);     /* Image height in unit of pixel */
+                jd->crop_x0 = 0;
+                jd->crop_y0 = 0;
+                jd->crop_x1 = jd->width;
+                jd->crop_y1 = jd->height;
                 jd->ncomp = seg[5];                 /* Number of color components */
                 if(jd->ncomp != 3 && jd->ncomp != 1) return JDR_FMT3;   /* Err: Supports only Grayscale and Y/Cb/Cr */
 
@@ -1139,6 +1243,8 @@ JRESULT jd_decomp(
                 if(rc != JDR_OK) return rc;
                 rst = 1;
             }
+            jd->mcu_x = (uint16_t)x;
+            jd->mcu_y = (uint16_t)y;
             rc = jd_mcu_load(jd);                  /* Load an MCU (decompress huffman coded stream, dequantize and apply IDCT) */
             if(rc != JDR_OK) return rc;
             rc = jd_mcu_output(jd, outfunc, x, y); /* Output the MCU (YCbCr to RGB, scaling and output) */

@@ -8,6 +8,7 @@
 #include "font_settings.h"
 #include "reader_font.h"
 #include "recent_files.h"
+#include "touch/hit_test.h"
 
 namespace reader::ui {
 namespace {
@@ -187,8 +188,10 @@ void StateMachine::handle_settings(const input::Event& event) {
 void StateMachine::handle_file_browser(const input::Event& event) {
   if (is(input::Button::Up, input::EventType::Release, event)) {
     browser_.select_previous();
+    browser_.ensure_selected_visible(reader::touch::list_rows());
   } else if (is(input::Button::Down, input::EventType::Release, event)) {
     browser_.select_next();
+    browser_.ensure_selected_visible(reader::touch::list_rows());
   } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
     enter(State::MainMenu);
   } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
@@ -216,18 +219,21 @@ void StateMachine::handle_file_browser(const input::Event& event) {
 }
 
 void StateMachine::handle_reader(const input::Event& event) {
-  if (is(input::Button::Up, input::EventType::Release, event)) { reader_page_delta_ = -1; PAL_LOGI(TAG, "reader previous page"); }
-  else if (is(input::Button::Down, input::EventType::Release, event)) { reader_page_delta_ = 1; PAL_LOGI(TAG, "reader next page"); }
-  else if (is(input::Button::Confirm, input::EventType::DoubleClick, event)) enter(State::JumpMenu);
-  else if (is(input::Button::Confirm, input::EventType::LongPress, event)) enter(State::FileBrowser);
-  else if (is(input::Button::Confirm, input::EventType::Release, event)) {
-    reader_fast_refresh_ = true;
-    PAL_LOGI(TAG, "reader fast refresh");
+  if (is(input::Button::Confirm, input::EventType::TouchPagePrevious, event)) {
+    reader_page_delta_ = -1;
+    PAL_LOGI(TAG, "reader previous page");
+  } else if (is(input::Button::Confirm, input::EventType::TouchPageNext, event)) {
+    reader_page_delta_ = 1;
+    PAL_LOGI(TAG, "reader next page");
+  } else if (is(input::Button::Confirm, input::EventType::TouchOpenJump, event)) {
+    enter(State::JumpMenu);
+  } else if (is(input::Button::Confirm, input::EventType::TouchExit, event)) {
+    enter(State::FileBrowser);
   }
 }
 
 void StateMachine::handle_jump_menu(const input::Event& event) {
-  constexpr int kVisibleRows = 8;
+  constexpr int kVisibleRows = CHAPTER_VISIBLE_ROWS;
   constexpr int kLongJump = 4;
 
   if (is(input::Button::Up, input::EventType::Release, event)) {
@@ -262,6 +268,23 @@ void StateMachine::handle_jump_menu(const input::Event& event) {
     jump_first_ = 0;
     enter(State::Reader);
   }
+}
+
+void StateMachine::jump_page_previous(int rows, int item_count) {
+  if (rows <= 0 || item_count <= 0) return;
+  const int max_first = std::max(0, item_count - rows);
+  jump_first_ = std::max(0, jump_first_ - rows);
+  if (jump_first_ > max_first) jump_first_ = max_first;
+  jump_selected_ = jump_first_;
+  PAL_LOGI(TAG, "jump menu page up: first=%d", jump_first_);
+}
+
+void StateMachine::jump_page_next(int rows, int item_count) {
+  if (rows <= 0 || item_count <= 0) return;
+  const int max_first = std::max(0, item_count - rows);
+  jump_first_ = std::min(max_first, jump_first_ + rows);
+  jump_selected_ = jump_first_;
+  PAL_LOGI(TAG, "jump menu page down: first=%d", jump_first_);
 }
 
 void StateMachine::handle_image_viewer(const input::Event& event) {

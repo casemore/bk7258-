@@ -141,6 +141,28 @@ bool Session::turn(int delta) {
   return true;
 }
 
+reader_err_t Session::preview_page(uint32_t page, std::string& text) {
+  if (!reader_.open()) return READER_ERR_INVALID_STATE;
+  if (page >= reader_.page_count()) return READER_ERR_INVALID_ARG;
+  return reader_.read_page(page, text);
+}
+
+bool Session::commit_preview(uint32_t page, std::string&& text) {
+  if (!reader_.open()) return false;
+  if (page >= reader_.page_count()) return false;
+
+  page_ = page;
+  page_text_ = std::move(text);
+  last_error_ = READER_OK;
+
+  ++pages_since_save_;
+  if (!save_pending_) {
+    save_pending_ = true;
+    save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
+  }
+  return true;
+}
+
 reader_err_t Session::go_to_page(uint32_t page) {
   if (!reader_.open()) return READER_ERR_INVALID_STATE;
   return load_page(page);

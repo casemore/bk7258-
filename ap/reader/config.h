@@ -16,6 +16,10 @@
 #define EPD_WIDTH           480
 #define EPD_HEIGHT          800
 #define EPD_BUFFER_SIZE     ((EPD_WIDTH * EPD_HEIGHT) / 8)  // 48000 bytes
+#define TOUCH_BACK_BUTTON_X 16
+#define TOUCH_BACK_BUTTON_Y (EPD_HEIGHT - 72)
+#define TOUCH_BACK_BUTTON_W 128
+#define TOUCH_BACK_BUTTON_H 56
 
 // ============================================================
 // SD card mount point（与 reader_sdcard.c 里保持一致）
@@ -71,4 +75,6 @@
 // Swipe: 判为滑动的最小位移与最大时长
 #define TOUCH_SWIPE_MIN_PX      60
 #define TOUCH_SWIPE_MAX_MS      600
+// 章节跳转列表一页显示的行数（render/hit-test/page-swipe 共用）
+#define CHAPTER_VISIBLE_ROWS    8
 

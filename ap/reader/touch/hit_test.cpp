@@ -19,31 +19,19 @@ constexpr int kMenuTopGap = 36;        // 第一行距分隔线
 constexpr int kMenuRowMin = 72;        // row_step 下限
 constexpr int kMenuRowExtra = 24;      // row_step = line_height + 24
 
-// ---- 文件浏览（与 render_file_browser 一致） ----
 constexpr int kListHeaderBaseline = 56;
-constexpr int kListTextX = 28;
 constexpr int kHighlightPadding = 6;
 constexpr int kRowGap = 6;
-constexpr int kListTopPad = 16;        // content_top = header + descender + 16
-constexpr int kListBottomPad = 10;
+constexpr int kListTopPad = 16;
+constexpr int kListBottomPad = 82;
 constexpr int kFooterBottomMargin = 22;
-
-// ---- 阅读区 ----
-// 顶部/底部各留一条窄的触摸带，正文其余部分算 ReaderBody。
-constexpr int kReaderTopBar = 72;
+constexpr int kReaderTopBar = 56;
 constexpr int kReaderBottomBar = 64;
-
-constexpr int kTopBar = 64;
-
-const int& safe_ascender() {
-  static int cached = -1;
-  if (cached < 0) cached = reader::font::body_font().ascender;
-  return cached;
-}
 
 }  // namespace
 
-int top_bar_height() { return kTopBar; }
+int submenu_header_height() { return 64; }
+int top_bar_height() { return 64; }
 
 int menu_first_row_y() {
   const auto& font = reader::font::body_font();
@@ -78,7 +66,8 @@ int list_content_top() {
 int list_content_bottom() {
   const auto& font = reader::font::body_font();
   const int footer_baseline = EPD_HEIGHT - kFooterBottomMargin;
-  return footer_baseline - font.ascender - kListBottomPad;
+  const int footer_top = footer_baseline - font.ascender;
+  return std::min(footer_top - 10, TOUCH_BACK_BUTTON_Y - 10);
 }
 
 int list_row_pitch() {
@@ -103,26 +92,44 @@ int list_row_at_y(int y, int first, int item_count) {
   return index;
 }
 
-// 跳转菜单是固定 8 行窗口（与 handle_jump_menu 的 kVisibleRows 一致）
+// Chapter rows start at y=100 and advance by 72px in render_jump_menu.
 int chapter_row_at_y(int y, int first, int item_count) {
-  constexpr int kHeader = 56;
-  constexpr int kChapterRow = 64;
-  constexpr int kVisibleRows = 8;
-  (void)item_count;
-  const int top = kHeader + 24;
-  if (y < top) return -1;
-  const int row = (y - top) / kChapterRow;
-  if (row < 0 || row >= kVisibleRows) return -1;
-  return first + row;
+  constexpr int kVisibleRows = CHAPTER_VISIBLE_ROWS;
+  constexpr int kRowTop = 100;
+  constexpr int kRowPitch = 72;
+  if (y < kRowTop) return -1;
+  const int row = (y - kRowTop) / kRowPitch;
+  const int index = first + row;
+  if (row >= kVisibleRows || index >= item_count) return -1;
+  return index;
 }
 
-// 设置菜单 9 行
-int settings_row_at_y(int y, int item_count) {
-  const int first = menu_first_row_y();
-  if (y < first) return -1;
-  const int row = (y - first) / std::max<int>(reader::font::body_font().line_height + 24, 72);
-  if (row < 0 || row >= item_count) return -1;
-  return row;
+int settings_row_at_y(int y) {
+  const auto& font = reader::font::body_font();
+  const int title_baseline = 40 + font.ascender;
+  const int rule_y = title_baseline + static_cast<int>(font.descender) + 10;
+  const int content_top = rule_y + 26;
+  const int hint_baseline = EPD_HEIGHT - static_cast<int>(font.descender) / 2 - 14;
+  const int hint_top = hint_baseline - static_cast<int>(font.ascender) / 2 - 4;
+  const int row_min = std::max<int>(font.line_height + 8, 48);
+  const int section_min = static_cast<int>(font.ascender) / 2 +
+                          static_cast<int>(font.descender) / 2 + 8;
+  int row_step = std::max<int>(font.line_height + 18, 60);
+  int section_step = std::max<int>(font.line_height / 2 + 8, 26);
+  const auto content_bottom = [&](int rs, int ss) {
+    return content_top + 3 * ss + 8 * rs + 8 +
+           static_cast<int>(font.ascender) + static_cast<int>(font.descender) + 6;
+  };
+  for (; row_step > row_min && content_bottom(row_step, section_step) > hint_top; --row_step) {}
+  for (; section_step > section_min && content_bottom(row_step, section_step) > hint_top; --section_step) {}
+
+  int row_top = content_top + section_step;
+  for (int index = 0; index < 8; ++index) {
+    if (y >= row_top && y < row_top + row_step) return index;
+    row_top += row_step;
+    if (index == 1 || index == 4) row_top += section_step;
+  }
+  return -1;
 }
 
 int reader_top_bar_height() { return kReaderTopBar; }

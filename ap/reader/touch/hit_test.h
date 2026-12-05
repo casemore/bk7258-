@@ -50,9 +50,10 @@ int list_row_pitch();
 int list_rows();
 int list_row_at_y(int y, int first, int item_count);
 
+int submenu_header_height();
 int top_bar_height();
 int chapter_row_at_y(int y, int first, int item_count);
-int settings_row_at_y(int y, int item_count);
+int settings_row_at_y(int y);
 
 int reader_top_bar_height();
 int reader_bottom_bar_height();

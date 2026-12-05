@@ -88,9 +88,9 @@ extern "C" {
  *   不覆盖的话驱动会先去抢 GPIO9 / GPIO6。
  *   TP_POWER_CTRL_GPIO_ID(GPIO_38) 由 TP_POWER_CTRL_EN=0 关掉，不会碰 38。
  *
- * ★ FT6336 的复位极性（低→延时 20ms→高）与 tp_driver.c:320 的
- *   CONFIG_TP_FT6336 分支完全一致，不需要任何极性兼容代码。
- *   I2C 地址 0x70>>1 = 0x38，CIPHER 寄存器 0xA3 应读出 0x64。
+ * FT6336 的 RSTN 低有效，复位后进入 Active 模式。
+ * 规格书表 3-5 要求复位后至少等待 300ms。
+ * I2C 七位地址为 0x38，SDK 默认期望 CIPHER(0xA3)=0x64。
  * ============================================================ */
 #ifndef PIN_TP_I2C_SCL
 #define PIN_TP_I2C_SCL      (42)    /* -> I2C1 SCL */

@@ -5,17 +5,23 @@
 #Name,Offset,Size,Type,Read,Write
 primary_bootloader,,68k,code,TRUE,FALSE
 primary_cp_app,,1360k,code,TRUE,FALSE
-primary_ap_app,,1156k,code,TRUE,FALSE
-ota,,1428K,data,TRUE,TRUE
+# READER: AP 从 1156K 扩到 2040K（34K 的整数倍）。code 分区的链接区 =
+# 分区大小*32/34，即 1920K（原来 1088K），解决 AP FLASH 90% 满的问题。
+#
+# ota 必须跟着 AP 一起扩：OTA 包 = CP app + AP app，压缩率约 60%，
+# AP 链接区多 832K 意味着 OTA 包最多多约 500K。原来 1428K 对 1383K 的包
+# 已只剩 79K 余量，扩到 2040K 后仍可覆盖 AP 写满时的 OTA 包。
+primary_ap_app,,2040k,code,TRUE,FALSE
+ota,,2040K,data,TRUE,TRUE
 usr_config,,60K,data,TRUE,TRUE
 # READER: AP 侧 EasyFlash 要存 64 本书的阅读进度 + 最近文件列表，
 # SDK 默认 8K 不够 -> easyflash_ap 扩到 64K。
 #
 # 注意：分区是按顺序累积布局的，含固定偏移的项不能早于前面所有自动项结束，
 # 否则会 overlaps。原来 easyflash 固定 0x7FA000 能成立，是因为它之后只剩 8K+8K+4K+4K。
-# 现在 usr_config 结束于 0x3FA000，后面有 4MB 空档，故这里改为自动布局：
-#   easyflash     0x3FA000 .. 0x3FC000
-#   easyflash_ap  0x3FC000 .. 0x40C000 (64K)
+# 现在 usr_config 结束于 0x570000，后面还有约 2.5MB 空档，故这里用自动布局：
+#   easyflash     0x570000 .. 0x572000
+#   easyflash_ap  0x572000 .. 0x582000 (64K)
 #   sys_rf/sys_net 仍固定在 8MB flash 尾部
 easyflash,,8K,data,TRUE,TRUE
 easyflash_ap,,64K,data,TRUE,TRUE

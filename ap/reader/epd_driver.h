@@ -60,6 +60,11 @@ int epd_init(void);
 int epd_is_ready(void);
 int epd_display(const uint8_t *frame, epd_refresh_mode_t mode);
 
+/* 局刷在 0x20 激活后、开始轮询 BUSY 前调用一次。
+ * 应用用这段本来就在等屏的时间做下一页预渲染，不增加翻页可见延迟。 */
+typedef void (*epd_partial_busy_hook_t)(void);
+void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
+
 /* ── 灰度（4 / 16 级）────────────────────────────────────────────
  *
  * 全部照搬上游 ESP32 版的 SSD1677 自定义波形实现：

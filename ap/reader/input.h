@@ -23,6 +23,10 @@ enum class EventType : unsigned char {
   LongPress,
   LongPressRepeat,
   DoubleClick,
+  TouchPagePrevious,
+  TouchPageNext,
+  TouchOpenJump,
+  TouchExit,
 };
 
 struct Event {

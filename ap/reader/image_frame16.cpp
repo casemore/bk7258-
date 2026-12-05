@@ -19,6 +19,66 @@ void set_bucket(uint8_t* buckets, int width, int height, int bucket, int x, int 
       static_cast<uint8_t>(~(0x80u >> (x & 7)));
 }
 
+void dither16_row_impl(Dither16& d, uint8_t* out_row, int out_width,
+                       int page_height, Frame16* bucket_frame, int y,
+                       const uint8_t* luma, int dst_x, int count) {
+  if (d.rows == nullptr || out_row == nullptr || d.width <= 0 ||
+      out_width != d.width || page_height <= 0) {
+    return;
+  }
+  if (y < 0 || y >= page_height) return;
+
+  const int w = d.width;
+  float* cur = d.rows + static_cast<size_t>(y % 3) * w;
+  float* next1 = d.rows + static_cast<size_t>((y + 1) % 3) * w;
+  float* next2 = d.rows + static_cast<size_t>((y + 2) % 3) * w;
+
+  const int x_end = dst_x + count;
+
+  for (int x = 0; x < w; ++x) {
+    const bool inside = luma != nullptr && x >= dst_x && x < x_end;
+    const float base = inside ? static_cast<float>(d.gamma[luma[x - dst_x]]) : 255.0f;
+    const float old_pixel = clamp255(cur[x] + base);
+
+    int level = static_cast<int>(std::lround(old_pixel * 15.0f / 255.0f));
+    if (level < 0) level = 0;
+    if (level > 15) level = 15;
+
+    const float new_pixel = static_cast<float>(level) * 255.0f / 15.0f;
+    const float error = old_pixel - new_pixel;
+
+    if (inside) {
+      out_row[x] = static_cast<uint8_t>(level);
+      if (bucket_frame != nullptr && bucket_frame->buckets != nullptr) {
+        set_bucket(bucket_frame->buckets, bucket_frame->width,
+                   bucket_frame->height, level / 4, x, y);
+      }
+    }
+
+    if (d.floyd) {
+      if (x + 1 < w) cur[x + 1] += error * (7.0f / 16.0f);
+      if (y + 1 < page_height) {
+        if (x > 0) next1[x - 1] += error * (3.0f / 16.0f);
+        next1[x] += error * (5.0f / 16.0f);
+        if (x + 1 < w) next1[x + 1] += error * (1.0f / 16.0f);
+      }
+    } else {
+      const float share = error / 8.0f;
+      if (x + 1 < w) cur[x + 1] += share;
+      if (x + 2 < w) cur[x + 2] += share;
+      if (y + 1 < page_height) {
+        if (x > 0) next1[x - 1] += share;
+        next1[x] += share;
+        if (x + 1 < w) next1[x + 1] += share;
+      }
+      if (y + 2 < page_height) next2[x] += share;
+    }
+  }
+
+  // 当前槽不再被引用，清空后给第 y+3 行用。
+  std::memset(cur, 0, sizeof(float) * static_cast<size_t>(w));
+}
+
 }  // namespace
 
 void frame16_clear(Frame16& f) {
@@ -49,56 +109,17 @@ void dither16_init(Dither16& d, int width, bool floyd, float gamma, float* rows)
 
 void dither16_row(Dither16& d, Frame16& f, int y, const uint8_t* luma, int dst_x,
                   int count) {
-  if (d.rows == nullptr || f.gray == nullptr || d.width <= 0) return;
+  if (f.gray == nullptr) return;
   if (y < 0 || y >= f.height) return;
+  dither16_row_impl(d, f.gray + static_cast<size_t>(y) * f.width, f.width,
+                    f.height, &f, y, luma, dst_x, count);
+}
 
-  const int w = d.width;
-  float* cur = d.rows + static_cast<size_t>(y % 3) * w;
-  float* next1 = d.rows + static_cast<size_t>((y + 1) % 3) * w;
-  float* next2 = d.rows + static_cast<size_t>((y + 2) % 3) * w;
-
-  const int x_end = dst_x + count;
-  uint8_t* out_row = f.gray + static_cast<size_t>(y) * w;
-
-  for (int x = 0; x < w; ++x) {
-    const bool inside = luma != nullptr && x >= dst_x && x < x_end;
-    const float base = inside ? static_cast<float>(d.gamma[luma[x - dst_x]]) : 255.0f;
-    const float old_pixel = clamp255(cur[x] + base);
-
-    int level = static_cast<int>(std::lround(old_pixel * 15.0f / 255.0f));
-    if (level < 0) level = 0;
-    if (level > 15) level = 15;
-
-    const float new_pixel = static_cast<float>(level) * 255.0f / 15.0f;
-    const float error = old_pixel - new_pixel;
-
-    if (inside) {
-      out_row[x] = static_cast<uint8_t>(level);
-      if (f.buckets != nullptr) set_bucket(f.buckets, f.width, f.height, level / 4, x, y);
-    }
-
-    if (d.floyd) {
-      if (x + 1 < w) cur[x + 1] += error * (7.0f / 16.0f);
-      if (y + 1 < f.height) {
-        if (x > 0) next1[x - 1] += error * (3.0f / 16.0f);
-        next1[x] += error * (5.0f / 16.0f);
-        if (x + 1 < w) next1[x + 1] += error * (1.0f / 16.0f);
-      }
-    } else {
-      const float share = error / 8.0f;
-      if (x + 1 < w) cur[x + 1] += share;
-      if (x + 2 < w) cur[x + 2] += share;
-      if (y + 1 < f.height) {
-        if (x > 0) next1[x - 1] += share;
-        next1[x] += share;
-        if (x + 1 < w) next1[x + 1] += share;
-      }
-      if (y + 2 < f.height) next2[x] += share;
-    }
-  }
-
-  // 当前槽不再被引用，清空后给第 y+3 行用。
-  std::memset(cur, 0, sizeof(float) * static_cast<size_t>(w));
+void dither16_row_to(Dither16& d, uint8_t* out_row, int out_width,
+                     int page_height, int y, const uint8_t* luma, int dst_x,
+                     int count) {
+  dither16_row_impl(d, out_row, out_width, page_height, nullptr, y, luma,
+                    dst_x, count);
 }
 
 reader_err_t pack_plane_transposed(const uint8_t* logical, int width, int height,

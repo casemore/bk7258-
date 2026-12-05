@@ -45,6 +45,11 @@ thread_local size_t oom_progress_chapters = 0;
 // above.
 thread_local size_t t_transcode_calls = 0;
 thread_local size_t t_transcode_bytes = 0;
+// The advance table may live in either heap. The OOM longjmp skips destructors,
+// and a leaked 64 KiB block matters only in the small internal heap, so record
+// the owner here for the handler in build_index_pipeline().
+thread_local uint8_t* t_index_advance = nullptr;
+thread_local bool t_index_advance_psram = false;
 
 constexpr size_t kBlockSize = IDX_READ_BLOCK_SIZE;
 constexpr size_t kPageReadLimit = 16 * 1024;
@@ -66,6 +71,31 @@ struct PsramDeleter {
   void operator()(uint8_t* value) const { pal_psram_free(value); }
 };
 using PsramBuffer = std::unique_ptr<uint8_t, PsramDeleter>;
+
+// The advance table may come from either heap; remember which one owns it.
+struct MixedDeleter {
+  bool psram = false;
+  void operator()(uint8_t* value) const {
+    if (value == nullptr) return;
+    if (psram) {
+      pal_psram_free(value);
+    } else {
+      pal_internal_free(value);
+    }
+  }
+};
+using AdvanceBuffer = std::unique_ptr<uint8_t, MixedDeleter>;
+
+// Clears t_index_advance on every normal exit from the build; a longjmp skips
+// this destructor and leaves the pointer for the OOM handler to free.
+class AdvanceRegistration {
+ public:
+  AdvanceRegistration(uint8_t* storage, bool psram) {
+    t_index_advance = storage;
+    t_index_advance_psram = psram;
+  }
+  ~AdvanceRegistration() { t_index_advance = nullptr; }
+};
 
 struct PsramWideDeleter {
   void operator()(layout::ExtendedAdvance* value) const { pal_psram_free(value); }
@@ -489,10 +519,20 @@ reader_err_t Reader::build_index_pipeline(const index_format::Metadata& metadata
              static_cast<unsigned>(pal_internal_free_size()),
              static_cast<unsigned>(pal_internal_largest_free_block()));
     // The longjmp unwound build_index_pipeline_impl without running its
-    // destructors: the released SD font, the 64 KiB advance table and both
-    // 512 KiB read blocks are still owned by nobody. Restore the font and let
-    // the freed PSRAM go back to the heap, otherwise the next attempt starts
-    // from a worse place than this one did.
+    // destructors: the released SD font, the advance table and both 512 KiB
+    // read blocks are still owned by nobody. Free the table in the heap that
+    // allocated it -- a leaked 64 KiB internal block would permanently shrink
+    // the SRAM heap -- then restore the font and let the freed PSRAM go back to
+    // the heap, otherwise the next attempt starts from a worse place than this
+    // one did.
+    if (t_index_advance != nullptr) {
+      if (t_index_advance_psram) {
+        pal_psram_free(t_index_advance);
+      } else {
+        pal_internal_free(t_index_advance);
+      }
+      t_index_advance = nullptr;
+    }
     if (t_sd_font_was_released) {
       const reader_err_t restored = font::discover_sd_fonts();
       if (restored != READER_OK && restored != READER_ERR_NOT_FOUND) {
@@ -664,9 +704,37 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   font::Font layout_font = source_font;
   SdFontRestore restore_guard(release_sd_font);
 
-  PsramBuffer bmp_advances(static_cast<uint8_t*>(
-      pal_psram_malloc(65536)));
+  // One byte per BMP codepoint. Prefer internal SRAM: PSRAM is mapped
+  // non-cacheable by the MPU in this build, so every miss goes over QSPI, and
+  // layout reads one entry per input character. But the SRAM heap is only
+  // ~116 KiB (most of it task stacks) and on BK7258 it had 69000 bytes free at
+  // index time: an unconditional 64 KiB allocation left 3464, and
+  // rtos_core0_create_thread() then failed with kGeneralErr for index_sd's
+  // 4 KiB stack. Only take internal memory when the table plus everything the
+  // build allocates after it still fits: the producer stack and TCB, the two
+  // queues, and a margin for tasks that allocate while the build runs.
+  constexpr size_t kAdvanceBytes = 65536;
+  constexpr size_t kInternalReserve =
+      4096 +                    // index_sd stack
+      1024 +                    // its TCB plus the queue objects
+      4096;                     // headroom for concurrent SRAM allocations
+  bool advance_in_psram = false;
+  uint8_t* advance_storage = nullptr;
+  if (pal_internal_free_size() >= kAdvanceBytes + kInternalReserve) {
+    advance_storage = static_cast<uint8_t*>(pal_internal_malloc(kAdvanceBytes));
+  }
+  if (advance_storage == nullptr) {
+    advance_storage = static_cast<uint8_t*>(pal_psram_malloc(kAdvanceBytes));
+    advance_in_psram = true;
+  }
+  AdvanceBuffer bmp_advances(advance_storage, MixedDeleter{advance_in_psram});
   if (!bmp_advances) return READER_ERR_NO_MEM;
+  AdvanceRegistration advance_registration(bmp_advances.get(), advance_in_psram);
+  PAL_LOGI(TAG, "bmp_advances: %s (internal free=%u largest=%u, psram free=%u)",
+           advance_in_psram ? "PSRAM (SRAM headroom too small)" : "internal SRAM",
+           static_cast<unsigned>(pal_internal_free_size()),
+           static_cast<unsigned>(pal_internal_largest_free_block()),
+           static_cast<unsigned>(pal_psram_free_size()));
   std::memset(bmp_advances.get(), fallback_advance, 65536);
   for (uint32_t i = 0; i < source_font.glyph_count; ++i) {
     const auto& glyph = source_font.glyphs[i];

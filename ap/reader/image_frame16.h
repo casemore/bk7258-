@@ -42,6 +42,14 @@ void dither16_init(Dither16& d, int width, bool floyd, float gamma, float* rows)
 void dither16_row(Dither16& d, Frame16& f, int y, const uint8_t* luma, int dst_x,
                   int count);
 
+// 写一行到任意目标缓冲：out_width 必须等于 d.width（页面宽度）。只写
+// [dst_x, dst_x + count) 区间，区间外由调用方预先填白；不更新灰阶桶平面。
+// y 用于误差环，page_height 用于跨行误差的边界判断。JPEG 插图的 16 行
+// staging 缓冲用这个入口，避免每行直接写 non-cacheable PSRAM。
+void dither16_row_to(Dither16& d, uint8_t* out_row, int out_width,
+                     int page_height, int y, const uint8_t* luma, int dst_x,
+                     int count);
+
 // 逻辑 1bpp（width/8 字节/行，MSB 在左，1=白）→ SSD1677 RAM 顺序：
 // out[x * (height/8) + y/8]，位 0x80>>(y%8)。out 需要 width*(height/8) 字节。
 reader_err_t pack_plane_transposed(const uint8_t* logical, int width, int height,

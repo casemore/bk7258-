@@ -1,5 +1,6 @@
 #include "epub_meta.h"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 
@@ -69,10 +70,17 @@ uint64_t sample_hash(const ZipIo& io) {
   }
   uint64_t hash = fnv1a64_update(kFnvOffset, size_bytes, sizeof(size_bytes));
 
-  uint8_t buffer[4096];
+  constexpr size_t kBufferSize = 4096;
+#ifdef READER_PLATFORM_BK
+  auto* buffer = static_cast<uint8_t*>(pal_psram_malloc(kBufferSize));
+  if (buffer == nullptr) buffer = static_cast<uint8_t*>(pal_internal_malloc(kBufferSize));
+#else
+  auto* buffer = static_cast<uint8_t*>(std::malloc(kBufferSize));
+#endif
+  if (buffer == nullptr) return 0;
   auto feed = [&](uint64_t offset, uint64_t length) -> bool {
     while (length != 0) {
-      const size_t want = static_cast<size_t>(std::min<uint64_t>(length, sizeof(buffer)));
+      const size_t want = static_cast<size_t>(std::min<uint64_t>(length, kBufferSize));
       if (zip_read(io, offset, buffer, want) != want) return false;
       hash = fnv1a64_update(hash, buffer, want);
       offset += want;
@@ -84,6 +92,11 @@ uint64_t sample_hash(const ZipIo& io) {
   const bool ok = io.size <= 2 * kSampleBytes
                       ? feed(0, io.size)
                       : (feed(0, kSampleBytes) && feed(io.size - kSampleBytes, kSampleBytes));
+#ifdef READER_PLATFORM_BK
+  pal_psram_free(buffer);
+#else
+  std::free(buffer);
+#endif
   return ok ? hash : 0;
 }
 

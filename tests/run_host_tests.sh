@@ -126,6 +126,11 @@ run_test test_epub_fixtures \
     "$EPUB/epub_xml.cpp" "$EPUB/epub_meta.cpp" "$EPUB/epub_marker.cpp" \
     "$EPUB/epub_cache.cpp" "$MINIZ_OBJ" "$HOST_PAL"
 
+# tjpgd 缩放通路：scale=1/2 必须等于 scale=0 的 box 平均，且为 R,G,B 顺序。
+run_test test_tjpgd_scale \
+    "-DEPUB_FIXTURE_DIR=\"$HERE/fixtures\"" \
+    "$HERE/test_tjpgd_scale.cpp" "$TJPGD_OBJ"
+
 # 插图通路：夹具里的 deflate JPEG/BMP 经真实 tjpgd 渲染成 480x800 灰度帧。
 run_test test_epub_image \
     "-DEPUB_FIXTURE_DIR=\"$HERE/fixtures\"" \
@@ -136,11 +141,12 @@ run_test test_epub_image \
 
 # Python 原型测试（排版/分页/索引格式的主机参考实现）
 PYTEST=""
-if command -v pytest >/dev/null 2>&1; then
-    PYTEST="pytest"
-elif /home/mixpaff/anaconda3/bin/python -m pytest --version >/dev/null 2>&1; then
-    PYTEST="/home/mixpaff/anaconda3/bin/python -m pytest"
-fi
+for cand in pytest "python3 -m pytest" "python -m pytest" "$HOME/anaconda3/bin/python -m pytest"; do
+    if $cand --version >/dev/null 2>&1; then
+        PYTEST="$cand"
+        break
+    fi
+done
 
 echo
 if [ -n "$PYTEST" ]; then

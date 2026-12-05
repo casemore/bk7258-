@@ -30,7 +30,7 @@ reader_err_t render_main_menu(Frame frame, int selected_item);
 reader_err_t render_indexing_dialog(Frame frame);
 reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::string_view password, std::string_view ip, bool client_connected, std::string_view status = {});
 reader_err_t render_ble_receiver(Frame frame, std::string_view device_name, bool client_connected);
-reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view>& names, int selected_item);
+reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view>& names, int first_item);
 reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_view text, int page, int pages);
 reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
                                     std::string_view text, int page, int pages);

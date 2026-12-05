@@ -10,6 +10,7 @@
 
 #include <driver/tp.h>
 #include <driver/tp_types.h>
+#include <tp_sensor_devices.h>
 
 #include "board_pins.h"
 #include "pal/pal_log.h"
@@ -111,6 +112,8 @@ reader_err_t driver_init(int screen_width, int screen_height) {
   config.refresh_rate = 20; /* 20ms 一次读取 */
   config.tp_num = TP_SUPPORT_MAX_NUM;
 
+  /* reader 独立初始化触摸，需要先注册 SDK 编译启用的传感器表。 */
+  tp_sensor_devices_init();
   const bk_err_t result = bk_tp_driver_init(&config);
   if (result != BK_OK) {
     PAL_LOGE(TAG, "bk_tp_driver_init failed: %d", result);

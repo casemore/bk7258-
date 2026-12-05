@@ -14,10 +14,20 @@
 #include "pal/pal_file.h"
 #include "pal/pal_log.h"
 #include "pal/pal_mem.h"
+#include "pal/pal_rtos.h"
+#include "pal/pal_time.h"
 #include "tjpgd.h"
 
 namespace reader::epub {
 namespace {
+
+#if !defined(READER_JPEG_DTCM)
+#if defined(CONFIG_SOC_BK7258) && defined(CONFIG_SOC_SMP)
+#define READER_JPEG_DTCM 1
+#else
+#define READER_JPEG_DTCM 0
+#endif
+#endif
 
 constexpr char TAG[] = "epub.img";
 // tjpgd 自己按 512 B 取流；SD 卡小读会掉速，这里再垫一层 8 KiB。
@@ -29,8 +39,19 @@ constexpr size_t kStagingBytes = 8 * 1024;
 //   + workbuf (n*128+64) + mcubuf (n+2)*192 ≈ 1.7 KiB  ≈ 11.5 KiB
 // 8 KiB 只够 2 张表/无 LUT 压力的图，商业书里常见的 4 表图会返回 JDR_MEM1。
 constexpr size_t kPoolBytes = 16 * 1024;
+#if READER_JPEG_DTCM
+// DTCM 每核 0x4000，linker 扣掉 4 B 后可用 0x3FFC。14 KiB 给 tjpgd
+// 工作区留出约 2.5 KiB 余量（上面估算的最坏情况约 11.5 KiB），不够时
+// 自动退回 SRAM 的 kPoolBytes。
+constexpr size_t kDtcmPoolBytes = 14 * 1024;
+__attribute__((section(".dtcm_cpu0"), aligned(16)))
+uint8_t s_dtcm_pool[kDtcmPoolBytes];
+#endif
 // MCU 行最大 16 像素高（4:2:0，scale 0）。条带只保留裁剪后的列。
 constexpr int kBandRows = 16;
+// 输出 staging 攒满 16 行后一次性写 frame16（PSRAM）。dither 仍然逐行计算，
+// 但 PSRAM 侧只有 16 行一次的连续 32-bit 写。
+constexpr int kStageRows = 16;
 
 struct JpegCtx {
   // ── 输入 ──
@@ -39,6 +60,9 @@ struct JpegCtx {
   size_t staging_pos = 0;
   size_t staging_len = 0;
   bool eof = false;
+  int64_t input_read_us = 0;
+  size_t input_bytes = 0;
+  size_t input_reads = 0;
 
   // ── 几何（解码坐标）──
   int dx0 = 0;
@@ -62,6 +86,12 @@ struct JpegCtx {
   int next_row = 0;
   uint8_t* line = nullptr;
 
+  // ── 16 行输出 staging ──
+  uint8_t* out_stage = nullptr;  // kStageRows * page_width
+  int out_stage_rows = 0;        // 0..kStageRows
+  int out_stage_base = 0;        // stage[0] 对应的 next_row
+  int64_t stage_copy_us = 0;     // staging -> PSRAM 的累计耗时
+
   image::Frame16 frame;
   image::Dither16 dither;
 };
@@ -72,7 +102,11 @@ size_t jpeg_in(JDEC* jd, uint8_t* buf, size_t len) {
   while (done < len) {
     if (ctx->staging_pos >= ctx->staging_len) {
       if (ctx->eof) break;
+      const int64_t read_start_us = pal_now_us();
       const size_t got = pal_file_read(ctx->file, ctx->staging, kStagingBytes);
+      ctx->input_read_us += pal_now_us() - read_start_us;
+      ctx->input_bytes += got;
+      ++ctx->input_reads;
       ctx->staging_pos = 0;
       ctx->staging_len = got;
       if (got == 0) {
@@ -91,6 +125,69 @@ size_t jpeg_in(JDEC* jd, uint8_t* buf, size_t len) {
   return done;
 }
 
+// staging 到 frame16 的连续写。页宽 480 时 src/dst 都 4 字节对齐，
+// 主循环用 32-bit 存取；非 4 对齐时退化为字节拷贝。
+void copy_stage_to_psram(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  size_t i = 0;
+  const bool aligned =
+      ((reinterpret_cast<std::uintptr_t>(dst) |
+        reinterpret_cast<std::uintptr_t>(src)) & 0x3u) == 0;
+  if (aligned) {
+    for (; i + 4 <= bytes; i += 4) {
+      uint32_t word = 0;
+      std::memcpy(&word, src + i, sizeof(word));
+      std::memcpy(dst + i, &word, sizeof(word));
+    }
+  }
+  for (; i < bytes; ++i) {
+    dst[i] = src[i];
+  }
+}
+
+bool flush_stage(JpegCtx& ctx) {
+  if (ctx.out_stage == nullptr || ctx.out_stage_rows <= 0 ||
+      ctx.frame.gray == nullptr || ctx.frame.width <= 0) {
+    ctx.out_stage_rows = 0;
+    return true;
+  }
+  uint8_t* dst = ctx.frame.gray +
+                 static_cast<size_t>(ctx.offset_y + ctx.out_stage_base) *
+                     static_cast<size_t>(ctx.frame.width);
+  const size_t bytes = static_cast<size_t>(ctx.out_stage_rows) *
+                       static_cast<size_t>(ctx.frame.width);
+  const int64_t start_us = pal_now_us();
+  copy_stage_to_psram(dst, ctx.out_stage, bytes);
+  ctx.stage_copy_us += pal_now_us() - start_us;
+  ctx.out_stage_rows = 0;
+  return true;
+}
+
+// 把一行抖动结果先写进 16 行 SRAM staging；攒满后连续写 frame16。
+bool stage_line(JpegCtx& ctx, const uint8_t* line) {
+  if (ctx.next_row >= ctx.dst_h) return true;
+  if (ctx.out_stage == nullptr) {
+    // staging 分配失败时保持旧的逐行写行为，功能不退化。
+    image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
+                        line, ctx.offset_x, ctx.dst_w);
+    ++ctx.next_row;
+    return true;
+  }
+
+  if (ctx.out_stage_rows == 0) ctx.out_stage_base = ctx.next_row;
+  uint8_t* dst = ctx.out_stage +
+                 static_cast<size_t>(ctx.out_stage_rows) *
+                     static_cast<size_t>(ctx.frame.width);
+  // dither16_row_to 只写 [offset_x, offset_x + dst_w)，左右留白先填白。
+  std::memset(dst, 15, static_cast<size_t>(ctx.frame.width));
+  image::dither16_row_to(ctx.dither, dst, ctx.frame.width, ctx.frame.height,
+                         ctx.offset_y + ctx.next_row, line, ctx.offset_x,
+                         ctx.dst_w);
+  ++ctx.out_stage_rows;
+  ++ctx.next_row;
+  if (ctx.out_stage_rows == kStageRows) return flush_stage(ctx);
+  return true;
+}
+
 bool finalize_row(JpegCtx& ctx) {
   if (ctx.next_row >= ctx.dst_h) return true;
   // 空源区间的目标行由 emit_line() 用当前行补齐；这里只处理有累计数据的行。
@@ -99,11 +196,9 @@ bool finalize_row(JpegCtx& ctx) {
   for (int x = 0; x < ctx.dst_w; ++x) {
     ctx.line[x] = static_cast<uint8_t>(ctx.acc[x] / count);
   }
-  image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
-                      ctx.line, ctx.offset_x, ctx.dst_w);
+  if (!stage_line(ctx, ctx.line)) return false;
   std::memset(ctx.acc, 0, sizeof(uint32_t) * static_cast<size_t>(ctx.dst_w));
   ctx.acc_count = 0;
-  ++ctx.next_row;
   return true;
 }
 
@@ -111,10 +206,7 @@ bool finalize_row(JpegCtx& ctx) {
 // 不能留白（旧实现会 finalize 一个 acc_count==0 的行，导致白条）。
 bool emit_line(JpegCtx& ctx, const uint8_t* line) {
   if (ctx.next_row >= ctx.dst_h) return true;
-  image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
-                      line, ctx.offset_x, ctx.dst_w);
-  ++ctx.next_row;
-  return true;
+  return stage_line(ctx, line);
 }
 
 // 把一条 MCU 行（已按目标列裁剪）换算到目标行：行内 box 缩放 + 垂直平均。
@@ -183,102 +275,198 @@ int jpeg_out(JDEC* jd, void* bitmap, JRECT* rect) {
   }
 
   const auto* src = static_cast<const uint8_t*>(bitmap);
+  const int bytes_per_pixel = (JD_FORMAT == 2) ? 1 : 3;
   for (int ry = 0; ry < h; ++ry) {
     const int y = static_cast<int>(rect->top) + ry;
     if (y < ctx->dy0 || y >= ctx->dy1) continue;
     const int band_index = y - ctx->band_top;
     if (band_index < 0 || band_index >= kBandRows) continue;
     uint8_t* dst = ctx->band + static_cast<size_t>(band_index) * ctx->band_stride;
-    const uint8_t* row = src + static_cast<size_t>(ry) * static_cast<size_t>(w) * 3;
+    const uint8_t* row =
+        src + static_cast<size_t>(ry) * static_cast<size_t>(w) * bytes_per_pixel;
     for (int rx = 0; rx < w; ++rx) {
       const int x = static_cast<int>(rect->left) + rx;
       if (x < ctx->dx0 || x >= ctx->dx1) continue;
+#if JD_FORMAT == 2
+      // JD_FORMAT==2 时 tjpgd 直接给 Y（灰度），不需要再走 RGB→BT.601。
+      dst[x - ctx->dx0] = row[rx];
+#else
       const uint8_t* pixel = row + static_cast<size_t>(rx) * 3;
       // BT.601 亮度；用整数避免软浮点。
       dst[x - ctx->dx0] = static_cast<uint8_t>(
           (77u * pixel[0] + 150u * pixel[1] + 29u * pixel[2]) >> 8);
+#endif
     }
   }
   return 1;
 }
 
-void release_jpeg(JpegCtx& ctx, void* pool) {
+void release_jpeg(JpegCtx& ctx, void* pool, bool pool_owned) {
   if (ctx.file != nullptr) pal_file_close(ctx.file);
   if (ctx.staging != nullptr) pal_psram_free(ctx.staging);
-  if (pool != nullptr) pal_internal_free(pool);
+  if (pool_owned && pool != nullptr) pal_internal_free(pool);
   if (ctx.band != nullptr) pal_internal_free(ctx.band);
   if (ctx.acc != nullptr) pal_internal_free(ctx.acc);
   if (ctx.line != nullptr) pal_internal_free(ctx.line);
+  if (ctx.out_stage != nullptr) pal_internal_free(ctx.out_stage);
   if (ctx.hbounds != nullptr) pal_internal_free(ctx.hbounds);
   if (ctx.vbounds != nullptr) pal_internal_free(ctx.vbounds);
 }
 
-reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
-                         int page_height, bool floyd, float gamma) {
+reader_err_t render_jpeg_local(const char* path, uint8_t* frame16,
+                               int page_width, int page_height, bool floyd,
+                               float gamma, bool use_dtcm) {
+  (void)use_dtcm;  // 宿主测试的日志宏是空实现
+#if READER_JPEG_DTCM
+  const int core = reader_current_core();
+  if (use_dtcm && core != 0) {
+    PAL_LOGW(TAG, "dtcm decode on core %d, expected core0; using SRAM",
+             core);
+    use_dtcm = false;
+  }
+#endif
   JpegCtx ctx;
   void* pool = nullptr;
+  size_t pool_bytes = 0;
+  bool pool_owned = false;
   float* gamma_rows = nullptr;
 
   ctx.file = pal_file_open_read(path);
   if (ctx.file == nullptr) return READER_ERR_NOT_FOUND;
+  const int64_t input_size = pal_file_size(ctx.file);
+  (void)input_size;  // 宿主测试的日志宏是空实现
   ctx.staging = static_cast<uint8_t*>(pal_psram_malloc(kStagingBytes));
-  pool = pal_internal_malloc(kPoolBytes);
+#if READER_JPEG_DTCM
+  if (use_dtcm) {
+    pool = s_dtcm_pool;
+    pool_bytes = sizeof(s_dtcm_pool);
+  }
+#endif
+  if (pool == nullptr) {
+    pool = pal_internal_malloc(kPoolBytes);
+    pool_bytes = kPoolBytes;
+    pool_owned = true;
+  }
   if (ctx.staging == nullptr || pool == nullptr) {
-    release_jpeg(ctx, pool);
+    release_jpeg(ctx, pool, pool_owned);
     return READER_ERR_NO_MEM;
   }
 
+  const int64_t prepare_start_us = pal_now_us();
   JDEC jd;
-  JRESULT rc = jd_prepare(&jd, jpeg_in, pool, kPoolBytes, &ctx);
+  JRESULT rc = jd_prepare(&jd, jpeg_in, pool, pool_bytes, &ctx);
+#if READER_JPEG_DTCM
+  if (rc == JDR_MEM1 && use_dtcm) {
+    PAL_LOGW(TAG, "dtcm pool too small (%u bytes); retry in SRAM",
+             static_cast<unsigned>(pool_bytes));
+    if (pal_file_seek(ctx.file, 0) == READER_OK) {
+      ctx.staging_pos = 0;
+      ctx.staging_len = 0;
+      ctx.eof = false;
+      pool = pal_internal_malloc(kPoolBytes);
+      pool_bytes = kPoolBytes;
+      pool_owned = true;
+      if (pool != nullptr) {
+        rc = jd_prepare(&jd, jpeg_in, pool, pool_bytes, &ctx);
+      }
+    } else {
+      rc = JDR_INP;
+    }
+  }
+#endif
   if (rc != JDR_OK) {
     PAL_LOGW(TAG, "jd_prepare failed (%d): %s", static_cast<int>(rc), path);
-    release_jpeg(ctx, pool);
-    return READER_ERR_NOT_SUPPORTED;
+    release_jpeg(ctx, pool, pool_owned);
+    return rc == JDR_MEM1 ? READER_ERR_NO_MEM : READER_ERR_NOT_SUPPORTED;
   }
+
+  const uint32_t prepare_ms =
+      static_cast<uint32_t>((pal_now_us() - prepare_start_us) / 1000);
+  (void)prepare_ms;
+  PAL_LOGI(TAG, "JPEG pool=%s %u/%u bytes, prepare=%u ms",
+           use_dtcm ? "dtcm" : "sram",
+           static_cast<unsigned>(pool_bytes - jd.sz_pool),
+           static_cast<unsigned>(pool_bytes), prepare_ms);
 
   const int src_w = static_cast<int>(jd.width);
   const int src_h = static_cast<int>(jd.height);
   if (src_w <= 0 || src_h <= 0) {
-    release_jpeg(ctx, pool);
+    release_jpeg(ctx, pool, pool_owned);
     return READER_ERR_INVALID_SIZE;
   }
   const image::Cover cover =
       image::compute_fill(src_w, src_h, page_width, page_height);
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 || cover.src_h <= 0) {
-    release_jpeg(ctx, pool);
+    release_jpeg(ctx, pool, pool_owned);
     return READER_ERR_INVALID_SIZE;
   }
 
-  // 质量优先的 IDCT 选择：
-  //   1. 全分辨率/较高分辨率优先，优先保证 1.5x 以上超采样，box 平均才有
-  //      抗锯齿余量；1/2 IDCT 只有 4x4 重建，540 -> 450 这种 1.2x 缩小
-  //      会保留 8x8 块边界，看起来像“像素块”。
-  //   2. 单次解码不超过约 2.5 MP，避免 12 MP 原图全解太慢。
-  constexpr uint64_t kMaxJpegDecodePixels = 2621440;  // 2.5 MP
-  const int min_w = cover.dst_w + cover.dst_w / 2;
-  const int min_h = cover.dst_h + cover.dst_h / 2;
-  int scale = -1;
-  int fallback = 0;
-  bool have_fallback = false;
-  for (int candidate = 0; candidate <= 3; ++candidate) {
+  /* tjpgd 的源像素裁剪：JD_FORMAT=2 时，crop 外的 Y block 不做
+   * dequant/IDCT，crop 外的整个 MCU 也不构建输出。坐标必须是源图坐标，
+   * 由 compute_fill() 给出，不能直接拿 scale 后的 dx0/dx1。 */
+  jd.crop_x0 = static_cast<uint16_t>(std::max(0, cover.src_x0));
+  jd.crop_y0 = static_cast<uint16_t>(std::max(0, cover.src_y0));
+  jd.crop_x1 = static_cast<uint16_t>(
+      std::min(src_w, cover.src_x0 + cover.src_w));
+  jd.crop_y1 = static_cast<uint16_t>(
+      std::min(src_h, cover.src_y0 + cover.src_h));
+
+  // IDCT 选择：从 1/8 往 1/1 找第一个仍能覆盖目标尺寸的档位。
+  // 不再强制 1.5x 超采样：旧的“像素撕裂”假设已经排除；更小的 IDCT
+  // 输出能减少后级缩放/抖动输入。1/8 在 tjpgd 里是 DC-only，会跳过
+  // 8x8 IDCT。源图小于目标时不放大，保持 1/1。
+  constexpr uint64_t kWarnJpegSourcePixels = 2621440;
+  const uint64_t source_pixels =
+      static_cast<uint64_t>(src_w) * static_cast<uint64_t>(src_h);
+  const uint64_t output_pixels =
+      static_cast<uint64_t>(cover.dst_w) * static_cast<uint64_t>(cover.dst_h);
+  const uint64_t crop_pixels =
+      static_cast<uint64_t>(cover.src_w) * static_cast<uint64_t>(cover.src_h);
+  const int mcu_w = jd.msx * 8;
+  const int mcu_h = jd.msy * 8;
+  const uint64_t mcus =
+      ((static_cast<uint64_t>(src_w) + mcu_w - 1) / mcu_w) *
+      ((static_cast<uint64_t>(src_h) + mcu_h - 1) / mcu_h);
+  const char* sampling = "unknown";
+  if (jd.ncomp == 1) {
+    sampling = "gray";
+  } else if (jd.msx == 2 && jd.msy == 2) {
+    sampling = "4:2:0";
+  } else if (jd.msx == 2 && jd.msy == 1) {
+    sampling = "4:2:2";
+  } else if (jd.msx == 1 && jd.msy == 1) {
+    sampling = "4:4:4";
+  }
+  (void)output_pixels;  // 宿主测试的日志宏是空实现
+  (void)crop_pixels;
+  (void)mcus;
+  (void)sampling;
+  PAL_LOGI(TAG, "JPEG pixels source=%u crop=%u output=%u mcus=%u sampling=%s",
+           static_cast<unsigned>(source_pixels),
+           static_cast<unsigned>(crop_pixels),
+           static_cast<unsigned>(output_pixels),
+           static_cast<unsigned>(mcus), sampling);
+  if (source_pixels > kWarnJpegSourcePixels) {
+    PAL_LOGW(TAG,
+             "JPEG source %u px > %u: tjpgd still scans every source MCU; "
+             "decode may be slow",
+             static_cast<unsigned>(source_pixels),
+             static_cast<unsigned>(kWarnJpegSourcePixels));
+  }
+  int scale = 0;
+  for (int candidate = 3; candidate >= 0; --candidate) {
     const int dw = src_w >> candidate;
     const int dh = src_h >> candidate;
-    if (dw < cover.dst_w || dh < cover.dst_h) break;
-    fallback = candidate;
-    have_fallback = true;
-    const uint64_t pixels = static_cast<uint64_t>(dw) * dh;
-    if (pixels > kMaxJpegDecodePixels) continue;
-    if (dw >= min_w && dh >= min_h) {
+    if (dw >= cover.dst_w && dh >= cover.dst_h) {
       scale = candidate;
       break;
     }
   }
-  if (scale < 0) scale = have_fallback ? fallback : 0;
 
   const int dec_w = src_w >> scale;
   const int dec_h = src_h >> scale;
   if (dec_w <= 0 || dec_h <= 0) {
-    release_jpeg(ctx, pool);
+    release_jpeg(ctx, pool, pool_owned);
     return READER_ERR_INVALID_SIZE;
   }
 
@@ -315,13 +503,19 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
       pal_internal_malloc(sizeof(uint32_t) * static_cast<size_t>(cover.dst_w)));
   ctx.line = static_cast<uint8_t*>(
       pal_internal_malloc(static_cast<size_t>(cover.dst_w)));
+  ctx.out_stage = static_cast<uint8_t*>(pal_internal_malloc(
+      static_cast<size_t>(page_width) * kStageRows));
   gamma_rows = static_cast<float*>(
       pal_internal_malloc(sizeof(float) * 3 * static_cast<size_t>(page_width)));
   if (ctx.hbounds == nullptr || ctx.vbounds == nullptr || ctx.band == nullptr ||
       ctx.acc == nullptr || ctx.line == nullptr || gamma_rows == nullptr) {
     if (gamma_rows != nullptr) pal_internal_free(gamma_rows);
-    release_jpeg(ctx, pool);
+    release_jpeg(ctx, pool, pool_owned);
     return READER_ERR_NO_MEM;
+  }
+  if (ctx.out_stage == nullptr) {
+    PAL_LOGW(TAG, "cannot allocate %d-row output stage; writing frame16 per row",
+             kStageRows);
   }
 
   image::build_bounds(dx0, dx1 - dx0, cover.dst_w, ctx.hbounds);
@@ -336,16 +530,123 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
   image::dither16_init(ctx.dither, page_width, floyd, gamma, gamma_rows);
   std::memset(ctx.acc, 0, sizeof(uint32_t) * static_cast<size_t>(cover.dst_w));
 
+  const int64_t decode_start_us = pal_now_us();
   rc = jd_decomp(&jd, jpeg_out, static_cast<uint8_t>(scale));
-  if (rc == JDR_OK) flush_band(ctx);
+  if (rc == JDR_OK) {
+    flush_band(ctx);
+    flush_stage(ctx);
+  }
+  const uint32_t decode_ms =
+      static_cast<uint32_t>((pal_now_us() - decode_start_us) / 1000);
+  const uint32_t stage_ms =
+      static_cast<uint32_t>(ctx.stage_copy_us / 1000);
+  (void)decode_ms;
+  (void)stage_ms;
+  PAL_LOGI(TAG, "JPEG soft=tjpgd decode=%u ms stage=%u ms pool=%s",
+           decode_ms, stage_ms, use_dtcm ? "dtcm" : "sram");
+  PAL_LOGI(TAG, "JPEG input=%u/%u bytes, reads=%u, read=%u ms",
+           static_cast<unsigned>(ctx.input_bytes),
+           static_cast<unsigned>(input_size > 0 ? input_size : 0),
+           static_cast<unsigned>(ctx.input_reads),
+           static_cast<unsigned>(ctx.input_read_us / 1000));
 
   pal_internal_free(gamma_rows);
-  release_jpeg(ctx, pool);
+  release_jpeg(ctx, pool, pool_owned);
   if (rc != JDR_OK) {
     PAL_LOGW(TAG, "jd_decomp failed (%d): %s", static_cast<int>(rc), path);
-    return READER_ERR_NOT_SUPPORTED;
+    return rc == JDR_MEM1 ? READER_ERR_NO_MEM : READER_ERR_NOT_SUPPORTED;
   }
   return READER_OK;
+}
+
+#if READER_JPEG_DTCM
+struct DecodeJob {
+  const char* path = nullptr;
+  uint8_t* frame16 = nullptr;
+  int page_w = 0;
+  int page_h = 0;
+  bool floyd = false;
+  float gamma = 1.0f;
+  reader_err_t result = READER_FAIL;
+};
+
+DecodeJob s_job;
+reader_sem_t s_job_ready = nullptr;
+reader_sem_t s_job_done = nullptr;
+reader_mutex_t s_job_mutex = nullptr;
+bool s_worker_ready = false;
+
+void jpeg_worker(void*) {
+  for (;;) {
+    if (!reader_sem_take(s_job_ready, PAL_WAIT_FOREVER)) continue;
+    const DecodeJob job = s_job;  // 调用方持 mutex 并阻塞等待，拷贝安全
+    s_job.result = render_jpeg_local(job.path, job.frame16, job.page_w,
+                                     job.page_h, job.floyd, job.gamma, true);
+    reader_sem_give(s_job_done);
+  }
+}
+
+reader_err_t start_jpeg_worker() {
+  if (s_worker_ready) return READER_OK;
+
+  s_job_ready = reader_sem_create(0);
+  s_job_done = reader_sem_create(0);
+  s_job_mutex = reader_mutex_create();
+  if (s_job_ready == nullptr || s_job_done == nullptr ||
+      s_job_mutex == nullptr) {
+    if (s_job_ready != nullptr) reader_sem_delete(s_job_ready);
+    if (s_job_done != nullptr) reader_sem_delete(s_job_done);
+    if (s_job_mutex != nullptr) reader_mutex_delete(s_job_mutex);
+    s_job_ready = nullptr;
+    s_job_done = nullptr;
+    s_job_mutex = nullptr;
+    return READER_ERR_NO_MEM;
+  }
+
+  /* 解码必须固定在 core0，.dtcm_cpu0 是 core0 的本地 TCM。 */
+  if (reader_task_create_on_core(0, jpeg_worker, "reader_jpeg", 8192, nullptr,
+                                 5) != 0) {
+    reader_sem_delete(s_job_ready);
+    reader_sem_delete(s_job_done);
+    reader_mutex_delete(s_job_mutex);
+    s_job_ready = nullptr;
+    s_job_done = nullptr;
+    s_job_mutex = nullptr;
+    return READER_ERR_NO_MEM;
+  }
+
+  s_worker_ready = true;
+  PAL_LOGI(TAG, "jpeg worker started on core0, pool in .dtcm_cpu0");
+  return READER_OK;
+}
+#endif
+
+reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
+                         int page_height, bool floyd, float gamma) {
+#if READER_JPEG_DTCM
+  if (s_worker_ready) {
+    if (!reader_mutex_lock(s_job_mutex)) {
+      return render_jpeg_local(path, frame16, page_width, page_height, floyd,
+                               gamma, false);
+    }
+    s_job.path = path;
+    s_job.frame16 = frame16;
+    s_job.page_w = page_width;
+    s_job.page_h = page_height;
+    s_job.floyd = floyd;
+    s_job.gamma = gamma;
+    s_job.result = READER_FAIL;
+    reader_sem_give(s_job_ready);
+    if (!reader_sem_take(s_job_done, PAL_WAIT_FOREVER)) {
+      s_job.result = READER_FAIL;
+    }
+    const reader_err_t result = s_job.result;
+    reader_mutex_unlock(s_job_mutex);
+    return result;
+  }
+#endif
+  return render_jpeg_local(path, frame16, page_width, page_height, floyd, gamma,
+                           false);
 }
 
 reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
@@ -422,6 +723,14 @@ reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
 }
 
 }  // namespace
+
+reader_err_t image_worker_init() {
+#if READER_JPEG_DTCM
+  return start_jpeg_worker();
+#else
+  return READER_ERR_NOT_SUPPORTED;
+#endif
+}
 
 reader_err_t render_image_file(const char* path, uint8_t kind, uint8_t* frame16,
                                int page_width, int page_height, bool floyd,

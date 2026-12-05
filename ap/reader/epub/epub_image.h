@@ -6,6 +6,10 @@
 
 namespace reader::epub {
 
+// 启动固定在 core0 的 JPEG 解码 worker；tjpgd 工作区放在 .dtcm_cpu0。
+// 失败时 render_image_file 自动退回当前任务的 SRAM 解码，不影响功能。
+reader_err_t image_worker_init();
+
 // 把缓存里的一张插图渲染成整页 16 级灰度帧（每像素 1 字节，0=黑 15=白）。
 //
 // JPEG 走 tjpgd 流式解码：按 compute_cover() 的几何选 1/1..1/8 的 IDCT

@@ -175,6 +175,7 @@ static bool s_ready = false;
 static bool s_bus_stuck = false;    /* init 期间 BUSY 一直高：屏没响应 */
 static bool s_dma_fail_logged = false;
 static reader_mutex_t s_lock = NULL;
+static epd_partial_busy_hook_t s_partial_busy_hook = NULL;
 
 static void busy_probe(void);
 
@@ -663,6 +664,8 @@ void EPD_Part_Update(void)
     EPD_W21_WriteCMD(0x22);
     EPD_W21_WriteDATA(0xFF);
     EPD_W21_WriteCMD(0x20);
+    if (s_partial_busy_hook != NULL)
+        s_partial_busy_hook();
     Epaper_READBUSY("part_update");
 }
 
@@ -1627,6 +1630,11 @@ int epd_init(void)
 int epd_is_ready(void)
 {
     return (s_ready && !s_bus_stuck) ? 1 : 0;
+}
+
+void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook)
+{
+    s_partial_busy_hook = hook;
 }
 
 int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)

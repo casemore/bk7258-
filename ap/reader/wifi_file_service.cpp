@@ -63,9 +63,11 @@ constexpr size_t kMaxListEntries = 200;           // 单目录列表上限
 // ── 共享状态 ─────────────────────────────────────────────────────
 
 reader_mutex_t g_lock = nullptr;
-reader_sem_t g_done = nullptr;
 
-bool g_active = false;
+// True from start_service() until the HTTP task has released everything. The
+// HTTP task clears it as its last shared-state write, so start_service() can
+// wait for a previous session to finish tearing down.
+volatile bool g_active = false;
 volatile bool g_stop = false;
 pal_net_fd_t g_listen = PAL_NET_INVALID_FD;
 volatile pal_net_fd_t g_client_fd = PAL_NET_INVALID_FD;
@@ -99,8 +101,7 @@ std::string status_name(const std::string &name) {
 
 bool ensure_sync(void) {
   if (g_lock == nullptr) g_lock = reader_mutex_create();
-  if (g_done == nullptr) g_done = reader_sem_create(0);
-  return g_lock != nullptr && g_done != nullptr;
+  return g_lock != nullptr;
 }
 
 void set_message(const char *fmt, ...) {
@@ -1270,8 +1271,35 @@ void server_task(void *arg) {
     g_client_fd = PAL_NET_INVALID_FD;
   }
 
+  /* The HTTP task owns teardown. stop_service() runs on the touch/UI task and
+   * must not wait here: a client that stopped reading can keep send() busy for
+   * its 3 s timeout and an SD write can take arbitrarily long, and blocking the
+   * UI task there froze the WiFi screen with no way back. Release the shared
+   * resources here instead, then clear g_active as the last shared-state write
+   * so start_service() knows the previous session is completely gone. */
+  if (g_listen != PAL_NET_INVALID_FD) {
+    pal_net_close(g_listen);
+    g_listen = PAL_NET_INVALID_FD;
+  }
+  g_client_fd = PAL_NET_INVALID_FD;
+  (void)pal_wifi_ap_stop();
+
+  if (g_io != nullptr) {
+    pal_psram_free(g_io);
+    g_io = nullptr;
+  }
+
+  if (g_lock != nullptr) {
+    reader_mutex_lock(g_lock);
+    copy_text(g_message, sizeof(g_message), "已停止");
+    g_client_seen = false;
+    reader_mutex_unlock(g_lock);
+  }
+  g_last_ui_valid = false;
+  g_active = false;
+  PAL_LOGI(TAG, "HTTP service stopped");
+
   pal_net_thread_cleanup();
-  reader_sem_give(g_done);
   reader_task_delete_self();
 }
 
@@ -1280,10 +1308,24 @@ void server_task(void *arg) {
 // ── 对外接口 ─────────────────────────────────────────────────────
 
 reader_err_t start_service(const char *ssid, const char *password) {
-  if (g_active) return READER_OK;
   if (!ensure_sync()) {
     PAL_LOGE(TAG, "cannot create service primitives");
     return READER_ERR_NO_MEM;
+  }
+  if (g_active) {
+    if (!g_stop) return READER_OK;
+    /* The previous visit's HTTP task is still winding down: it owns the listen
+     * socket, g_io and the SoftAP until it clears g_active. Give it a moment,
+     * then refuse the new session rather than running two owners at once. */
+    constexpr uint32_t kTeardownWaitMs = 1500;
+    for (uint32_t waited = 0; g_active && waited < kTeardownWaitMs; waited += 10) {
+      pal_delay_ms(10);
+    }
+    if (g_active) {
+      set_message("上一会话仍在停止，请稍后再试");
+      PAL_LOGW(TAG, "previous HTTP session still tearing down");
+      return READER_ERR_INVALID_STATE;
+    }
   }
   g_stop = false;
 
@@ -1379,31 +1421,12 @@ void stop_service(void) {
     pal_net_shutdown(client);
   }
 
-  /* accept 的 select 超时 250ms、recv 超时 1s，任务会很快看到 g_stop。
-   * 这里等它彻底退出后再释放 g_io，避免 use-after-free。 */
-  (void)reader_sem_take(g_done, PAL_WAIT_FOREVER);
-
-  if (g_listen != PAL_NET_INVALID_FD) {
-    pal_net_close(g_listen);
-    g_listen = PAL_NET_INVALID_FD;
-  }
-  (void)pal_wifi_ap_stop();
-
-  if (g_io != nullptr) {
-    pal_psram_free(g_io);
-    g_io = nullptr;
-  }
-
-  if (g_lock != nullptr) {
-    reader_mutex_lock(g_lock);
-    copy_text(g_message, sizeof(g_message), "已停止");
-    g_client_seen = false;
-    reader_mutex_unlock(g_lock);
-  }
-
-  g_active = false;
-  g_last_ui_valid = false;
-  PAL_LOGI(TAG, "HTTP service stopped");
+  /* Do not wait for the HTTP task here. accept (250 ms), recv (1 s) and send
+   * (3 s) are bounded, but this runs on the touch/UI task: any delay there
+   * freezes the panel on the WiFi screen and swallows further touch input,
+   * which is exactly the "cannot exit the WiFi screen" report. The task sees
+   * g_stop, drains its current request and performs the teardown above. */
+  PAL_LOGI(TAG, "HTTP stop requested (client=%d)", (int)client);
 }
 
 bool service_active(void) { return g_active; }

@@ -195,6 +195,28 @@ int main() {
   assert(kind_of("L.JPG") == reader::browser::EntryKind::JpegFile);
   assert(entries.size() == 13);  // sub + txt + epub + 2 bmp + 8 jpeg
 
+  // 页滚动：first 是当前页第一项，selected 跟随页首；最后一页按剩余项 clamp。
+  auto first = [&]() { return browser.first(); };
+  auto selected = [&]() { return browser.selected(); };
+  assert(first() == 0 && selected() == 0);
+  browser.page_next(4);
+  assert(first() == 4 && selected() == 4);
+  browser.page_next(4);
+  assert(first() == 8 && selected() == 8);
+  browser.page_next(4);
+  assert(first() == 9 && selected() == 9);
+  browser.page_previous(4);
+  assert(first() == 5 && selected() == 5);
+  browser.page_previous(4);
+  assert(first() == 1 && selected() == 1);
+  browser.page_previous(4);
+  assert(first() == 0 && selected() == 0);
+
+  // 单步选择仍要能把选中项带回当前页。
+  for (int i = 0; i < 6; ++i) browser.select_next();
+  browser.ensure_selected_visible(4);
+  assert(selected() == 6 && first() == 3);
+
   std::printf("PASS file browser jpeg\n");
   return 0;
 }
