@@ -854,14 +854,21 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
     if (!used_prefetch) invalidate_prefetch();
   }
 
-  /* 跳转菜单里选中的页。 */
-  const int target = ui.take_jump_target_page();
+  /* 跳转菜单里选中的章节。状态机里存的是**章节下标**，不是页码：
+   * 真正的页码要由 Session 从章节表里换算（chapters()[i].page）。
+   * 以前这里直接 go_to_page(下标)，等于"点第 N 章跳到第 N 页"，只有
+   * 第一章碰巧正确，所以章节跳转看起来完全不能用。 */
+  const int target = ui.take_jump_target_chapter();
   if (target >= 0 && g_session.is_open()) {
     invalidate_prefetch();
-    if (g_session.go_to_page((uint32_t)target) == READER_OK) {
-      PAL_LOGI(TAG, "jumped to page %u", (unsigned)target);
+    if (g_session.go_to_chapter(static_cast<size_t>(target)) == READER_OK) {
+      PAL_LOGI(TAG, "jumped to chapter %d -> page %u/%u", target,
+               (unsigned)g_session.page(), (unsigned)g_session.page_count());
       g_session.maybe_save_progress(pal_now_ms());
       g_next_refresh = EPD_REFRESH_PARTIAL;
+    } else {
+      PAL_LOGW(TAG, "cannot jump to chapter %d (chapters=%u)", target,
+               (unsigned)g_session.chapters().size());
     }
   }
 

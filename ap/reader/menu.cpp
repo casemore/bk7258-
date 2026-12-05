@@ -31,7 +31,7 @@ reader_err_t StateMachine::start() {
 void StateMachine::enter(State state) {
   state_ = state;
   if (state == State::JumpMenu) {
-    jump_target_page_ = -1;
+    jump_target_chapter_ = -1;
     jump_selected_ = 0;
     jump_first_ = 0;
   }
@@ -259,11 +259,13 @@ void StateMachine::handle_jump_menu(const input::Event& event) {
   } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
     jump_selected_ = 0;
     jump_first_ = 0;
-    jump_target_page_ = -1;
+    jump_target_chapter_ = -1;
     enter(State::Reader);
   } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
-    PAL_LOGI(TAG, "jump menu confirm: selected=%d", jump_selected_);
-    jump_target_page_ = jump_selected_;
+    /* 这里存的是章节**下标**，不是页码：换算成页码是 Session::go_to_chapter()
+     * 的事（它查章节表里的 page 字段）。 */
+    PAL_LOGI(TAG, "jump menu confirm: chapter=%d", jump_selected_);
+    jump_target_chapter_ = jump_selected_;
     jump_selected_ = 0;
     jump_first_ = 0;
     enter(State::Reader);

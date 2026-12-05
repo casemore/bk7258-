@@ -33,7 +33,8 @@ class StateMachine {
   void set_jump_first(int n) { jump_first_ = n; }
   void jump_page_previous(int rows, int item_count);
   void jump_page_next(int rows, int item_count);
-  int take_jump_target_page() { const int value = jump_target_page_; jump_target_page_ = -1; return value; }
+  /** 取走跳转菜单确认的**章节下标**（不是页码）；没有待处理的确认时返回 -1。 */
+  int take_jump_target_chapter() { const int value = jump_target_chapter_; jump_target_chapter_ = -1; return value; }
   int settings_selected() const { return settings_selected_; }
   bool settings_changed() const { return settings_changed_; }
   bool take_settings_changed() { const bool value = settings_changed_; settings_changed_ = false; return value; }
@@ -58,7 +59,8 @@ class StateMachine {
   int image_nav_delta_ = 0;
   int jump_selected_ = 0;
   int jump_first_ = 0;
-  int jump_target_page_ = -1;
+  /* 跳转菜单确认后待执行的章节下标；-1 表示没有待处理的跳转。 */
+  int jump_target_chapter_ = -1;
   int settings_selected_ = 0;
   bool settings_changed_ = false;
 };
