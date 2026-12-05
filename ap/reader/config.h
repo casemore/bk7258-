@@ -2,7 +2,6 @@
 
 // READER 项目级配置常量
 //
-// 移植自 /home/mixpaff/READER/main/config.h。
 // 引脚定义已移到 board_pins.h（ESP 版把引脚和参数混在这个文件里）。
 //
 // 这里只放"与平台无关"的常量：屏幕几何、排版区域、输入时序、

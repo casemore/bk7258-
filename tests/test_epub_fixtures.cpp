@@ -1,6 +1,6 @@
 // 真实 EPUB 夹具的端到端测试：真 ZIP/真 tinfl/真 XHTML 提取。
 //
-// 上游的 make_epub_fixtures.py 生成的文件已复制到 tests/fixtures/。
+// make_epub_fixtures.py 生成的文件已复制到 tests/fixtures/。
 // 这里验证 store 与 deflate 两种压缩都能建出缓存，损坏文件则返回
 // 对应的错误码而不是崩溃。
 

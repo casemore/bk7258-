@@ -203,8 +203,8 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
 
     // Keep chapter titles at the top of a page: if a title starts after the
     // first line, hand the whole line to the next page instead of splitting it
-    // or leaving the current page with a ragged tail. This mirrors the
-    // reference reader (esp32s3-st7305) and is what makes chapter pages full.
+    // or leaving the current page with a ragged tail. This is what makes
+    // chapter pages full.
     // EPUB chapters are explicit markers, so the heuristic stays off there.
     if (!config.markers && config.break_before_chapter && lines > 0 &&
         is_chapter_title_line(utf8, cursor)) {

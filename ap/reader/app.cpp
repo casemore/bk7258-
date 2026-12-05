@@ -1,6 +1,5 @@
 // READER 应用核心
 //
-// 移植自 /home/mixpaff/READER/main/app_main.cpp。
 //
 // 本阶段的职责（A3）：
 //   * 初始化字体/显示设置

@@ -11,7 +11,7 @@
 namespace reader::image {
 
 // cover 几何：填满页面后居中裁剪；两边都装得下时 1:1 不放大、居中留白。
-// 与上游 READER/jpeg_geometry 的语义一致。只有一轴溢出时按较大的缩放比贴合
+// 只有一轴溢出时按较大的缩放比贴合
 // （此时另一轴可能被放大，例如 400x2000 的竖长图进 480x800）。
 struct Cover {
   int src_x0 = 0;       // 源图裁剪起点
@@ -32,7 +32,7 @@ Cover compute_cover(int src_w, int src_h, int page_w, int page_h);
 // 图片查看器/插图使用这个版本，避免横图被裁成窄条后大幅放大。
 Cover compute_contain(int src_w, int src_h, int page_w, int page_h);
 
-// fill 几何（对齐 ESP32-S3 的 compute_cover_target）：cover 到页面，
+// fill 几何：cover 到页面，
 // 但绝不放大。能填满就居中裁掉超出部分；某一轴装不下就留白。
 // 与 compute_cover 的区别：不会为了填满而把小图/窄图放大。
 Cover compute_fill(int src_w, int src_h, int page_w, int page_h);

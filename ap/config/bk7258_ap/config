@@ -1,8 +1,7 @@
 # Overwrite ARMINO Configuration here
-# BK7258 墨水屏 TXT 阅读器 (READER port) —— AP 侧配置
+# BK7258 墨水屏 TXT 阅读器 (READER) —— AP 侧配置
 #
-# 移植自 /home/mixpaff/READER (ESP32-S3 / ESP-IDF 6.0.2)
-# 交互改为电容触摸，无物理按键、无休眠。
+# 交互为电容触摸，无物理按键、无休眠。
 
 # ---------- GPIO 引脚表（唯一真相在 usr_gpio_cfg.h） ----------
 CONFIG_GPIO_DEFAULT_SET_SUPPORT=y

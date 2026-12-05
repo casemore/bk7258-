@@ -2,7 +2,6 @@
 //
 // READER: SD 卡挂载 / 目录枚举
 //
-// 移植自 /home/mixpaff/READER/main/sd_card.cpp + file_browser.cpp 的存储部分。
 // ESP 侧用 esp_vfs_fat_sdmmc_mount()/sdmmc_host_init()，BK 侧统一走 bk_vfs。
 
 #pragma once

@@ -1,6 +1,6 @@
-# EPUB 移植方案 —— JPEG 解码与内存管理（v2）
+# EPUB 方案 —— JPEG 解码与内存管理（v2）
 
-> 目标：把 ESP32-S3 版本的 EPUB 阅读能力搬到本项目（BK7258 SMP / Armino AVDK v3.0.1）。
+> 目标：为 BK7258 SMP / Armino AVDK v3.0.1 实现 EPUB 阅读能力，重点是图片页的 JPEG 解码与内存管理。
 >
 > **v2 修正两处**：① 两块屏除尺寸外参数相同，本工程有 4 级 / 16 级灰度图片通路（`epd_display_image_gray4` / `epd_display_gray16`），
 > 所以图片页的中间格式是 **8bpp 16 级灰度帧 frame16（384 KB）**，不是 1bpp；② 图片页 0.5 s 级刷新下，解码速度是硬指标。
@@ -11,10 +11,10 @@
 
 ## 0. 结论
 
-1. **图片页 = 解码 → 16 级灰度抖动 → frame16 → `epd_display_image_gray4()`**，与上游同构，直接复用本工程已有的灰度波形通路。
+1. **图片页 = 解码 → 16 级灰度抖动 → frame16 → `epd_display_image_gray4()`**，直接复用本工程已有的灰度波形通路。
 2. **解码优先走硬件 JPEGDEC 行模式**：YUYV 条带进 SRAM，当场降采样 + 抖动，**不落整帧 YUYV**。tjpgd 只做"宽 > 1200 px 或硬件失败"的兜底。
 3. **时间大头可能不是解码，而是灰度波形**：`epd_display_image_gray4()` 是 **5 次激活**（擦白 1 次 + 4 个灰阶各 1 次）≈ 26 帧，而该通路 `lut[100..104]` 仍是 0（**实测帧周期 90 ms**）→ 单张图片页约 **2.3 s【推断】**。不同时解决它，解码压到 30 ms 也看不出来。
-4. 内存：**frame16 留在 PSRAM**（384 KB，与上游一致），SRAM 只放条带 / 抖动行 / 降采样行；大块走开机签出的固定 arena。
+4. 内存：**frame16 留在 PSRAM**（384 KB），SRAM 只放条带 / 抖动行 / 降采样行；大块走开机签出的固定 arena。
 
 ---
 
@@ -33,7 +33,6 @@
 | 硬件输出 | 仅 YUYV/VUYY/VYUY/YYUV；**无缩放**（写长度恒 `w*h*2`） | 【源码】`jpeg_dec_driver.c:176-206`、`jpeg_dec_hal.c:619-628` |
 | 硬件行模式 | `LINE_8..48` 行中断；双缓冲窗口 `4*w*lines`（pipeline 里 `mux_buf[1]=buf0+w*2*lines`） | 【源码】`jpeg_dec_pipeline.c:676`、`jpeg_dec_hal.c:632` |
 | 软件解码器 | `libtjpg_sram.a` 已链接（未拉入符号）；工作区 `jd_workbuf_t` = 10 240 + 0x110 B | 【实测】`app.map:12306`、`tjpgd.h:52-56` |
-| 上游 EPUB 的 ESP 依赖 | 8 个文件共 19 处（heap_caps / esp_log / esp_timer / FreeRTOS） | 【源码】`grep -c` |
 
 ---
 
@@ -82,7 +81,7 @@
 
 ---
 
-## 4. 图片页通路（对齐上游）
+## 4. 图片页通路
 
 ```
 img_N.jpg (SD)
@@ -168,20 +167,7 @@ epd_display_image_gray4(frame16) → 5 次激活（擦白 + 4 桶）
 
 ---
 
-## 10. 与上游 ESP32 版的差异
-
-| 项 | ESP32-S3 版 | 本方案 |
-| --- | --- | --- |
-| JPEG 解码 | `esp_new_jpeg`（scale + clipper + block） | 硬件行模式为主 / tjpgd 兜底 |
-| 输出 | frame16 384 KB | frame16 384 KB（一致） |
-| 缩放 | 解码器内建 | 硬件无缩放 → 行内 box（w>1200 用 tjpgd 频域 1/N） |
-| PSRAM | cacheable + 最大块可查 | non-cacheable + 无最大块查询 → 固定 arena |
-| 灰度刷新 | `refresh_image_4gray`（同样 5 次激活） | 同，另行优化帧率与剂量 |
-| 文本管线 | 自带索引流水线 | 复用本项目 `txt_reader` + 新增 marker |
-
----
-
-## 11. 待你定的
+## 10. 待你定的
 
 1. 图片页默认 **4 级**（5 次激活）还是 **16 级**（校准矩阵，秒级）？建议 4 级默认、16 级作设置项。
 2. 波形优化（P3）是否纳入范围——改的是 LUT/帧率，风险在灰阶不准/残影，需要反复上屏调。

@@ -2,7 +2,7 @@
 //
 // READER PAL —— 时间抽象
 //
-// 移植自 ESP-IDF 的 esp_timer_get_time() / vTaskDelay()。
+// 微秒时钟与延时的平台无关封装。
 
 #pragma once
 

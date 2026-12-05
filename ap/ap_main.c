@@ -1,6 +1,6 @@
 // Copyright 2020-2021 Beken
 //
-// READER —— BK7258 墨水屏 TXT 阅读器（移植自 /home/mixpaff/READER, ESP32-S3）
+// READER —— BK7258 墨水屏 TXT 阅读器
 //
 // 本文件只做 C 入口：
 //   1. bk_init()  —— SDK 组件初始化（时钟 / PM / WiFi / CLI ...）

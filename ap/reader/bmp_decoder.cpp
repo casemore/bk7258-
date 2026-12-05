@@ -1,4 +1,3 @@
-// BMP 解码 —— 移植自 /home/mixpaff/READER/main/bmp_decoder.cpp。
 
 #include "bmp_decoder.h"
 

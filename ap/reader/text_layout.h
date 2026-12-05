@@ -21,9 +21,9 @@ struct GlyphPlacement {
   int x = 0;
 };
 
-// Container used for a page's glyph list. Under ESP-IDF a page allocates a
-// handful of tiny vectors, and CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL routes every
-// one of them to internal RAM: indexing a large book allocated and freed ~23 of
+// Container used for a page's glyph list. A page allocates a handful of tiny
+// vectors, and on platforms that route small allocations to internal RAM this
+// fragments the internal heap: indexing a large book allocated and freed ~23 of
 // them per page until the internal heap was too fragmented to serve anything,
 // while the PSRAM still had megabytes free. These vectors are short-lived and
 // never touched by DMA, so the indexer can point them at PSRAM instead.

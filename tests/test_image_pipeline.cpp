@@ -179,7 +179,7 @@ static void test_contain() {
   }
 }
 
-// ── fill 几何（ESP32-S3 的 cover-without-upscale）──────────────
+// ── fill 几何（cover-without-upscale）──────────────
 static void test_fill() {
   {
     // 横图：不放大，宽度裁到 480，高度 480 居中留白。

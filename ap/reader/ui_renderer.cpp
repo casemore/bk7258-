@@ -756,7 +756,7 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
   draw_utf8(frame, kLeft, baseline, font, "READER");
 
   baseline += 44;
-  baseline = draw_utf8_wrapped(frame, kLeft, baseline, font, "ESP32-S3 E-Ink 电子书阅读器", max_width);
+  baseline = draw_utf8_wrapped(frame, kLeft, baseline, font, "BK7258 E-Ink 电子书阅读器", max_width);
 
   baseline += 48;
   baseline = draw_utf8_wrapped(frame, kLeft, baseline, font, "版本: " + std::string(version), max_width);

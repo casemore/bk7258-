@@ -17,7 +17,6 @@
 //   * 进度保存（10 秒防抖 + 每 20 页强制）
 //   * 把章节列表暴露给跳转菜单
 //
-// 移植自 /home/mixpaff/READER/main/app_main.cpp 里的 show_reader_page() 一族。
 
 namespace reader::reading {
 

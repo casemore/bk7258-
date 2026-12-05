@@ -4,24 +4,22 @@
 
 > **READER —— BK7258 墨水屏阅读器（TXT / EPUB）**
 >
-> 移植自 ESP32-S3 / ESP-IDF 6.0.2 版本。
->
-> 本项目是 **Armino AVDK SMP v3.0.1** 工程，不是 ESP-IDF 工程。
+> 本项目是 **Armino AVDK SMP v3.0.1** 工程，构建命令 `make bk7258 PROJECT=reader`。
 >
 > 已支持 TXT 阅读、EPUB 阅读（含内嵌 JPEG/BMP 插图）以及独立 BMP/JPEG 图片查看。
 
-## 与 ESP32-S3 版本的差异
+## 硬件配置
 
-| 项目 | ESP32-S3 原版 | BK7258 本版 |
-| --- | --- | --- |
-| MCU | ESP32-S3 双核 | BK7258（CP: Cortex-M33 ×1，AP: Cortex-M33 ×2 SMP） |
-| 构建 | ESP-IDF / CMake | Armino `make bk7258 PROJECT=reader` |
-| 存储 | 1-bit SDMMC | 4 线 SDIO（GPIO14~19）+ GDMA，40 MHz |
-| 文件系统 | esp_vfs + FatFS | bk_vfs + FatFS（`FF_LFN_UNICODE=0`，注意中文名） |
-| 输入 | 3 个物理按键 | **电容触摸屏（无按键）** |
-| 休眠 | deep sleep + 按键唤醒 | **已移除**（无唤醒源，只有物理断电开关） |
-| 键值存储 | NVS | EasyFlash V4 / FlashDB KV |
-| 墨水屏驱动 | esp spi_master | bk_spi（大帧必须走 DMA，见下） |
+| 项目 | 配置 |
+| --- | --- |
+| MCU | BK7258（CP: Cortex-M33 ×1，AP: Cortex-M33 ×2 SMP） |
+| 构建 | Armino `make bk7258 PROJECT=reader` |
+| 存储 | 4 线 SDIO（GPIO14~19）+ GDMA，40 MHz |
+| 文件系统 | bk_vfs + FatFS（`FF_LFN_UNICODE=0`，注意中文名） |
+| 输入 | **电容触摸屏（无按键）** |
+| 休眠 | **无**（无唤醒源，只有物理断电开关，见下文） |
+| 键值存储 | EasyFlash V4 / FlashDB KV |
+| 墨水屏驱动 | bk_spi（大帧必须走 DMA，见下） |
 
 ## 目录结构
 
@@ -145,7 +143,7 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 - 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
   默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
   `epd_display_gray16()`（校准矩阵，很慢，照片质量优先）。
-- 几何：`compute_fill()`（对齐 ESP32-S3 的 `compute_cover_target`）：
+- 几何：`compute_fill()`：
   cover 到页面但**绝不放大**；能填满就居中裁掉超出部分，某一轴装不下
   就留白。例如 1080x1919 → 480x800，640x480 → 480x480 居中。
   JPEG 的 IDCT scale 从 1/8 往 1/1 选第一个仍覆盖目标尺寸的档位；不再
@@ -416,7 +414,7 @@ make bk7258 PROJECT=reader
 ### 内置字库
 
 `ap/font/font_ui_32.c`（212 字形）由 **Noto Serif CJK SC**（© 2017-2024 Adobe，
-SIL OFL 1.1）经上游 `tools/fontconv` 转换而来，可逐字节复现：
+SIL OFL 1.1）经 `tools/fontconv`（FreeType）转换而来，可逐字节复现：
 
 ```bash
 tools/fontconv/build/fontconv \

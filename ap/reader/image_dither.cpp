@@ -1,4 +1,3 @@
-// 灰度图片抖动 —— 移植自 /home/mixpaff/READER/main/image_dither.cpp。
 
 #include "image_dither.h"
 

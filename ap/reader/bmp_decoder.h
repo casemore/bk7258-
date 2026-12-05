@@ -1,6 +1,5 @@
 #pragma once
 
-// BMP 解码 —— 移植自 /home/mixpaff/READER/main/bmp_decoder.h。
 // 支持未压缩的 1-bit / 2-bit / 24-bit BMP，居中裁剪到 480x800。
 
 #include <cstddef>

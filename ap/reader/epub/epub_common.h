@@ -13,7 +13,7 @@
 namespace reader::epub {
 
 // Result of an EPUB operation. The reader turns these into a message screen;
-// the extraction pipeline never throws across an ESP-IDF task boundary.
+// the extraction pipeline never throws across a task boundary.
 enum class Status : uint8_t {
   Ok,
   NotFound,
@@ -99,7 +99,7 @@ template <typename T> struct PsramAllocator {
 #ifdef READER_PLATFORM_BK
 using String = std::basic_string<char, std::char_traits<char>, PsramAllocator<char>>;
 #else
-// 宿主单测里沿用上游的 std::string，测试代码和容器 API 无需改写。
+// 宿主单测里沿用 std::string，测试代码和容器 API 无需改写。
 using String = std::string;
 #endif
 

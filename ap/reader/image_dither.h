@@ -1,6 +1,5 @@
 #pragma once
 
-// 灰度图片抖动 —— 移植自 /home/mixpaff/READER/main/image_dither.h。
 //
 // 用行回调而不是整幅浮点图：源图按行取亮度，误差也只保留 3 行，
 // 480x800 的图只占约 5.8 KB 临时内存。
