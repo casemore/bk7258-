@@ -1,6 +1,6 @@
 # EPUB 移植方案 —— JPEG 解码与内存管理（v2）
 
-> 目标：把 `/home/mixpaff/READER`（ESP32-S3）的 EPUB 阅读能力搬到本项目（BK7258 SMP / Armino AVDK v3.0.1）。
+> 目标：把 ESP32-S3 版本的 EPUB 阅读能力搬到本项目（BK7258 SMP / Armino AVDK v3.0.1）。
 >
 > **v2 修正两处**：① 两块屏除尺寸外参数相同，本工程有 4 级 / 16 级灰度图片通路（`epd_display_image_gray4` / `epd_display_gray16`），
 > 所以图片页的中间格式是 **8bpp 16 级灰度帧 frame16（384 KB）**，不是 1bpp；② 图片页 0.5 s 级刷新下，解码速度是硬指标。
@@ -152,9 +152,13 @@ epd_display_image_gray4(frame16) → 5 次激活（擦白 + 4 桶）
 
 - **P0 ✅** EPUB 文本链路（zip/xml/html/meta/marker/cache + `.etxt`/`.ridx`）。已实现于 `ap/reader/epub/`，
   宿主测试 9 项全绿（含真 tinfl 解 deflate、两本夹具端到端建缓存、5 个损坏样本的状态码）。
-- **P1 ✅** JPEG → frame16 → `image_gray4`：tjpgd 流式解码（8 KB 预读 + 8 KB pool，JPEG 不整块驻留）→
-  `image_scale` 行内 box + 垂直平均 → `dither16_row` → 常驻 384 KB `frame16` →
-  `epd_display_image_gray4()`；BMP 1/2/24-bit 也走同一出口。
+- **P1 ✅** JPEG → frame16 → `image_gray4`：tjpgd 流式解码（IDCT scale 取“仍覆盖目标”
+  的最小档位；8 KB 预读 + 14 KB DTCM pool，
+  不够回退 SRAM 16 KB；JD_FORMAT=2 直接输出 Y；源像素 crop 外的 Y block
+  跳过 dequant/IDCT；JPEG 不整块驻留）→ `image_scale` 行内 box + 垂直平均 →
+  `dither16_row` → 16 行 SRAM staging → 32-bit 连续写常驻 384 KB `frame16` →
+  `epd_display_image_gray4()`；BMP 1/2/24-bit 也走同一出口。baseline 解码固定
+  core0 worker，progressive / BMP 仍逐行写。
   **实测（宿主）**：AP FLASH 891 376 → **978 436 B（87.82%，余 135 676 B）**，AP RAM 151 148 → 152 596 B；
   `run_host_tests.sh` 10 → **19 项全绿**。
 - **P2 ⬜** 硬件行模式解码替换 tjpgd（w ≤1200）。

@@ -1,0 +1,158 @@
+READER — BK7258 墨水屏阅读器（TXT / EPUB）
+Copyright 2026 casemore
+
+This product includes software developed at Beken Semiconductor (https://www.bekencorp.com/).
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+
+
+================================================================================
+1. 本项目基于的 SDK
+================================================================================
+
+Beken Armino AVDK SMP v3.0.1 (bk7258)
+  License : Apache-2.0 (see the LICENSE file at the SDK root)
+  Source   : https://www.bekencorp.com/ (Beken official SDK download)
+  本项目以 `projects/reader/` 的形式构建于该 SDK 之上，编译命令为
+  `make bk7258 PROJECT=reader`。
+
+--------------------------------------------------------------------------------
+1.1 对 SDK 的修改（Apache-2.0 §4(b) 要求的修改声明）
+--------------------------------------------------------------------------------
+
+本项目修改了下列 SDK 文件。每个文件内部已带有对应的修改声明，此处汇总；
+对应的补丁位于 `projects/reader/patches/0001`–`0006`，由 `patches/apply.sh` 一键应用。
+
+| 补丁 | 文件 | 修改内容 |
+| --- | --- | --- |
+| `0001` | `ap/components/fatfs/ffconf.h` | `FF_CODE_PAGE` 437 → 936，启用 GBK OEM 代码页以解码 SD 卡上的中文文件名 |
+| `0002` | `ap/middleware/driver/tp/tp_driver.c` | FT6336 分支：INT 引脚改为上拉输入（原来当输出拉高）；复位低电平 20ms→50ms 并在释放后等待 100ms；探测前先写 `DEV_MODE=0`（原顺序在 Monitor 模式下永远探测不到）；探测等待提到 300ms |
+| `0003` | `ap/components/bk_peripheral/src/tp/tp_ft6336.c` | `detect()` 不再要求 `CIPHER(0xA3)==0x64`（该寄存器在不同批次读数不一致），改为「0x38 有 ACK 且 `LIB_VER(0xA1)` 非 0」即通过 |
+| `0004` | `ap/middleware/driver/sd_card/sd_card_driver.c` | `sd_card_check_continious_rw()` 原先丢弃 CMD12 返回值，超时后 SDIO 状态机是脏的、后续响应全部错位；改为 CMD12 失败即调用 `bk_sdio_host_reset_sd_state()` 做最小复位；补充该函数的 extern 声明 |
+| `0005` | `ap/middleware/driver/sdio_host/sdio_host_driver.c` | CRC 失败日志限流（原先每条失败打一行，卡异常时刷几百行淹没日志）；现为前 4 次全打、之后每 32 次打一次 |
+| `0006` | `ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld` | `.init_array` 原先仅在 `CONFIG_GCOV` 下保留，普通 AP 工程被 `--gc-sections` 丢弃导致 C++ 全局构造函数从不执行；改为无条件 `KEEP()` |
+
+未修改 SDK 文件的构建配置（`projects/reader/ap/config/bk7258_ap/config`、
+`usr_gpio_cfg.h`、`ap/CMakeLists.txt`）属于本项目自有文件，不在上表之内。
+
+--------------------------------------------------------------------------------
+1.2 SDK 内含专有许可代码的说明（重要）
+--------------------------------------------------------------------------------
+
+SDK 顶层以 Apache-2.0 发布，但其中 `ap/components/bk_trustengine/` 下约 93 个
+文件带有 Arm Technology (China) Co., Ltd. 的专有版权声明：
+
+    "The content of this file or document is CONFIDENTIAL and PROPRIETARY to
+     Arm Technology (China) Co., Ltd. ... restricting among other things, the
+     use, reproduction, distribution and transfer."
+
+这些文件不在 Apache-2.0 的授权范围内，`bk_trustengine/` 目录下也没有随附任何
+许可文件。它们通过 `CONFIG_PSA_MBEDTLS=y` + `CONFIG_TRUSTENGINE=y` 被 `bk_cli` /
+`bk_bluetooth` / `ota` 等组件间接拉入链接，reader 自身不调用其任何函数。
+
+因此：**公开本项目时请只发布 `projects/reader/`，不要连带分发整个 SDK 目录。**
+`projects/reader/patches/` 提供了 6 处修改的补丁与 `apply.sh`（幂等，支持 `--check`
+预检），使用者自行从 Beken 官方获取 SDK 后一条命令即可还原。详见 README 的
+「开源与分发」一节。
+
+--------------------------------------------------------------------------------
+1.3 链接脚本的版权头
+--------------------------------------------------------------------------------
+
+`ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld` 的原始版权头为 Arm Technology
+(China) Co., Ltd. 的专有声明（见 1.2 的同一段文字）。本项目对该文件所做的修改
+已在上表与文件内注明；该文件随 SDK 一同分发，本项目不单独再分发它。
+
+
+================================================================================
+2. 第三方组件（各自许可见其源文件头部）
+================================================================================
+
+本项目 `projects/reader/ap/reader/third_party/` 内含：
+
+| 组件 | 版本 / 作者 | 许可 |
+| --- | --- | --- |
+| TJpgDec (tjpgd) | R0.03, (C) ChaN 2021 | ChaN 自由软件条款：可自由使用/修改/再分发于个人、非盈利或商业产品，风险自负；再分发源码须保留版权声明 |
+| stb_image | v2.30, Sean Barrett | 双许可，MIT 或 Unlicense（本项目按 MIT 使用） |
+| miniz | 2.1.0, Rich Geldreich | Public Domain (Unlicense) |
+
+SDK 内含（未修改，随 SDK 一同分发）：
+
+| 组件 | 作者 | 许可 |
+| --- | --- | --- |
+| FatFs | R0.13, (C) ChaN 2017 | BSD 式单条款：再分发源码须保留版权声明与免责条款 |
+| EasyFlash V4 | (C) Armink 2014-2018 | MIT |
+| FlashDB | (C) Armink 2020 | Apache-2.0 |
+| Mbed TLS | (C) TrustedFirmware / Arm | Apache-2.0 |
+| FreeRTOS | (C) Amazon Web Services | MIT |
+
+本项目对上述组件的许可义务仅限于「保留版权声明与许可文本」，均已满足。
+
+
+================================================================================
+3. 字体
+================================================================================
+
+`projects/reader/ap/font/font_ui_32.c` — 内置 32px 点阵 UI 字库（212 个字形）
+
+  源字体  : Noto Serif CJK SC（NotoSerifCJK-Regular.ttc, face index 2）
+  版本    : Version 2.003
+  版权    : © 2017-2024 Adobe (http://www.adobe.com/)
+  许可    : SIL Open Font License, Version 1.1 — 全文见
+            `projects/reader/licenses/OFL-1.1.txt`
+  许可声明: "This Font Software is licensed under the SIL Open Font License,
+            Version 1.1. This Font Software is distributed on an "AS IS" BASIS,
+            WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+            implied."  (http://scripts.sil.org/OFL)
+
+  生成方式: 由上游项目的 `tools/fontconv`（FreeType）转换，参数为
+            `--size 32 --render mono --hinting native --minimal`，
+            码点集为 UI 实际用到的 212 个字符。可逐字节复现。
+
+  OFL 义务  : 本字库是源字体的衍生作品，随本项目分发时须附带 OFL 全文与上述
+            版权声明（已满足）。OFL 允许嵌入于程序并随程序分发；被修改的版本
+            不得使用源字体的 Reserved Font Name（Noto 系列未声明 RFN）。
+            本项目未声称该字库为独立字体作品，仅作为程序内嵌资源使用。
+
+SD 卡可选字库（`/sdcard/reader/fonts/*.rfont`，不随本仓库分发）可由使用者自行
+放入，常见来源及其许可：
+
+  - 思源黑体 / 思源宋体（Source Han Sans / Serif） — SIL OFL 1.1
+  - 文泉驿微米黑 / 正黑（WenQuanYi Micro Hei / Zen Hei） — GPL v2 + 字体例外条款
+  - 其他字体请自行确认其许可，本项目不对使用者放入的字体承担许可责任
+
+
+================================================================================
+4. 上游项目
+================================================================================
+
+本项目的阅读内核、UI 与 EPUB 解析逻辑移植自同一作者的 ESP32-S3 版本：
+
+  READER (ESP32-S3 / ESP-IDF) — `/home/mixpaff/READER`
+  该上游项目为同一作者所有，未采用第三方许可；其 README 注明「整个项目都由
+  AI 完成，没有人力参与部分」。本项目对其享有完整的再许可权。
+
+移植过程中重写了平台抽象层（`ap/pal/`）、墨水屏驱动（SSD1677）与触摸链路，
+阅读内核保持平台无关并与固件共用同一份源码做宿主单元测试。
+
+
+================================================================================
+5. 硬件设计
+================================================================================
+
+若本项目公开原理图 / PCB / 外壳等硬件设计文件，建议单独声明许可（代码与硬件
+分开授权）：
+
+  - 原理图 / PCB： CERN-OHL-S v2 或 CC-BY-SA 4.0
+  - 3D 外壳 / 文档： CC-BY 4.0
+
+本 NOTICE 文件仅覆盖固件与源码部分。

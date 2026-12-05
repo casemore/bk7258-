@@ -1,6 +1,10 @@
-# READER —— BK7258 墨水屏阅读器（TXT / EPUB）
+# bk7258-触摸墨水屏阅读器
 
-> 移植自 `/home/mixpaff/READER`（ESP32-S3 / ESP-IDF 6.0.2）
+用BK7258做的墨水屏阅读器：TXT/EPUB阅读、EPUB插图与BMP/JPEG图片灰度显示、WiFi网页传书，全触摸无按键。
+
+> **READER —— BK7258 墨水屏阅读器（TXT / EPUB）**
+>
+> 移植自 ESP32-S3 / ESP-IDF 6.0.2 版本。
 >
 > 本项目是 **Armino AVDK SMP v3.0.1** 工程，不是 ESP-IDF 工程。
 >
@@ -62,7 +66,7 @@ projects/reader/
 ## 编译
 
 ```bash
-cd /home/mixpaff/文档/bk_avdk_smp-release-v3.0.1
+cd /path/to/bk_avdk_smp-release-v3.0.1
 export PATH=/opt/gcc-arm-none-eabi-10.3-2021.10/bin:$PATH
 export TOOLCHAIN_DIR=/opt/gcc-arm-none-eabi-10.3-2021.10
 make bk7258 PROJECT=reader
@@ -75,7 +79,6 @@ make bk7258 PROJECT=reader
 ```text
 build/bk7258/reader/package/all-app.bin     # 整片烧录 @ 0x00000000
 build/bk7258/reader/package/app_pack.rbl    # OTA 包
-build/bk7258/reader/package/tmp/app1.bin    # 单烧 AP @ 0x00165000
 ```
 
 烧录前校验分区：
@@ -84,7 +87,10 @@ build/bk7258/reader/package/tmp/app1.bin    # 单烧 AP @ 0x00165000
 python3 projects/reader/tools/flash_table.py
 ```
 
-> 必须整片烧 `all-app.bin`（0x0）。只烧 AP 会跑旧的 CP 固件。
+> 必须整片烧 `all-app.bin`（0x0）。本工程开启了 `CONFIG_FLASH_CRC_ENABLE`，
+> flash 里每个 32 字节块后跟 2 字节 CRC；`package/tmp/app1.bin` 是**未包装**的
+> 原始 AP 镜像，不能直接写 0x165000，否则 CRC 校验失败，板子仍跑旧镜像。
+> 只更新 AP 时请写 `all-app.bin` 中 0x165000 起的那段（与全片内容一致）。
 > SDK 不自带烧录器，需 Beken 官方 **BKFIL** 或 **bk_loader**。
 
 ## 串口
@@ -142,9 +148,18 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 - 几何：`compute_fill()`（对齐 ESP32-S3 的 `compute_cover_target`）：
   cover 到页面但**绝不放大**；能填满就居中裁掉超出部分，某一轴装不下
   就留白。例如 1080x1919 → 480x800，640x480 → 480x480 居中。
-  JPEG 优先 **全分辨率或至少 1.5x 超采样**（单次解码上限约 2.5 MP），
-  再按目标行做 box 平均；避免 1/2 IDCT 在只有 1.2x 缩小时留下 8x8 块边界。
+  JPEG 的 IDCT scale 从 1/8 往 1/1 选第一个仍覆盖目标尺寸的档位；不再
+  强制 1.5x 超采样（该约束来自已排除的“像素撕裂”假设）。源图小于目标
+  时保持 1/1、不放大；解码耗时和分辨率不再绑定，日志会打印
+  `source=... output=...`。
 - 抖动：Floyd–Steinberg / Atkinson 可选；gamma 可在设置里 1.0~3.0 循环。
+- baseline JPEG 的 tjpgd 工作区（14 KB）放在 `.dtcm_cpu0`，解码 worker 固定
+  core0；池子不够时自动回退 SRAM 16 KB。抖动结果先写入 16 行 SRAM
+  staging，再以 32-bit 连续写 `frame16`（non-cacheable PSRAM），避免逐行
+  单字节写。tjpgd 配置为 `JD_FORMAT=2`，直接输出 Y（灰度），跳过 Cb/Cr
+  的 IDCT 和 RGB888→BT.601 反算；`compute_fill()` 的源像素裁剪会传给
+  tjpgd，crop 外的 Y block 跳过 dequant/IDCT、整个 MCU 跳过输出构建。
+  progressive / BMP 仍走原逐行通路。
 - 独立图片查看器会在文件浏览条目里找 `.bmp / .jpg / .jpeg`：
   上滑/下滑切换下一张/上一张，右滑、长按或点左上角返回文件列表。
 - **每次打开图片都会在串口打印解码器和处理分辨率**，例如：
@@ -277,6 +292,15 @@ BK7258 用 `rtos_core0_create_thread()` / `rtos_core1_create_thread()`，
 必须用 `-D` 或板级头文件覆盖。I2C 固定用 `I2C1`。
 
 SDK 已支持 GT911 / GT1151 / FT6336 / HY4633 / CST816D，可自动探测。
+reader 在触摸驱动初始化前调用 `tp_sensor_devices_init()` 注册已启用的芯片表。
+SDK 的媒体服务也会注册该表，独立使用触摸时需要显式完成这一步。
+
+FT6336U 的板级接线为 SCL=GPIO42、SDA=GPIO43、INT=GPIO41、RST=GPIO40，
+六针触摸接口的 5/6 脚分别接 3V3/GND。RST 低有效，自检保持低电平 50ms，
+释放后按规格书表 3-5 等待至少 300ms。INT 配置为上拉输入。
+启动自检会向阈值寄存器 `0x80` 写入 `0x16` 并校验回读，再打印芯片 ID。
+自检失败时需结合返回码与实板的供电、复位及 I2C 波形排查。
+当前原理图网表未包含 SCL/SDA 的板端上拉电阻，需确认触摸模组是否自带上拉。
 
 ### 7. PSRAM 布局
 
@@ -330,6 +354,80 @@ SDK 已支持 GT911 / GT1151 / FT6336 / HY4633 / CST816D，可自动探测。
 | SDIO CLK/CMD/D0~D3 | 14~19 | SDIO_HOST | 4 线 |
 | SD_DET | 5 | 让给 SPI1_MISO | SD 插入检测未启用 |
 
+## 开源与分发
+
+### 许可
+
+本项目源码以 **Apache-2.0** 发布，见 [LICENSE](LICENSE)；第三方组件与字体声明见
+[NOTICE](NOTICE)，字体许可全文见 [licenses/OFL-1.1.txt](licenses/OFL-1.1.txt)。
+
+选择 Apache-2.0 的理由：SDK 本身是 Apache-2.0，且本项目的全部依赖
+（FatFs / EasyFlash / FlashDB / tjpgd / stb_image / miniz）都是宽松许可，无一
+GPL；Apache-2.0 的 §4(b) 修改声明机制正好用来标注下面这些 SDK 改动。
+
+> 硬件设计文件（原理图 / PCB / 外壳）建议单独授权：CERN-OHL-S v2 或 CC-BY-SA 4.0。
+
+### ★ 不要公开整个 SDK 目录
+
+SDK 顶层是 Apache-2.0，但 `ap/components/bk_trustengine/` 下约 **93 个文件**带有
+Arm Technology (China) 的专有声明（"CONFIDENTIAL and PROPRIETARY … restricting
+among other things, the use, reproduction, distribution and transfer"），不在
+Apache-2.0 覆盖范围内，该目录下也没有任何许可文件。
+
+它们经 `CONFIG_PSA_MBEDTLS=y` + `CONFIG_TRUSTENGINE=y` 被 `bk_cli` /
+`bk_bluetooth` / `ota` 间接拉入链接（`app.elf` 里有 28 个 `dubhe_*` / `arm_ce_*`
+符号，约 1.3 KB），reader 自身不调用其中任何函数——但**公开整个 SDK 目录即构成
+对专有代码的再分发**。
+
+因此公开仓库时只放 `projects/reader/`，并让使用者自行从 Beken 官方获取 SDK：
+
+```bash
+# 1. 从 Beken 官方下载 bk_avdk_smp-release-v3.0.1 并解压
+# 2. 一条命令：打 6 处补丁 + 安装本项目
+./patches/apply.sh /path/to/bk_avdk_smp-release-v3.0.1
+
+# 3. 编译
+export PATH=/opt/gcc-arm-none-eabi-10.3-2021.10/bin:$PATH
+export TOOLCHAIN_DIR=/opt/gcc-arm-none-eabi-10.3-2021.10
+cd /path/to/bk_avdk_smp-release-v3.0.1
+make bk7258 PROJECT=reader
+```
+
+`patches/apply.sh` 会校验 SDK 结构、检查是否已打过补丁（幂等，不会重复应用），
+并支持 `--check` 只做预检不落盘：
+
+```bash
+./patches/apply.sh /path/to/sdk --check
+```
+
+### 对 SDK 的修改
+
+全部 6 处，均已在文件内标注 `MODIFIED BY READER PROJECT`，补丁见 `patches/`：
+
+| 补丁 | 文件 | 修改 |
+| --- | --- | --- |
+| `0001` | `ap/components/fatfs/ffconf.h` | `FF_CODE_PAGE` 437→936（GBK，中文文件名） |
+| `0002` | `ap/middleware/driver/tp/tp_driver.c` | FT6336 分支：INT 改上拉输入、复位 50ms+100ms、探测前先写 `DEV_MODE=0`、探测等待 300ms |
+| `0003` | `ap/components/bk_peripheral/src/tp/tp_ft6336.c` | `detect()` 改用 `LIB_VER(0xA1)` 判据，不再要求 `CIPHER==0x64` |
+| `0004` | `ap/middleware/driver/sd_card/sd_card_driver.c` | CMD12 失败后复位 SDIO 状态机（原来丢弃返回值导致响应错位） |
+| `0005` | `ap/middleware/driver/sdio_host/sdio_host_driver.c` | CRC 失败日志限流（前 4 次全打，之后每 32 次） |
+| `0006` | `ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld` | `.init_array` 改为无条件 `KEEP()`（原来只在 `CONFIG_GCOV` 下保留，导致 C++ 全局构造函数从不执行） |
+
+### 内置字库
+
+`ap/font/font_ui_32.c`（212 字形）由 **Noto Serif CJK SC**（© 2017-2024 Adobe，
+SIL OFL 1.1）经上游 `tools/fontconv` 转换而来，可逐字节复现：
+
+```bash
+tools/fontconv/build/fontconv \
+  --font /usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc \
+  --face-index 2 --size 32 --render mono --hinting native --minimal \
+  --name font_ui_32 --output ap/font/font_ui_32 --format c --text <212 字符集>
+```
+
+SD 卡上的可选 `.rfont` 字库不随仓库分发；放入思源（OFL）或文泉驿（GPL + 字体
+例外）之前请自行确认其许可。
+
 ## 当前进度
 
 - [x] **A0** 工程骨架、SD 挂载、目录枚举、编译与分区校验
@@ -357,17 +455,22 @@ SDK 已支持 GT911 / GT1151 / FT6336 / HY4633 / CST816D，可自动探测。
 
 | 界面 | 手势 | 动作 |
 | --- | --- | --- |
-| 任意 | 点左上角顶栏 | 返回上一层 |
+| 子页面 | 点击左下角“返回”框 | 返回上一层 |
 | 主菜单 | 点击菜单行 | 直接进入该项 |
 | 文件浏览 | 点击列表行 | 打开文件 / 进入目录 |
-| 阅读页 | 上下滑 / 左右滑 | 翻页（上滑=下一页） |
-| 阅读页 | 点击正文 | 快速刷新清残影 |
-| 阅读页 | 点击顶部/底部条 | 打开跳转菜单 |
-| 阅读页 | 右滑 / 长按 | 返回文件列表 |
+| 文件浏览 | 上滑 / 下滑 | 下一页 / 上一页（整页，隐藏选中项不再逐行移动） |
+| 章节跳转 | 点击章节行 | 跳到该章节 |
+| 章节跳转 | 上滑 / 下滑 | 下一页 / 上一页（整页） |
+| 阅读页 | 点击左半屏 / 右半屏 | 上一页 / 下一页 |
+| 阅读页 | 上滑 / 下滑 | 下一页 / 上一页 |
+| 阅读页 | 屏幕顶部向下滑 | 打开章节跳转 |
+| 阅读页 | 右划 | 返回文件浏览 |
+| 图片查看（BMP/JPEG） | 触摸左上角不可见热区 | 返回文件浏览 |
 | 图片查看（BMP/JPEG） | 上滑 / 下滑 | 下一张 / 上一张图片 |
-| 图片查看（BMP/JPEG） | 右滑 / 长按 / 点左上角 | 返回文件列表 |
-| 跳转菜单 | 点击章节行 | 跳到该章节 |
-| 设置 | 点击行 | 切换该项 |
+| 设置 | 点击选项 | 立即切换该项 |
+
+主菜单、文件和章节列表不显示常驻焦点高亮，触摸行直接执行操作。
+阅读页正文左右区域点击翻页，屏幕顶部向下滑打开章节列表，右划返回文件浏览。阅读页不显示按键或返回控件。其他子页面使用左下角返回框，图片查看页不叠加任何文字、图标或标签。
 
 手势阈值在 `ap/reader/config.h`：
 
@@ -398,10 +501,13 @@ r  重新扫描 SD 目录
 
 | 区域 | 大小 | 已用 | 占比 |
 | --- | --- | --- | --- |
-| AP FLASH（链接区） | 1088 KB（0x110000） | 1 002 744 B（约 979 KB） | **90.00%** |
+| AP FLASH（链接区） | 1920 KB（0x1E0000） | 1 002 616 B（约 979 KB） | **51.00%** |
 | AP RAM | 336 KB（0x54000） | 152 604 B | 44.35% |
 | AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
 
-AP FLASH 只剩约 **109 KB**。继续加功能要盯住 `primary_ap_app`（分区 1156 KB）
-的余量；图片页的 `frame16`（384 KB）和解码暂存是运行时从 PSRAM/SRAM 分配的，
-不占静态 RAM。
+AP FLASH 还剩约 **941 KB**（`primary_ap_app` 分区 2040 KB，code 分区链接区 = 分区×32/34）。
+`ota` 分区同步扩到 2040 KB（0x363000），覆盖 AP 写满时的压缩 OTA 包（当前 1 383 312 B）。
+改分区表后必须整片烧 `all-app.bin`，旧 `easyflash_ap`（阅读进度）位于旧地址，会被重新格式化。
+图片页的 `frame16`（384 KB）和解码暂存是运行时从 PSRAM/SRAM 分配的，不占静态 RAM。
+索引构建的 64 KiB `bmp_advances` 码点宽度表优先放内部 SRAM（逐字形随机查表），
+内部 SRAM 分配失败时自动回退 PSRAM。

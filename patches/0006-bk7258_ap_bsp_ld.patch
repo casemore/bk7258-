@@ -1,0 +1,49 @@
+Subject: [PATCH 6/6] bsp.ld: keep .init_array unconditionally (C++ global constructors)
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld
+
+--- a/ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld
++++ b/ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld
+@@ -10,6 +10,21 @@
+  * any derivative work shall retain this copyright notice.
+  */
+ 
++/*
++ * MODIFIED BY READER PROJECT (2026-11) — modification notice.
++ * Original: Beken Armino AVDK SMP v3.0.1,
++ *           ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld
++ *
++ * Change: the .init_array section was previously kept only under
++ *   CONFIG_GCOV. In a normal AP build --gc-sections dropped it entirely, so
++ *   C++ global constructors never ran: std::string / std::vector globals
++ *   stayed zero-initialised and any write dereferenced a null pointer. The
++ *   KEEP() directives are now unconditional; the application startup code
++ *   walks the array (see projects/reader/ap/ap_main.c). A C-only project just
++ *   gets an empty section.
++ *   See the in-body comment near .init_array.
++ */
++
+ #include "soc/bk7258/reg_base.h"
+ #include "ram_regions.h"
+ #include "partitions.h"
+@@ -452,14 +467,16 @@
+         . = ALIGN(4);
+         __data_start__ = .;
+ 
+-#ifdef CONFIG_GCOV
+-        /* added in template for gcov: */
++        /* C++ 全局构造函数。原来这段只在 CONFIG_GCOV 时保留，普通 AP
++         * 工程里 --gc-sections 会把所有 .init_array 丢掉，std::string /
++         * std::vector 等全局对象从未构造（全零状态，写操作会解引用空指针）。
++         * 无条件保留；由应用自己的启动代码遍历执行（本工程见 ap_main.c）。
++         * 不依赖 CONFIG_GCOV，C-only 工程只会多一个空段。 */
+         PROVIDE_HIDDEN (__init_array_start = .);
+         KEEP (*(SORT(.init_array.*)))
+         KEEP (*(.init_array*))
+         PROVIDE_HIDDEN (__init_array_end = .);
+         . = ALIGN(4);
+-#endif
+ 
+ #if (CONFIG_SOC_SMP)
+         *(.dtcm)

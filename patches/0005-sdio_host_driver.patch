@@ -1,0 +1,47 @@
+Subject: [PATCH 5/6] sdio_host: rate-limit CRC-failure logging
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/middleware/driver/sdio_host/sdio_host_driver.c
+
+--- a/ap/middleware/driver/sdio_host/sdio_host_driver.c
++++ b/ap/middleware/driver/sdio_host/sdio_host_driver.c
+@@ -11,6 +11,18 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// MODIFIED BY READER PROJECT (2026-11) — Apache-2.0 section 4(b) notice.
++// Original: Beken Armino AVDK SMP v3.0.1,
++//           ap/middleware/driver/sdio_host/sdio_host_driver.c
++//
++// Change: CRC-failure logging was emitted once per failed command. With a
++//   misbehaving card this floods the UART with hundreds of lines and buries
++//   every other log message. Added a static counter (s_cmd_crc_fail_cnt) and
++//   rate-limited the log: the first 4 failures are printed in full, afterwards
++//   only every 32nd.
++//
++// SPDX-License-Identifier: Apache-2.0
+ 
+ #include <common/bk_include.h>
+ #include <os/mem.h>
+@@ -93,6 +105,7 @@
+ 
+ static sdio_host_driver_t s_sdio_host = {0};
+ static bool s_sdio_host_driver_is_init = false;
++static uint32_t s_cmd_crc_fail_cnt = 0;   /* CRC 失败日志限流计数 */
+ static bool s_sdio_host_data_crc_error = false;
+ 
+ static void sdio_host_isr(void);
+@@ -1240,7 +1253,11 @@
+ 					(cmd_index != SEND_CSD) &&
+ 					(cmd_index != SEND_OP_COND) &&
+ 					(cmd_index != APP_RSP_CMD)) */ {
+-					SDIO_HOST_LOGW("sdio receive CMD%d crc fail\r\n", cmd_index);
++					/* 卡异常时会连续刷这条, 限流: 前 4 次全打, 之后每 32 次打一次 */
++					if (s_cmd_crc_fail_cnt < 4 || (s_cmd_crc_fail_cnt & 0x1F) == 0)
++						SDIO_HOST_LOGW("sdio receive CMD%d crc fail (count=%u)\r\n",
++									   cmd_index, s_cmd_crc_fail_cnt);
++					s_cmd_crc_fail_cnt++;
+ 					cmd_rsp_ok = false;
+ 					//return BK_ERR_SDIO_HOST_CMD_RSP_CRC_FAIL;
+ 				}

@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+
+# 比赛投稿文案（本地留用，不公开）
+参赛资料.md

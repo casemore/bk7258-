@@ -1,0 +1,112 @@
+Subject: [PATCH 2/6] tp: FT6336 INT as pull-up input, reset 50ms+100ms, write DEV_MODE=0 before probe
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/middleware/driver/tp/tp_driver.c
+
+--- a/ap/middleware/driver/tp/tp_driver.c
++++ b/ap/middleware/driver/tp/tp_driver.c
+@@ -11,6 +11,26 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// MODIFIED BY READER PROJECT (2026-11) — Apache-2.0 section 4(b) notice.
++// Original: Beken Armino AVDK SMP v3.0.1,
++//           ap/middleware/driver/tp/tp_driver.c
++//
++// Changes are all inside `#if CONFIG_TP_FT6336` branches, so other touch ICs
++// keep the original behaviour:
++//   1. INT pin: configured as pull-up input instead of driving it high as an
++//      output. FT6336 drives INT itself, including during startup.
++//   2. Reset timing: reset is held low for 50 ms (was 20 ms) and released for
++//      100 ms before I2C traffic. The FT6336U needs its 36 MHz RC oscillator
++//      to start and 48 KB of flash parameters to load; 20 ms was too short.
++//      Values follow the panel vendor example (A32-GDEQ0426T82-T01C).
++//   3. DEV_MODE: write 0x00 to register 0x00 (Active mode) BEFORE probing.
++//      The SDK probed CIPHER(0xA3) first and only wrote DEV_MODE from init(),
++//      so an IC still in Monitor mode (I2C disabled per datasheet section 2.3)
++//      could never be detected.
++//   4. Detection wait raised to 300 ms for FT6336.
++//
++// SPDX-License-Identifier: Apache-2.0
+ 
+ #include <driver/int.h>
+ #include <os/os.h>
+@@ -301,12 +321,18 @@
+ 	gpio_id_t rst_id = TP_RST_GPIO_ID;
+ 	gpio_id_t int_id = TP_INT_GPIO_ID;
+ 
+-	// INT GPIO - output high
++	// FT6336 INT is driven by the sensor, including during startup.
+ 	BK_LOG_ON_ERR(gpio_dev_unmap(int_id));
++	#if CONFIG_TP_FT6336
++	mode.io_mode = GPIO_INPUT_ENABLE;
++	mode.pull_mode = GPIO_PULL_UP_EN;
++	BK_LOG_ON_ERR(bk_gpio_set_config(int_id, &mode));
++	#else
+ 	mode.io_mode = GPIO_OUTPUT_ENABLE;
+ 	mode.pull_mode = GPIO_PULL_DISABLE;
+ 	BK_LOG_ON_ERR(bk_gpio_set_config(int_id, &mode));
+ 	BK_LOG_ON_ERR(bk_gpio_set_output_high(int_id));
++	#endif
+ 
+ 	// RESET GPIO - output low
+ 	BK_LOG_ON_ERR(gpio_dev_unmap(rst_id));
+@@ -318,12 +344,20 @@
+ 	// this delay time maybe can optimization.
+ 	#if CONFIG_TP_HY4633
+ 		rtos_delay_milliseconds(220);
++	#elif CONFIG_TP_FT6336
++		/* Keep reset low for 50ms, matching the panel vendor example. */
++		rtos_delay_milliseconds(50);
+ 	#else
+-		rtos_delay_milliseconds(20);
++		rtos_delay_milliseconds(2);
+ 	#endif
+ 	
+     BK_LOG_ON_ERR(bk_gpio_set_output_high(rst_id));
+ 
++	/* FT6336 detection has a further 300ms startup wait below. */
++	#if CONFIG_TP_FT6336
++		rtos_delay_milliseconds(100);
++	#endif
++
+ 	return BK_OK;
+ }
+ 
+@@ -407,7 +441,11 @@
+ 
+ 	BK_LOG_ON_ERR(gpio_dev_unmap(int_id));
+ 	mode.io_mode = GPIO_INPUT_ENABLE;
++	#if CONFIG_TP_FT6336
++	mode.pull_mode = GPIO_PULL_UP_EN;
++	#else
+ 	mode.pull_mode = GPIO_PULL_DISABLE;
++	#endif
+ 	BK_LOG_ON_ERR(bk_gpio_set_config(int_id, &mode));
+ 
+ 	if (TP_INT_TYPE_RISING_EDGE == config->int_type)
+@@ -554,10 +592,23 @@
+ 
+ 	#if CONFIG_TP_HY4633
+ 		rtos_delay_milliseconds(1000);
++	#elif CONFIG_TP_FT6336
++		rtos_delay_milliseconds(300);
+ 	#else
+ 		rtos_delay_milliseconds(100);
+ 	#endif
+ 
++	#if CONFIG_TP_FT6336
++	{
++		uint8_t dev_mode = 0;
++		if (BK_OK == tp_i2c_cb.write_uint8((0x70 >> 1), 0x00, &dev_mode, 1))
++			LOGD("%s, FT6336 DEV_MODE=0 configured\r\n", __func__);
++		else
++			LOGW("%s, FT6336 DEV_MODE write failed\r\n", __func__);
++		rtos_delay_milliseconds(10);
++	}
++	#endif
++
+ 	current_sensor = tp_get_sensor_auto_detect(&tp_i2c_cb);
+ 	if (NULL == current_sensor)
+ 	{

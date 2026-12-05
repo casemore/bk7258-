@@ -1,0 +1,37 @@
+Subject: [PATCH 1/6] fatfs: FF_CODE_PAGE 437 -> 936 (GBK, Chinese file names)
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/components/fatfs/ffconf.h
+
+--- a/ap/components/fatfs/ffconf.h
++++ b/ap/components/fatfs/ffconf.h
+@@ -2,6 +2,20 @@
+ /  FatFs - Configuration file
+ /---------------------------------------------------------------------------*/
+ 
++/*
++ * MODIFIED BY READER PROJECT (2026-11) — Apache-2.0 section 4(b) notice.
++ * Original: Beken Armino AVDK SMP v3.0.1, ap/components/fatfs/ffconf.h
++ * (FatFs R0.13, Copyright (C) 2017 ChaN, all right reserved.)
++ *
++ * Change:
++ *   FF_CODE_PAGE  437 -> 936
++ *   Enables the Simplified Chinese (GBK / DBCS) OEM code page so that Chinese
++ *   file names on the SD card are decoded by FatFs instead of being treated as
++ *   CP437. FF_LFN_UNICODE is left at 0 (OEM code page, not UTF-16).
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
+ #include <common/bk_include.h>
+ #if CONFIG_FREERTOS
+ #include "FreeRTOSConfig.h"
+@@ -80,7 +94,7 @@
+ / Locale and Namespace Configurations
+ /---------------------------------------------------------------------------*/
+ 
+-#define FF_CODE_PAGE	437
++#define FF_CODE_PAGE	936
+ /* This option specifies the OEM code page to be used on the target system.
+ /  Incorrect code page setting can cause a file open failure.
+ /

@@ -1,0 +1,57 @@
+Subject: [PATCH 4/6] sd_card: reset SDIO state machine when CMD12 fails
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/middleware/driver/sd_card/sd_card_driver.c
+
+--- a/ap/middleware/driver/sd_card/sd_card_driver.c
++++ b/ap/middleware/driver/sd_card/sd_card_driver.c
+@@ -11,6 +11,24 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// MODIFIED BY READER PROJECT (2026-11) — Apache-2.0 section 4(b) notice.
++// Original: Beken Armino AVDK SMP v3.0.1,
++//           ap/middleware/driver/sd_card/sd_card_driver.c
++//
++// Changes (all guarded by or compatible with the existing #if structure):
++//   1. sd_card_check_continious_rw(): the return value of
++//      sd_card_cmd_stop_transmission() (CMD12) was discarded. After a CMD12
++//      timeout the SDIO command/data state machine is left dirty, so every
++//      later response is misaligned (observed as a flood of "receive CMDxx crc
++//      fail" plus "sdcard is busy"). Now a failed CMD12 triggers a minimal
++//      bk_sdio_host_reset_sd_state(). Deliberately no long busy-wait here: it
++//      would disrupt an in-flight read stream and turn one timeout into a
++//      multi-second error storm.
++//   2. bk_sdio_host_reset_sd_state() declared extern near the top, since the
++//      function lives in sdio_host_driver.c and is not in a public header.
++//
++// SPDX-License-Identifier: Apache-2.0
+ 
+ #include <os/mem.h>
+ #include <driver/sdio_host.h>
+@@ -23,6 +41,7 @@
+ #include "sys_driver.h"
+ 
+ //TODO:These private API should move to private header file.
++extern void bk_sdio_host_reset_sd_state(void);
+ extern void bk_sdio_clk_gate_config(uint32_t enable);
+ extern void bk_sdio_tx_fifo_clk_gate_config(uint32_t enable);
+ extern void bk_sdio_clock_en(uint32_t enable);
+@@ -1419,8 +1438,14 @@
+ 	SD_CARD_LOGV("s_continious_cnt=%d,s_total_cnt=%d\r\n", s_continious_cnt, s_total_cnt);
+ #endif
+ 	//move out, avoid disable IRQ too much time
+-	if(current_state == SDCARD_RW_STATE_ENDED)
+-		sd_card_cmd_stop_transmission();
++	if(current_state == SDCARD_RW_STATE_ENDED) {
++		if (sd_card_cmd_stop_transmission() != BK_OK) {
++			/* 原始代码忽略 CMD12 返回值。超时后 SDIO 命令/数据状态机是脏的,
++			 * 后续命令的响应会错位(表现为刷屏的 CMDxx crc fail)。
++			 * 这里只做最小复位, 不在这里死等卡(死等会打乱正在进行的读流)。 */
++			bk_sdio_host_reset_sd_state();
++		}
++	}
+ 
+ 	return current_state;
+ }

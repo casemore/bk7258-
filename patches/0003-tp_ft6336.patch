@@ -1,0 +1,56 @@
+Subject: [PATCH 3/6] tp_ft6336: detect() accepts readable LIB_VER, not CIPHER==0x64 only
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/components/bk_peripheral/src/tp/tp_ft6336.c
+
+--- a/ap/components/bk_peripheral/src/tp/tp_ft6336.c
++++ b/ap/components/bk_peripheral/src/tp/tp_ft6336.c
+@@ -11,6 +11,20 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++//
++// MODIFIED BY READER PROJECT (2026-11) — Apache-2.0 section 4(b) notice.
++// Original: Beken Armino AVDK SMP v3.0.1,
++//           ap/components/bk_peripheral/src/tp/tp_ft6336.c
++//
++// Change: detect() no longer requires CIPHER(0xA3) to equal 0x64. That
++//   register reads inconsistently across batches (the SDK expects 0x64, the
++//   panel vendor header says 0x36, and 0xA8 in the same header says 0x11), so
++//   it cannot be the sole criterion. An IC that ACKs at 0x38 and returns a
++//   non-zero LIB_VER(0xA1) is now accepted and handed to init(); a bus that is
++//   completely dead still fails, because every read fails.
++//   See the in-body comment at the detect() fallback.
++//
++// SPDX-License-Identifier: Apache-2.0
+ 
+ #include <driver/int.h>
+ #include <os/mem.h>
+@@ -86,6 +100,27 @@
+ 		return true;
+ 	}
+ 
++	/*
++	 * READER patch (2025-11): CIPHER(0xA3) 在不同批次/型号上读数不一致。
++	 *   - 本 SDK 原判定为 0x64
++	 *   - 板厂例程 A32-GDEQ0426T82-T01C 的 FT6336.h 注释写 0x36
++	 *   - 同一份 vendor 头文件里 0xA8(FT6236ID) 注释写 0x11
++	 * 说明这个寄存器不能作为唯一判据。
++	 *
++	 * 折中：地址 0x38 已 ACK 且 LIB_VER(0xA1) 能读出非 0 值，就认定是
++	 * FocalTech 触摸 IC，交给 init() 去配置；读不出 LIB_VER 才判失败，
++	 * 这样不会把"完全不通的总线"误认成触摸 IC（那种情况读什么都失败）。
++	 */
++	{
++		uint8_t lib_ver = 0;
++		if ((BK_OK == SENSOR_I2C_READ(FT6336_LIB_VER_H_REG, &lib_ver, 1)) && (0 != lib_ver))
++		{
++			LOGW("%s, CIPHER=0X%02X != 0X%02X, but LIB_VER(0xA1)=0X%02X readable, accept\r\n",
++				 __func__, product_id, FT6336_PRODUCT_ID_CODE, lib_ver);
++			return true;
++		}
++	}
++
+ 	return false;
+ }
+ 
