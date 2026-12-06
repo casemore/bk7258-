@@ -963,10 +963,6 @@ int epd_display_image_gray4(const uint8_t *frame16)
         EPD_W21_WriteCMD(0x04);
         EPD_W21_WriteDATAS(source, 3);
     }
-    /* VCOM 必须显式写：load_custom_gray_lut() 只发 0x32，不碰 0x2C。
-     * 详见 epd_display_gray16 里的说明（TextAA 把 VCOM 留在 0x14）。 */
-    EPD_W21_WriteCMD(0x2C);
-    EPD_W21_WriteDATA(0x30);
     memset(lut, 0, sizeof(lut));
     lut[0] = pack_phases(2, 0, 0, 0);
     lut[50] = 6;
@@ -984,8 +980,6 @@ int epd_display_image_gray4(const uint8_t *frame16)
         prepare_custom_gray();
         EPD_W21_WriteCMD(0x04);
         EPD_W21_WriteDATAS(source, 3);
-        EPD_W21_WriteCMD(0x2C);
-        EPD_W21_WriteDATA(0x30);
 
         memset(lut, 0, sizeof(lut));
         lut[0] = pack_phases(1, 2, 0, 0);
@@ -1020,144 +1014,71 @@ int epd_display_image_gray4(const uint8_t *frame16)
     return rc;
 }
 
-/* SSD1677 厂商初始化序列（GDEM0397T81P 的 reset() 逐条移植）。
+/* VSL 擦黑：把屏上每个像素压到同一个黑，给 16 灰度矩阵一个统一的起点。
  *
- * 控制器同为 SSD1677，所以这套序列在本屏（GDEQ0426T82-T01C）上同样适用：
- * 硬复位 + 0x12 软件复位之后，控制器 RAM 和全部寄存器都回到不确定状态，
- * 必须重新装一遍几何/升压/边框配置才能写图。
+ * ── 为什么需要 ────────────────────────────────────────────────────
  *
- * 与 hw_init_common() 的差别只有 0x3C：hw_init_common 用 0x01（跟随
- * VCOM），这里用 0x80（VSS，固定电平）—— 灰度波形期间边框不应该跟着
- * 数据翻转。 */
-static void ssd1677_vendor_init(void)
-{
-    EPD_W21_WriteCMD(0x18);     /* 温度传感器 */
-    EPD_W21_WriteDATA(0x80);
-
-    EPD_W21_WriteCMD(0x0C);     /* 升压电路软启动 */
-    {
-        static const uint8_t booster[5] = {0xAE, 0xC7, 0xC3, 0xC0, 0x80};
-        EPD_W21_WriteDATAS(booster, sizeof(booster));
-    }
-
-    EPD_W21_WriteCMD(0x01);     /* 驱动输出控制 */
-    EPD_W21_WriteDATA((EPD_WIDTH - 1) & 0xFF);
-    EPD_W21_WriteDATA((EPD_WIDTH - 1) >> 8);
-    EPD_W21_WriteDATA(0x02);
-
-    EPD_W21_WriteCMD(0x3C);     /* 边框波形 */
-    EPD_W21_WriteDATA(0x80);
-
-    EPD_W21_WriteCMD(0x11);     /* 数据进入模式 */
-    EPD_W21_WriteDATA(0x03);
-
-    EPD_W21_WriteCMD(0x44);     /* RAM-X 起止 */
-    {
-        const uint8_t ram_x[4] = {0x00, 0x00,
-                                  (uint8_t)((EPD_HEIGHT - 1) & 0xFF),
-                                  (uint8_t)((EPD_HEIGHT - 1) >> 8)};
-        EPD_W21_WriteDATAS(ram_x, sizeof(ram_x));
-    }
-    EPD_W21_WriteCMD(0x45);     /* RAM-Y 起止 */
-    {
-        const uint8_t ram_y[4] = {0x00, 0x00,
-                                  (uint8_t)((EPD_WIDTH - 1) & 0xFF),
-                                  (uint8_t)((EPD_WIDTH - 1) >> 8)};
-        EPD_W21_WriteDATAS(ram_y, sizeof(ram_y));
-    }
-    EPD_W21_WriteCMD(0x4E);     /* RAM-X 计数器 */
-    {
-        const uint8_t zero[2] = {0x00, 0x00};
-        EPD_W21_WriteDATAS(zero, sizeof(zero));
-    }
-    EPD_W21_WriteCMD(0x4F);     /* RAM-Y 计数器 */
-    {
-        const uint8_t zero[2] = {0x00, 0x00};
-        EPD_W21_WriteDATAS(zero, sizeof(zero));
-    }
-}
-
-/* 净驱白清屏：把屏上每个像素（含 TextAA 留下的中间灰）真正驱到白。
+ * 16 灰度矩阵的每一级都靠绝对剂量序列得到灰阶。以最浅的 level 15 为例：
+ *   6 帧 VSL（驱黑）+ 32 帧 VSH1（驱白）+ 40 帧 VSL（驱黑）
+ *   净 = 46 驱黑 − 32 驱白 = 净驱黑 14
+ * 这个序列假设起点是"完全擦白"。参考实现 refresh_16gray 的注释写明：
+ *   "every pixel starts the matrix doses from a fully scrubbed white"
  *
- * ── 为什么不能用 WS_80_127 ────────────────────────────────────────
+ * 以前这个前提天然成立：进图片通路前最后一次刷新是 1bpp 局刷
+ * （EPD_Dis_PartAll 走 OTP 波形），屏上只有纯白和纯黑，6 帧 VSL lead-in
+ * 足够把两者压到同一个黑。
  *
- * WS_80_127 的四行波形完全相同：先 36 帧 VSH1 驱白，再 36 帧 VSL 驱黑，
- * 净驱动电荷 = 0。它靠"来回振荡"打散残影，对已经是纯白的像素有效 —— 这
- * 正是旧固件的前提（进图片通路前屏上是 1bpp）。
+ * UI 改走 TextAA 之后屏上有了真正的中间灰 —— TextAA 的"保持"编码让上一屏
+ * 已是目标状态的像素完全不驱动，墨量取决于历史，各像素不一致。6 帧 VSL
+ * 从"灰"起跑压不到同样的黑，矩阵的浅色区起点偏灰，净剂量算出来一样但
+ * 结果发脏。
  *
- * UI 改走 TextAA 之后屏上有了真正的中间灰，净电荷 0 意味着清屏后灰阶
- * 像素仍然是灰的。16 灰度矩阵从这个"灰"而不是"白"起跑，浅色区就带着
- * 上一页的墨 —— 表现为浅色发脏。
+ * ── 参数 ─────────────────────────────────────────────────────────
  *
- * ── 这张 LUT ─────────────────────────────────────────────────────
- *
- * 只填 row0（清屏时 0x24=0x26=0x00，选行 (0x26<<1)|0x24 = 0）：4 个子相位
- * 全部 VSH1 驱白，10 帧 x 4 = 40 帧纯驱白，净驱白 +40，没有任何 VSL 回程
- * 把墨带回来。row3（0x24=0x26=0xFF）填零驱动以防万一。
- *
- * 帧率用 0x8f，与 16 灰度矩阵一致 —— 清屏和随后的矩阵剂量在同一个时间
- * 基线上，40 帧的时长与矩阵的单次激活相当。
- *
- * VSH1/VSL/VCOM 走 0x04/0x2C，与矩阵剂量同一组值（0x4b/0xa8/0x32/0x30）。 */
-static void textaa_gray_to_white_clear(void)
+ * 40 帧 VSL，取自参考实现 GRAY_ERASE_FRAMES。所有像素都选 row0（两个平面
+ * 都写 0），row0 = pack_phases(2,0,0,0) 即纯 VSL 驱黑，没有任何 VSH1 回程。
+ * 帧率 0x8f 与矩阵一致，擦黑和随后的剂量在同一时间基线上。 */
+static void vsl_erase_to_black(void)
 {
     uint8_t lut[EPD_LUT_REG_BYTES];
-    static const uint8_t source[3] = {0x4B, 0xA8, 0x32};  /* VSH1/VSH2/VSL */
+    static const uint8_t source[3] = {0x41, 0xA8, 0x32};  /* VSH1/VSH2/VSL */
 
     memset(lut, 0, sizeof(lut));
-    lut[0] = pack_phases(1, 1, 1, 1);   /* row0：4 个子相位全 VSH1 驱白 */
-    lut[30] = pack_phases(0, 0, 0, 0);  /* row3：零驱动（清屏不会选到） */
+    lut[0] = pack_phases(2, 0, 0, 0);   /* row0：纯 VSL 驱黑 */
+    lut[30] = pack_phases(0, 0, 0, 0);  /* row3：零驱动（不会被选） */
     lut[40] = pack_phases(0, 0, 0, 0);  /* VCOM 保持 DCVCOM */
-    lut[50] = 10;                       /* 子相位 A：10 帧 */
-    lut[51] = 10;                       /* 子相位 B：10 帧 */
-    lut[52] = 10;                       /* 子相位 C：10 帧 */
-    lut[53] = 10;                       /* 子相位 D：10 帧 */
+    lut[50] = 40;                       /* 子相位 A：40 帧 VSL */
+    lut[51] = 1;                        /* 其余子相位给合法时序值 */
     lut[54] = 0;                        /* RP = 0 -> 这一相只跑一次 */
-    lut[55] = 1;                        /* group1 未用，给一个合法时序值 */
     apply_lut_frame_rate(lut);          /* 0x8f，与矩阵一致 */
 
     prepare_custom_gray();
     EPD_W21_WriteCMD(0x04);
     EPD_W21_WriteDATAS(source, sizeof(source));
-    EPD_W21_WriteCMD(0x2C);
-    EPD_W21_WriteDATA(0x30);            /* 与矩阵剂量同一个 VCOM */
     load_custom_gray_lut(lut);
 
-    /* 两个平面都写 0：选行 (0x26<<1)|0x24 = 0 -> row0 净驱白。 */
+    /* 两个平面都写 0：选行 (0x26<<1)|0x24 = 0 -> row0 纯驱黑。 */
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x24);
     write_repeat(0x00);
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x26);
     write_repeat(0x00);
-    trigger_custom_gray("gray-to-white clear", 0xc7, EPD_GRAY16_MAX_TIMEOUT_MS);
+    trigger_custom_gray("vsl erase to black", 0xc7, EPD_GRAY16_MAX_TIMEOUT_MS);
 }
 
 /* 厂方快速波形清屏：0x24/0x26 都写白，再走 WS_80_127 快刷。
+ * 16 级灰度用它把每个像素重置到完全干净的白。
  *
- * ★ 之前这条路径没有复位，且 WS_80_127 的净驱白为 0，清不掉 TextAA 留下
- * 的中间灰。现在由 textaa_gray_to_white_clear() 先把屏驱到真正的白，这里
- * 只负责用厂方 OTP 快刷做最后一次"振荡清残影"（它对已经是白的像素有效）。
- *
- * 保留完整的硬复位 + 0x12 + 厂商序列：TextAA 留下 0x3C=0xC0 / 0x21=0x00，
- * 沿用它们会按错误的模式解释 0x26。 */
+ * 先跑一次 VSL 擦黑：TextAA 之后屏上有真正的中间灰，矩阵的 6 帧 VSL
+ * lead-in 压不平它们（见 vsl_erase_to_black 的说明）。擦黑 + 厂方快刷白
+ * 之后，每个像素都从同一个干净的白起跑，矩阵的绝对剂量序列才成立。 */
 static void vendor_fast_clear_white(void)
 {
-    Epaper_wait_busy("vendor-clear/pre-reset", EPD_BUSY_TIMEOUT_MS);
-    hardware_reset_pulse();
-    Epaper_wait_busy("vendor-clear/pre-swreset", EPD_BUSY_TIMEOUT_MS);
-    EPD_W21_WriteCMD(0x12);     /* SWRESET */
-    Epaper_wait_busy("vendor-clear/swreset", EPD_BUSY_TIMEOUT_MS);
-    if (s_bus_stuck)
-        return;
-    ssd1677_vendor_init();
-
-    /* 先净驱白：把 TextAA 的中间灰真正驱到白。 */
-    textaa_gray_to_white_clear();
+    vsl_erase_to_black();
     if (s_bus_stuck)
         return;
 
-    /* 再用厂方快刷振荡一次，清掉残留的边界电荷。 */
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x24);
     write_repeat(0xFF);
@@ -1399,23 +1320,6 @@ int epd_display_gray16(const uint8_t *frame16)
             prepare_custom_gray();
             EPD_W21_WriteCMD(0x04);
             EPD_W21_WriteDATAS(source, 3);
-            /* ★ 必须显式写 VCOM。
-             *
-             * load_custom_gray_lut() 只发 0x32 的 105 字节，不碰 0x2C，
-             * 所以每次 pack 的 VCOM 都是"上一次 Write_LUT 留下的值"。
-             * prepare_custom_gray() 里的硬件复位不会把 VCOM 恢复成任何
-             * 可预期的值。
-             *
-             * 以前这是隐式正确的：进 16 灰度之前最后一次刷新是 1bpp 局刷，
-             * 走 OTP 波形，VCOM 停在默认档。UI 改走 TextAA 之后，
-             * Write_LUT(WS_TEXT_AA) 把 VCOM 压到 0x14（WS_80_127 是 0x30、
-             * WS_20_80 是 0x48）。VCOM 偏低时净驱动电荷不足，浅色的
-             * "先驱黑再驱白"白回程压不掉残留墨 —— 浅色发脏。
-             *
-             * 取 0x30：与本函数开头的 vendor_fast_clear_white() 所用的
-             * WS_80_127 一致，矩阵剂量就从同一个 VCOM 起跑。 */
-            EPD_W21_WriteCMD(0x2C);
-            EPD_W21_WriteDATA(0x30);
             load_custom_gray_lut(lut);
             write_gray_precomputed_plane(ram1, true);
             write_gray_precomputed_plane(ram2, false);
