@@ -1023,21 +1023,33 @@ int epd_display_image_gray4(const uint8_t *frame16)
 /* 厂方快速波形清屏：0x24/0x26 都写白，再走 WS_80_127 快刷。
  * 16 级灰度用它把每个像素重置到完全干净的白。
  *
- * ★ 必须先硬复位并恢复温度/边框寄存器。
+ * ★ 必须先复位并恢复温度/边框寄存器。
  *
  * 这个函数以前没有复位，因为它总是跟在 EPD_Dis_PartAll() 之后 —— 后者
  * 自带硬件复位 + 0x18=0x80 + 0x3C=0x80，寄存器本来就是干净的。UI 改走
  * TextAA 之后这个前提没了：textaa_display_locked() 留下的是 0x3C=0xC0
  * （border hold at VCOM）和 0x21=0x00（两个平面都参与），清屏沿用它们
- * 就会按错误的模式解释 0x26，表现为白场不干净、浅色发脏。
+ * 就会按错误的模式解释 0x26。
  *
- * 参考实现 Ssd1677Driver::refresh_vendor_fast() 第一行就是 reset()，
- * 正是这个原因。这里只做最小必要：硬复位 + 恢复 0x18/0x3C，与
- * prepare_custom_gray() 的前置一致，不引入别的屏的初始化序列。 */
+ * ★ 还要 0x12 软件复位，不能只做硬复位脉冲。
+ *
+ * TextAA 靠"保持"编码让上一屏已是目标状态的像素完全不驱动，面板上的
+ * 电荷会累积。WS_80_127 是单色快刷波形，只把像素驱动到全白或全黑；对
+ * TextAA 留下的中间灰清除能力不足。旧固件屏上是 1bpp，本来就没有中间
+ * 灰，所以不需要这一步。参考实现 Ssd1677Driver::reset() 是
+ * 硬复位 + 0x12，正是这个原因。
+ *
+ * 这里只取最小必要部分：硬复位 + 0x12 + 恢复 0x18/0x3C，不引入参考实现
+ * 那套 GDEM0397T81P 的初始化序列（那是另一块屏）。 */
 static void vendor_fast_clear_white(void)
 {
     Epaper_wait_busy("vendor-clear/pre-reset", EPD_BUSY_TIMEOUT_MS);
     hardware_reset_pulse();
+    Epaper_wait_busy("vendor-clear/pre-swreset", EPD_BUSY_TIMEOUT_MS);
+    EPD_W21_WriteCMD(0x12);     /* SWRESET */
+    Epaper_wait_busy("vendor-clear/swreset", EPD_BUSY_TIMEOUT_MS);
+    if (s_bus_stuck)
+        return;
     EPD_W21_WriteCMD(0x18);
     EPD_W21_WriteDATA(0x80);
     EPD_W21_WriteCMD(0x3C);
