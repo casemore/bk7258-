@@ -43,8 +43,8 @@ typedef enum {
     READER_IPC_DOUBLE,
     READER_IPC_STATE,
     READER_IPC_DIR,
-    READER_IPC_TEXTAA_ON,
-    READER_IPC_TEXTAA_OFF,
+    READER_IPC_AA_ON,
+    READER_IPC_AA_OFF,
     READER_IPC_COUNT,
 } reader_ipc_cmd_t;
 
@@ -56,10 +56,10 @@ static volatile unsigned s_tail;
 static beken_semaphore_t s_wakeup;
 static beken_thread_t s_task;
 
-/* TextAA 开关（app.cpp 里的 C 接口）。分配 13 个平面（624 KB PSRAM），
- * 放在这个 8 KB 栈的任务里做，不能在 IPC 回调线程里做。 */
-int reader_app_text_aa(void);
-int reader_app_set_text_aa(int enabled);
+/* 「灰度抗锯齿」开关（app.cpp 里的 C 接口）。开启时分配 TextAA 的 13 个平面
+ * （624 KB）+ UI 灰阶层（96 KB），放在这个 8 KB 栈的任务里做，不能在 IPC
+ * 回调线程里做。 */
+int reader_app_set_aa(int enabled);
 
 static void reader_ipc_execute(reader_ipc_cmd_t cmd)
 {
@@ -71,16 +71,16 @@ static void reader_ipc_execute(reader_ipc_cmd_t cmd)
     case READER_IPC_DOUBLE: reader_ui_inject(READER_UI_DOUBLE); break;
     case READER_IPC_STATE:  reader_ui_dump_state(); break;
     case READER_IPC_DIR:    reader_ui_rescan(); break;
-    case READER_IPC_TEXTAA_ON:
-        if (reader_app_set_text_aa(1) == 0) {
-            BK_LOGI(TAG, "textaa on\r\n");
+    case READER_IPC_AA_ON:
+        if (reader_app_set_aa(1) == 0) {
+            BK_LOGI(TAG, "aa on\r\n");
         } else {
-            BK_LOGE(TAG, "textaa on failed (allocation?)\r\n");
+            BK_LOGE(TAG, "aa on failed (allocation?)\r\n");
         }
         break;
-    case READER_IPC_TEXTAA_OFF:
-        reader_app_set_text_aa(0);
-        BK_LOGI(TAG, "textaa off\r\n");
+    case READER_IPC_AA_OFF:
+        reader_app_set_aa(0);
+        BK_LOGI(TAG, "aa off\r\n");
         break;
     default: break;
     }
@@ -147,10 +147,10 @@ static uint32_t reader_ipc_rx_cb(uint8_t *data, uint32_t size, void *param,
         reader_ipc_post(READER_IPC_STATE);
     } else if (strcmp(cmd, "dir") == 0) {
         reader_ipc_post(READER_IPC_DIR);
-    } else if (strcmp(cmd, "textaa_on") == 0) {
-        reader_ipc_post(READER_IPC_TEXTAA_ON);
-    } else if (strcmp(cmd, "textaa_off") == 0) {
-        reader_ipc_post(READER_IPC_TEXTAA_OFF);
+    } else if (strcmp(cmd, "aa_on") == 0) {
+        reader_ipc_post(READER_IPC_AA_ON);
+    } else if (strcmp(cmd, "aa_off") == 0) {
+        reader_ipc_post(READER_IPC_AA_OFF);
     } else {
         BK_LOGW(TAG, "unknown cmd: %s\r\n", cmd);
         return BK_FAIL;

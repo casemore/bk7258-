@@ -66,39 +66,35 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode);
 typedef void (*epd_partial_busy_hook_t)(void);
 void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
 
-/* ── 灰度（4 / 16 级）────────────────────────────────────────────
+/* ── 图片灰度（4 / 16 级）──────────────────────────────────────
  *
  * SSD1677 自定义波形实现：
- *   - 4 级：先按 LUT 把窗口擦白，再用 1/2/4 帧剂量重建四级灰，
- *     一帧驱动完成（不是 OTP 灰度）。帧缓冲 2bpp，4 像素/字节，
- *     MSB 在前，0=黑 3=白，逻辑竖屏 480x800。
- *   - 16 级：校准矩阵波形，每次激活驱动最多 3 个灰阶，整图需要
- *     多次激活，很慢；用于 24-bit BMP 照片。
- *   - gray shadow（96000 字节 PSRAM）记录屏上当前灰度，供局刷
- *     求脏矩形；首次灰度刷新/失败后失效。
+ *   - 4 级：校准矩阵波形，先整屏擦白，再按灰度桶逐个重建；用于 24-bit
+ *     BMP / JPEG 照片。frame16 每像素 1 字节，0=黑 15=白。
+ *   - 16 级：最多 3 个灰阶共享一次激活，整图需要多次激活，很慢。
  *
  * 这些调用会把控制器的 1bpp 基线弄乱，之后第一次单色局刷会自动
- * 升级成 FAST 重建基线（驱动内部处理）。
- * 返回 0 成功，-1 失败。 */
-int epd_display_gray4(const uint8_t *frame2bpp);
-int epd_display_gray4_partial(const uint8_t *frame2bpp);
+ * 升级成 FAST 重建基线（驱动内部处理）。返回 0 成功，-1 失败。 */
 int epd_display_image_gray4(const uint8_t *frame16);
 int epd_display_gray16(const uint8_t *frame16);
 
-/* ── TextAA（阅读页文字抗锯齿，可选）──────────────────────────────
+/* ── TextAA（唯一的文字抗锯齿路径：阅读页 + UI）────────────────
  *
- * 与上面的 4 级灰度是两条独立路线：4 级每像素都驱动到目标灰阶（80 帧）；
- * TextAA 只有 3 个可见灰阶（黑/一个灰/白），靠"保持"编码跳过未变化的
- * 像素，4 帧波形 + 逐像素电荷跟踪防残影。
+ * 只有 3 个可见灰阶（黑/一个灰/白），靠"保持"编码跳过未变化的像素，
+ * 4 帧波形 + 逐像素电荷跟踪防残影。
  *
  * 4 级输入会收敛成 3 级：两个中间灰（1 和 2）合并成那一个灰阶。
+ * fontconv --render gray3 生成的字库原生就是 3 级，质量最好。
  *
  * 需先 epd_textaa_enable(true) 分配 13 个平面（480x800 约 624 KB PSRAM）。 */
 int epd_textaa_enable(bool enabled);
+
+/* 阅读页：frame2bpp 为 480x800 2bpp（4 像素/字节，MSB 在前，0=黑 3=白）。 */
 int epd_display_textaa(const uint8_t *frame2bpp);
 
-/* 释放 gray shadow（PSRAM 回收钩子/字体切换前调用）。 */
-void epd_release_gray_shadow(void);
+/* UI：frame1bpp 为 1bpp 图形层（1=白 0=黑），gray2bpp 为 2bpp 文字灰阶层
+ * （未画到的像素是 3=白）。灰阶层有内容的像素以灰阶层为准，图形保持纯黑白。 */
+int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp);
 
 /* 整屏填充：value 非 0 = 白，0 = 黑。内部走例程 EPD_WhiteScreen_*。 */
 int epd_clear(uint8_t value);

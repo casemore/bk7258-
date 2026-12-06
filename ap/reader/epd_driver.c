@@ -60,12 +60,7 @@
  * 每帧电荷变少，所以下面所有剂量（擦除/重建帧数）都是配套的，不能
  * 单独改帧率。灰度偏浅或擦除残留时先把帧数调大，不要盲目回退。 */
 #define EPD_GRAY_FRAME_RATE_CODE    (0x8f)
-#define EPD_GRAY_ERASE_FRAMES       (40)
-#define EPD_GRAY_DOSE_FRAMES_0      (5)
-#define EPD_GRAY_DOSE_FRAMES_1      (12)
-#define EPD_GRAY_DOSE_FRAMES_2      (23)
 /* 16 级灰度一次激活可能跑 40+ 帧，超时给足。 */
-#define EPD_GRAY_BUSY_TIMEOUT_MS    (15000)
 #define EPD_GRAY16_MAX_TIMEOUT_MS   (15000)
 
 /* ================= 例程 LUT 表（112 字节，原样复制） ================= */
@@ -179,6 +174,8 @@ static reader_mutex_t s_lock = NULL;
 static epd_partial_busy_hook_t s_partial_busy_hook = NULL;
 
 static void busy_probe(void);
+/* 定义在 TextAA 段；图片通路在它前面就要用。 */
+static void leave_textaa(bool need_old_plane);
 
 /* ===============================================================
  * 底层：例程 SPI_Write / EPD_W21_WriteCMD / WriteDATA / ReadDATA
@@ -835,9 +832,6 @@ static void epd_frame_to_ram(const uint8_t *frame, uint8_t *ram)
  * 灰度的 RAM1/RAM2 平面与单色帧一样是控制器顺序：
  *   RAM-X = 逻辑 y（100 字节/行），RAM-Y = 逻辑 x。
  * =============================================================== */
-
-static uint8_t *s_gray_shadow = NULL;
-static bool s_gray_shadow_valid = false;
 /* 单色局刷基线：0x24/0x26 必须都是同一幅单色图。灰度刷新会破坏它，
  * 之后第一次 PARTIAL 自动升级成 FAST（见 epd_display）。 */
 static bool s_mono_baseline_valid = false;
@@ -852,24 +846,6 @@ static void apply_lut_frame_rate(uint8_t lut[EPD_LUT_REG_BYTES])
     int i;
     for (i = 100; i < EPD_LUT_REG_BYTES; i++)
         lut[i] = EPD_GRAY_FRAME_RATE_CODE;
-}
-
-/* 一次激活完成“擦白 + 1/2/4 帧剂量重建”的 4 级灰度 LUT。 */
-static void make_gray_combined_lut(uint8_t lut[EPD_LUT_REG_BYTES])
-{
-    memset(lut, 0, EPD_LUT_REG_BYTES);
-    /* 相位 0 的 A 子相位把每组都擦白，B/C/D 分别重建 1/2/4 帧剂量。 */
-    lut[0] = pack_phases(2, 1, 1, 1);   /* 擦除 + 1+2+1 = 黑 */
-    lut[10] = pack_phases(2, 1, 0, 0);  /* 擦除 + 1 = 浅灰 */
-    lut[20] = pack_phases(2, 0, 1, 0);  /* 擦除 + 2 = 深灰 */
-    lut[30] = pack_phases(2, 0, 0, 0);  /* 擦除后保持 = 白 */
-    lut[40] = pack_phases(0, 0, 0, 0);  /* DCVCOM */
-    lut[50] = EPD_GRAY_ERASE_FRAMES;
-    lut[51] = EPD_GRAY_DOSE_FRAMES_0;
-    lut[52] = EPD_GRAY_DOSE_FRAMES_1;
-    lut[53] = EPD_GRAY_DOSE_FRAMES_2;
-    lut[54] = 0;                        /* phase 0 repeat count：0 = 跑一次 */
-    apply_lut_frame_rate(lut);
 }
 
 static void hardware_reset_pulse(void)
@@ -950,298 +926,6 @@ static void trigger_custom_gray(const char *step, uint8_t option,
     Epaper_wait_busy(step, timeout_ms);
 }
 
-static int ensure_gray_shadow(void)
-{
-    if (s_gray_shadow != NULL)
-        return 0;
-    s_gray_shadow = (uint8_t *)pal_psram_malloc(EPD_GRAY_BYTES);
-    if (s_gray_shadow == NULL) {
-        PAL_LOGE(TAG, "cannot allocate %u-byte gray shadow", (unsigned)EPD_GRAY_BYTES);
-        return -1;
-    }
-    s_gray_shadow_valid = false;
-    PAL_LOGI(TAG, "gray shadow allocated: %u bytes", (unsigned)EPD_GRAY_BYTES);
-    return 0;
-}
-
-void epd_release_gray_shadow(void)
-{
-    if (s_gray_shadow != NULL) {
-        pal_psram_free(s_gray_shadow);
-        s_gray_shadow = NULL;
-        PAL_LOGI(TAG, "released gray shadow to reclaim PSRAM");
-    }
-    s_gray_shadow_valid = false;
-}
-
-/* 整屏 2bpp -> RAM1(MSB)/RAM2(LSB)。按 4x8 块直接写字节：
- * waveform_gray = 3 - source_gray 且控制器平面取反，两个效果抵消，
- * 最终平面位就等于源灰度的 MSB/LSB。 */
-static void build_gray_combined_planes(const uint8_t *frame2bpp,
-                                       uint8_t *ram1, uint8_t *ram2)
-{
-    const int src_row_bytes = EPD_WIDTH / 4;
-    const int vendor_row_bytes = EPD_HEIGHT / 8;
-    int byte_x, y_block;
-
-    for (byte_x = 0; byte_x < src_row_bytes; byte_x++) {
-        for (y_block = 0; y_block < vendor_row_bytes; y_block++) {
-            uint8_t plane1[4] = {0, 0, 0, 0};
-            uint8_t plane2[4] = {0, 0, 0, 0};
-            int dy, lane;
-
-            for (dy = 0; dy < 8; dy++) {
-                const uint8_t packed = frame2bpp[
-                    (size_t)(y_block * 8 + dy) * src_row_bytes + byte_x];
-                const uint8_t output_bit = (uint8_t)(0x80 >> dy);
-                for (lane = 0; lane < 4; lane++) {
-                    const uint8_t gray =
-                        (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
-                    if ((gray & 0x02) != 0)
-                        plane1[lane] |= output_bit;
-                    if ((gray & 0x01) != 0)
-                        plane2[lane] |= output_bit;
-                }
-            }
-            for (lane = 0; lane < 4; lane++) {
-                const size_t output =
-                    (size_t)(byte_x * 4 + lane) * vendor_row_bytes + y_block;
-                ram1[output] = plane1[lane];
-                ram2[output] = plane2[lane];
-            }
-        }
-    }
-}
-
-/* 整屏一次激活的 4 级灰度（调用方已持锁）。 */
-static int gray4_combined_locked(const uint8_t *frame2bpp)
-{
-    uint8_t *planes;
-    uint8_t *ram1;
-    uint8_t *ram2;
-    uint8_t lut[EPD_LUT_REG_BYTES];
-
-    planes = (uint8_t *)pal_psram_malloc(2 * EPD_ARRAY);
-    if (planes == NULL) {
-        PAL_LOGE(TAG, "cannot allocate 4-gray planes (%u bytes)",
-                 (unsigned)(2 * EPD_ARRAY));
-        return -1;
-    }
-    ram1 = planes;
-    ram2 = planes + EPD_ARRAY;
-    build_gray_combined_planes(frame2bpp, ram1, ram2);
-
-    /* 激活后任何失败都会留下不确定的光学状态。 */
-    s_gray_shadow_valid = false;
-    s_mono_baseline_valid = false;
-
-    prepare_custom_gray();
-    make_gray_combined_lut(lut);
-    load_custom_gray_lut(lut);
-    write_gray_precomputed_plane(ram1, true);
-    write_gray_precomputed_plane(ram2, false);
-    trigger_custom_gray("gray4 combined", 0xc7, EPD_BUSY_TIMEOUT_MS);
-    pal_psram_free(planes);
-
-    if (s_bus_stuck)
-        return -1;
-    if (ensure_gray_shadow() != 0)
-        return -1;
-    memcpy(s_gray_shadow, frame2bpp, EPD_GRAY_BYTES);
-    s_gray_shadow_valid = true;
-    PAL_LOGI(TAG, "gray4 combined refresh done");
-    return 0;
-}
-
-/* 只发送矩形区域的 RAM1/RAM2 数据（窗口模式下用）。 */
-static int write_gray_region_planes(const uint8_t *frame2bpp,
-                                    int rx, int ry, int rw, int rh)
-{
-    const int src_row_bytes = EPD_WIDTH / 4;
-    const size_t bytes_per_column = (size_t)rh / 8;
-    const size_t plane_size = (size_t)rw * bytes_per_column;
-    uint8_t *planes;
-    uint8_t *ram1;
-    uint8_t *ram2;
-    size_t out = 0;
-    int x, plane;
-
-    planes = (uint8_t *)pal_psram_malloc(2 * plane_size);
-    if (planes == NULL) {
-        PAL_LOGE(TAG, "cannot allocate gray window planes (%u bytes)",
-                 (unsigned)(2 * plane_size));
-        return -1;
-    }
-    ram1 = planes;
-    ram2 = planes + plane_size;
-
-    for (x = rx; x < rx + rw; x++) {
-        const uint8_t shift = (uint8_t)(6 - 2 * (x % 4));
-        int y;
-        for (y = ry; y < ry + rh; y += 8) {
-            uint8_t value1 = 0;
-            uint8_t value2 = 0;
-            int bit;
-            for (bit = 0; bit < 8; bit++) {
-                const size_t source =
-                    (size_t)(y + bit) * src_row_bytes + (size_t)(x / 4);
-                const uint8_t gray =
-                    (uint8_t)((frame2bpp[source] >> shift) & 0x03);
-                const uint8_t mask = (uint8_t)(0x80 >> bit);
-                if ((gray & 0x02) != 0)
-                    value1 |= mask;
-                if ((gray & 0x01) != 0)
-                    value2 |= mask;
-            }
-            ram1[out] = value1;
-            ram2[out] = value2;
-            ++out;
-        }
-    }
-
-    for (plane = 0; plane < 2 && !s_bus_stuck; plane++) {
-        /* 每次平面写入都要重设窗口，地址计数器从窗口原点开始。 */
-        write_controller_window(ry, ry + rh - 1, rx, rx + rw - 1);
-        EPD_W21_WriteCMD(plane == 0 ? 0x24 : 0x26);
-        /* 同 write_gray_precomputed_plane：PSRAM -> 内部 SRAM 中转。 */
-        memcpy(s_ram, plane == 0 ? ram1 : ram2, plane_size);
-        EPD_W21_WriteDATAS(s_ram, (uint32_t)plane_size);
-    }
-    pal_psram_free(planes);
-    return s_bus_stuck ? -1 : 0;
-}
-
-/* 脏矩形 + 窗口波形（调用方已持锁）。 */
-static int gray4_partial_locked(const uint8_t *frame2bpp)
-{
-    const int row_bytes = EPD_WIDTH / 4;
-    int x0 = EPD_WIDTH;
-    int y0 = EPD_HEIGHT;
-    int x1 = -1;
-    int y1 = -1;
-    int y;
-    uint8_t lut[EPD_LUT_REG_BYTES];
-
-    if (ensure_gray_shadow() != 0)
-        return -1;
-    if (!s_gray_shadow_valid) {
-        PAL_LOGI(TAG, "no gray baseline; using combined full-screen refresh");
-        return gray4_combined_locked(frame2bpp);
-    }
-
-    for (y = 0; y < EPD_HEIGHT; y++) {
-        const size_t row = (size_t)y * row_bytes;
-        int byte_x;
-        for (byte_x = 0; byte_x < row_bytes; byte_x++) {
-            const uint8_t changed =
-                (uint8_t)(frame2bpp[row + byte_x] ^ s_gray_shadow[row + byte_x]);
-            int first_lane = 0;
-            int last_lane = 3;
-            int px0, px1;
-
-            if (changed == 0)
-                continue;
-            while (first_lane < 4 &&
-                   (changed & (0x03 << (6 - 2 * first_lane))) == 0)
-                ++first_lane;
-            while (last_lane >= 0 &&
-                   (changed & (0x03 << (6 - 2 * last_lane))) == 0)
-                --last_lane;
-            px0 = byte_x * 4 + first_lane;
-            px1 = byte_x * 4 + last_lane;
-            if (px0 < x0) x0 = px0;
-            if (px1 > x1) x1 = px1;
-            if (y < y0) y0 = y;
-            if (y > y1) y1 = y;
-        }
-    }
-
-    if (x1 < x0) {
-        PAL_LOGD(TAG, "4-gray partial skipped: frame unchanged");
-        return 0;
-    }
-
-    {
-        const int64_t dirty_area = (int64_t)(x1 - x0 + 1) * (y1 - y0 + 1);
-        const int64_t panel_area = (int64_t)EPD_WIDTH * EPD_HEIGHT;
-        if (dirty_area * 100 >= panel_area * 50) {
-            PAL_LOGI(TAG, "large gray change; using combined refresh");
-            return gray4_combined_locked(frame2bpp);
-        }
-    }
-
-    {
-        int ry0 = (y0 / 8) * 8;
-        int ry1 = ((y1 + 1 + 7) / 8) * 8;
-        int rw = x1 - x0 + 1;
-        int rh;
-
-        if (ry1 > EPD_HEIGHT) ry1 = EPD_HEIGHT;
-        rh = ry1 - ry0;
-
-        s_gray_shadow_valid = false;
-        s_mono_baseline_valid = false;
-
-        /* 只做硬复位（不 SWRESET），保留控制器基线 RAM。 */
-        Epaper_wait_busy("gray window pre-reset", EPD_BUSY_TIMEOUT_MS);
-        hardware_reset_pulse();
-        EPD_W21_WriteCMD(0x18);
-        EPD_W21_WriteDATA(0x80);
-        EPD_W21_WriteCMD(0x3C);
-        EPD_W21_WriteDATA(0x80);
-        write_controller_window(ry0, ry0 + rh - 1, x0, x0 + rw - 1);
-
-        make_gray_combined_lut(lut);
-        load_custom_gray_lut(lut);
-        if (write_gray_region_planes(frame2bpp, x0, ry0, rw, rh) != 0)
-            return -1;
-        /* 0xcf = 0xc7 + MODE_SELECT：波形限制在 RAM 窗口内。 */
-        trigger_custom_gray("gray4 window", 0xcf, EPD_BUSY_TIMEOUT_MS);
-        if (s_bus_stuck)
-            return -1;
-
-        for (y = ry0; y < ry0 + rh; y++) {
-            int x;
-            for (x = x0; x < x0 + rw; x++) {
-                const size_t off = (size_t)y * row_bytes + (size_t)(x / 4);
-                const uint8_t shift = (uint8_t)(6 - 2 * (x % 4));
-                const uint8_t mask = (uint8_t)(0x03 << shift);
-                s_gray_shadow[off] = (uint8_t)(
-                    (s_gray_shadow[off] & ~mask) | (frame2bpp[off] & mask));
-            }
-        }
-        s_gray_shadow_valid = true;
-        PAL_LOGI(TAG, "gray4 window x=%d y=%d w=%d h=%d", x0, ry0, rw, rh);
-        return 0;
-    }
-}
-
-int epd_display_gray4(const uint8_t *frame2bpp)
-{
-    int result;
-
-    if (!s_ready || s_bus_stuck || frame2bpp == NULL)
-        return -1;
-    if (!lock())
-        return -1;
-    result = gray4_combined_locked(frame2bpp);
-    unlock();
-    return result;
-}
-
-int epd_display_gray4_partial(const uint8_t *frame2bpp)
-{
-    int result;
-
-    if (!s_ready || s_bus_stuck || frame2bpp == NULL)
-        return -1;
-    if (!lock())
-        return -1;
-    result = gray4_partial_locked(frame2bpp);
-    unlock();
-    return result;
-}
-
 /* 校准矩阵的 4 级图像刷新：先整屏擦白，再按灰度桶逐个重建。
  * frame16: 0=黑 .. 15=白。 */
 int epd_display_image_gray4(const uint8_t *frame16)
@@ -1269,7 +953,8 @@ int epd_display_image_gray4(const uint8_t *frame16)
     }
 
     s_mono_baseline_valid = false;
-    s_gray_shadow_valid = false;
+    /* 图片通路把 0x26 改成了灰度平面的一部分：TextAA 记的屏上状态过期。 */
+    leave_textaa(false);
 
     /* 公共整屏擦除：每个像素先过 6 帧 VSL，再重建校准灰度。 */
     prepare_custom_gray();
@@ -1436,7 +1121,7 @@ int epd_display_gray16(const uint8_t *frame16)
     /* 矩阵剂量前先走厂方快速波形清屏。 */
     vendor_fast_clear_white();
     s_mono_baseline_valid = false;
-    s_gray_shadow_valid = false;
+    leave_textaa(false);
     if (s_bus_stuck) {
         pal_psram_free(planes);
         unlock();
@@ -1594,13 +1279,10 @@ int epd_display_gray16(const uint8_t *frame16)
 }
 
 /* ===============================================================
- * TextAA（阅读页文字抗锯齿，可选）
+ * TextAA（文字抗锯齿：阅读页 + UI）
  *
- * 与上面的 4 级灰度是两条独立路线，默认关闭，原路径一行未改。
- *
- * 4 级灰度（gray4_combined）：每像素都驱动到目标灰阶，80 帧自包含。
- * TextAA：只有 3 个可见灰阶（黑/一个灰/白），靠"保持"编码跳过未变化
- *         的像素，4 帧波形 + 逐像素电荷跟踪防残影。
+ * 唯一的文字抗锯齿路径。3 个可见灰阶（黑/一个灰/白），靠"保持"编码
+ * 跳过未变化的像素，4 帧波形 + 逐像素电荷跟踪防残影。
  *
  * 激活序列照 Free-Ink Ssd1677Driver::displayGray 的 _textAa 分支：
  *   powerOn -> 写 high 到 0x24、low 到 0x26 -> 载入文字 LUT
@@ -1608,14 +1290,14 @@ int epd_display_gray16(const uint8_t *frame16)
  *
  * LUT 是 Free-Ink 从 OEM 固件 26110201 逆向的 kX4ProTextSsd1677。
  * 行含义按波形内容确定（test_text_aa.cpp 用剂量验证）：
- *   row0 = 白（VSH1 为主，剂量 -17）
- *   row1 = 保持（几乎不驱动，剂量 +2；驱动里静音这一行）
- *   row2 = 灰（VSL/VSH1 抵消，剂量 +2）
- *   row3 = 黑（VSL 为主，剂量 +24）
+ *   row0 = 黑（VSL 为主）
+ *   row1 = 保持（几乎不驱动）
+ *   row2 = 灰（VSL/VSH1 抵消）
+ *   row3 = 白（VSH1 为主）
  * =============================================================== */
 
 /* 文字 AA 专用 LUT（Free-Ink X4ProTextAaLuts.h kX4ProTextSsd1677，110 字节）。
- * 帧率 0x33，比 4 级灰度的 0x8f 慢——文字波形不赶时间。 */
+ * 帧率 0x33，比图片灰度的 0x8f 慢——文字波形不赶时间。 */
 static const uint8_t WS_TEXT_AA[EPD_LUT_BYTES] = {
     /* row0 白 */
     0x15, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1647,74 +1329,55 @@ static const uint8_t WS_TEXT_AA[EPD_LUT_BYTES] = {
 
 static textaa_t s_textaa;
 static bool s_textaa_ready = false;
+/* TextAA 刷完之后，控制器 0x26 里是 low 平面（灰/保持编码），不是"屏上真实
+ * 图像"。下一个靠 0x26 做差分的波形（局刷）必须先把它重建回来。 */
+static bool s_textaa_restore_owed = false;
 
-/* 2bpp 绝对灰度 -> TextAA 的两个输入：B/W 基线 + 灰掩码。
+/* 离开 TextAA：任何非 TextAA 波形刷屏后，textaa 记下的 ink[]/charge[] 就
+ * 过期了，必须在下次 TextAA 刷新前作废（否则它会按过期的"上一屏"决定
+ * 哪些像素可以保持不驱动 —— 直接表现为残影）。
  *
- * ★ 渲染层（ui_renderer.cpp 的 quantize_textaa_coverage）已经按 TextAA
- *   的 3 级把 coverage 量化过：0→白、1,2→灰、3→黑。这里只需要把
- *   "非黑即基线白"和"是那个灰"两件事分出来，不再做二次取舍。
+ * need_old_plane=true 时还要先把 ink 写回 0x26（照 Free-Ink 的
+ * restoreTextAaBaseline）：ink 是"墨"（= ~上一屏的 high），0x26 要的是
+ * "图"，所以取反。FULL/FAST/图片通路自己重写两个平面，不需要这一步。
  *
- *   4 级模式下（TextAA 关）本函数不会被调用 —— present_gray 只在
- *   reader_text_aa() 为真时走 epd_display_textaa()。 */
-static void build_textaa_inputs(const uint8_t *frame2bpp, uint8_t *bw, uint8_t *mask)
+ * 调用方必须已持锁。 */
+static void leave_textaa(bool need_old_plane)
 {
-    const int src_row_bytes = EPD_WIDTH / 4;
-    const int vendor_row_bytes = EPD_HEIGHT / 8;
-    int byte_x, y_block;
+    const bool owed = s_textaa_restore_owed;
+    s_textaa_restore_owed = false;
 
-    memset(bw, 0, EPD_ARRAY);
-    memset(mask, 0, EPD_ARRAY);
+    if (owed && need_old_plane && s_textaa_ready) {
+        const uint8_t *ink = textaa_ink(&s_textaa);
 
-    for (byte_x = 0; byte_x < src_row_bytes; byte_x++) {
-        for (y_block = 0; y_block < vendor_row_bytes; y_block++) {
-            uint8_t white_bits[4] = {0, 0, 0, 0};
-            uint8_t gray_bits[4] = {0, 0, 0, 0};
-            int dy, lane;
-
-            for (dy = 0; dy < 8; dy++) {
-                const uint8_t packed = frame2bpp[
-                    (size_t)(y_block * 8 + dy) * src_row_bytes + byte_x];
-                const uint8_t output_bit = (uint8_t)(0x80u >> dy);
-                for (lane = 0; lane < 4; lane++) {
-                    const uint8_t gray =
-                        (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
-                    if (gray != 0)                      /* 非黑 = 基线白 */
-                        white_bits[lane] |= output_bit;
-                    if (gray == 1 || gray == 2)         /* 两个中间灰 = 那个灰 */
-                        gray_bits[lane] |= output_bit;
-                }
-            }
-            for (lane = 0; lane < 4; lane++) {
-                const size_t output =
-                    (size_t)(byte_x * 4 + lane) * vendor_row_bytes + y_block;
-                bw[output] = white_bits[lane];
-                mask[output] = gray_bits[lane];
-            }
+        write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
+        EPD_W21_WriteCMD(0x26);
+        /* ink 在 PSRAM，SPI DMA 能否直读 PSRAM 没验证过：按 1024 字节
+         * 分块取反进内部 SRAM 的 s_fill，走和单色整帧相同的已验证路径。 */
+        for (uint32_t off = 0; off < EPD_ARRAY; off += sizeof(s_fill)) {
+            const uint32_t n = (EPD_ARRAY - off < sizeof(s_fill))
+                                   ? (EPD_ARRAY - off)
+                                   : (uint32_t)sizeof(s_fill);
+            for (uint32_t i = 0; i < n; ++i)
+                s_fill[i] = (uint8_t)~ink[off + i];
+            EPD_W21_WriteDATAS(s_fill, n);
         }
+        PAL_LOGI(TAG, "text aa baseline restored to 0x26");
     }
+
+    if (s_textaa_ready)
+        textaa_invalidate(&s_textaa);
 }
 
-/* 一次性上屏（调用方已持锁）。 */
-static int textaa_display_locked(const uint8_t *frame2bpp)
+/* 一次性上屏（调用方已持锁）。bw/mask 已是控制器 RAM 顺序的两个输入。 */
+static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
 {
-    uint8_t *bw;
-    uint8_t *mask;
     int rc = 0;
 
     if (!s_textaa_ready) {
         PAL_LOGE(TAG, "text aa not allocated");
         return -1;
     }
-
-    bw = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-    mask = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-    if (bw == NULL || mask == NULL) {
-        PAL_LOGE(TAG, "cannot allocate text aa inputs");
-        if (bw) pal_psram_free(bw);
-        if (mask) pal_psram_free(mask);
-        return -1;
-    }
-    build_textaa_inputs(frame2bpp, bw, mask);
 
     /* 灰掩码喂进 low/high 两个平面（stage 期望整幅、y 连续）。
      *
@@ -1730,12 +1393,9 @@ static int textaa_display_locked(const uint8_t *frame2bpp)
                  (unsigned)s_textaa.rows[0], (unsigned)s_textaa.rows[1],
                  (int)s_textaa.failed);
         textaa_invalidate(&s_textaa);
-        pal_psram_free(bw);
-        pal_psram_free(mask);
         return -1;
     }
 
-    s_gray_shadow_valid = false;
     s_mono_baseline_valid = false;
 
     /* 上电：前一次激活（FAST 的 0xC7）已下电。 */
@@ -1745,8 +1405,6 @@ static int textaa_display_locked(const uint8_t *frame2bpp)
     Epaper_wait_busy("textaa/poweron", EPD_BUSY_TIMEOUT_MS);
     if (s_bus_stuck) {
         textaa_invalidate(&s_textaa);
-        pal_psram_free(bw);
-        pal_psram_free(mask);
         return -1;
     }
 
@@ -1793,12 +1451,28 @@ static int textaa_display_locked(const uint8_t *frame2bpp)
         textaa_invalidate(&s_textaa);
         rc = -1;
     } else {
+        /* 屏上现在是 TextAA 画面：0x26 里是 low 平面，局刷前必须重建。 */
+        s_textaa_restore_owed = true;
         PAL_LOGI(TAG, "text aa refresh done (median=%d)", s_textaa.median);
     }
 
-    pal_psram_free(bw);
-    pal_psram_free(mask);
     return rc;
+}
+
+/* 分配两个输入平面（调用方已持锁）。成功返回 0，*bw / *mask 交给
+ * textaa_display_locked()；调用方负责 pal_psram_free。 */
+static int textaa_alloc_inputs(uint8_t **bw, uint8_t **mask)
+{
+    *bw = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
+    *mask = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
+    if (*bw == NULL || *mask == NULL) {
+        PAL_LOGE(TAG, "cannot allocate text aa inputs");
+        if (*bw != NULL) pal_psram_free(*bw);
+        if (*mask != NULL) pal_psram_free(*mask);
+        *bw = *mask = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 /* ===============================================================
@@ -1828,21 +1502,57 @@ int epd_textaa_enable(bool enabled)
         pal_psram_free(s_textaa.storage);
         memset(&s_textaa, 0, sizeof(s_textaa));
         s_textaa_ready = false;
+        s_textaa_restore_owed = false;
         PAL_LOGI(TAG, "text aa disabled");
     }
     return 0;
 }
 
-/* TextAA 上屏。失败返回 -1，调用方应回退到 epd_display_gray4。 */
+/* TextAA 上屏（阅读页：2bpp 绝对灰度帧）。
+ * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
 int epd_display_textaa(const uint8_t *frame2bpp)
 {
+    uint8_t *bw = NULL;
+    uint8_t *mask = NULL;
     int result;
 
     if (!s_ready || s_bus_stuck || frame2bpp == NULL)
         return -1;
     if (!lock())
         return -1;
-    result = textaa_display_locked(frame2bpp);
+    if (textaa_alloc_inputs(&bw, &mask) != 0) {
+        unlock();
+        return -1;
+    }
+    textaa_build_inputs(frame2bpp, EPD_WIDTH, EPD_HEIGHT, bw, mask);
+    result = textaa_display_locked(bw, mask);
+    pal_psram_free(bw);
+    pal_psram_free(mask);
+    unlock();
+    return result;
+}
+
+/* TextAA 上屏（UI：1bpp 图形层 + 2bpp 文字灰阶层）。
+ * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
+int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp)
+{
+    uint8_t *bw = NULL;
+    uint8_t *mask = NULL;
+    int result;
+
+    if (!s_ready || s_bus_stuck || frame1bpp == NULL || gray2bpp == NULL)
+        return -1;
+    if (!lock())
+        return -1;
+    if (textaa_alloc_inputs(&bw, &mask) != 0) {
+        unlock();
+        return -1;
+    }
+    textaa_build_inputs_dual(frame1bpp, gray2bpp, EPD_WIDTH, EPD_HEIGHT,
+                             bw, mask);
+    result = textaa_display_locked(bw, mask);
+    pal_psram_free(bw);
+    pal_psram_free(mask);
     unlock();
     return result;
 }
@@ -1866,6 +1576,10 @@ int epd_init(void)
      * EPD_HW_Init_Fast()（它尾部 0x22=0x91 会额外触发一次刷屏）。 */
     s_bus_stuck = false;
     s_mono_baseline_valid = false;
+    /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废。 */
+    s_textaa_restore_owed = false;
+    if (s_textaa_ready)
+        textaa_invalidate(&s_textaa);
     EPD_HW_Init();
     if (s_bus_stuck) {
         unlock();
@@ -1903,6 +1617,11 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)
         mode = EPD_REFRESH_FAST;
     }
 
+    /* 离开 TextAA：ink[]/charge[] 记的是"屏上实际状态"，任何别的波形刷完
+     * 就过期了。局刷（EPD_Dis_PartAll）靠 0x26 做差分，必须先把 ink 写回
+     * 0x26；FULL/FAST 自己把同一幅图写进两个平面，不需要。 */
+    leave_textaa(mode == EPD_REFRESH_PARTIAL);
+
     /* 灰度/窗口刷新会把 0x44/0x45 改成小窗口。单色整帧波形自己不做
      * 复位，必须先恢复全屏窗口，否则 48000 字节会写错位置。
      * PARTIAL 的 EPD_Dis_PartAll 会硬件复位，寄存器回到默认值。 */
@@ -1927,12 +1646,8 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)
     }
 
     const bool failed = s_bus_stuck;
-    if (!failed) {
-        /* 屏上现在是单色帧，之前缓存的灰度 shadow 已经和屏幕无关。 */
-        s_gray_shadow_valid = false;
-        if (mode != EPD_REFRESH_PARTIAL)
-            s_mono_baseline_valid = true;
-    }
+    if (!failed && mode != EPD_REFRESH_PARTIAL)
+        s_mono_baseline_valid = true;
     unlock();
     return failed ? -1 : 0;
 }
@@ -1944,6 +1659,8 @@ int epd_clear(uint8_t value)
     if (!lock())
         return -1;
 
+    leave_textaa(false);
+
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     if (value)
         EPD_WhiteScreen_White();
@@ -1951,7 +1668,6 @@ int epd_clear(uint8_t value)
         EPD_WhiteScreen_Black();
     /* 清屏只写 0x24，0x26 还是旧内容，不能当单色局刷基线。 */
     s_mono_baseline_valid = false;
-    s_gray_shadow_valid = false;
 
     unlock();
     return 0;
@@ -1964,6 +1680,8 @@ void epd_sleep(void)
     if (!lock())
         return;
 
+    /* 深睡后控制器 RAM 内容不可信，TextAA 的屏上记录一并作废。 */
+    leave_textaa(false);
     EPD_DeepSleep();
     s_ready = false;
     unlock();
@@ -1975,6 +1693,8 @@ void epd_selftest(void)
         return;
     if (!lock())
         return;
+
+    leave_textaa(false);
 
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     PAL_LOGI(TAG, "selftest: all white");
@@ -1988,7 +1708,6 @@ void epd_selftest(void)
     PAL_LOGI(TAG, "selftest: white again");
     EPD_WhiteScreen_White();
     s_mono_baseline_valid = false;
-    s_gray_shadow_valid = false;
 
     unlock();
 }

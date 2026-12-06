@@ -60,13 +60,25 @@ reader::reading::Session g_session;
  * 懒分配到 PSRAM。字体加载失败时由回收钩子释放，之后按需重建。 */
 uint8_t* g_gray_frame = nullptr;
 
+/* UI 文字灰阶叠加层：480x800 / 4 = 96000 字节（2bpp）。
+ *
+ * UI 图形（圆角框/分隔线/图标/进度点）是纯黑白，留在 1bpp 的 g_frame 里；
+ * 文字的灰阶信息单独画到这里。上屏时两层合成 TextAA 输入：
+ *   base = g_frame（1bpp，含图形 + 阈值化文字）
+ *   gray = 本层（文字的完整灰阶）
+ * 只有 AA 开启时才分配。 */
+uint8_t* g_ui_gray = nullptr;
+
 /* 图片查看器当前显示的文件，避免每次按键都重解码同一张图。 */
 std::string g_image_path;
 
 /* 灰度/单色两套“已上屏”记录。只有一种模式有效：另一种上屏后前一套
- * 记录作废，否则内容没变会被误判成可以跳过刷新。 */
+ * 记录作废，否则内容没变会被误判成可以跳过刷新。
+ * g_presented / g_presented_hash 定义在下面"上屏策略"段。 */
 bool g_gray_presented = false;
 uint32_t g_gray_presented_hash = 0;
+extern bool g_presented;
+extern uint32_t g_presented_hash;
 
 reader_err_t ensure_gray_frame() {
   if (g_gray_frame != nullptr) return READER_OK;
@@ -88,11 +100,66 @@ void release_gray_frame() {
   g_gray_presented = false;
 }
 
-/* 可安全回收的大块：灰度帧和驱动 gray shadow 都能按需重建。
- * 只给字体 PSRAM 分配失败时使用；不碰阅读会话/索引。 */
+reader_err_t ensure_ui_gray() {
+  if (g_ui_gray != nullptr) return READER_OK;
+  g_ui_gray = static_cast<uint8_t*>(pal_psram_malloc(EPD_GRAY_BYTES));
+  if (g_ui_gray == nullptr) {
+    PAL_LOGE(TAG, "cannot allocate %u-byte UI gray layer",
+             static_cast<unsigned>(EPD_GRAY_BYTES));
+    return READER_ERR_NO_MEM;
+  }
+  return READER_OK;
+}
+
+void release_ui_gray() {
+  if (g_ui_gray != nullptr) {
+    pal_psram_free(g_ui_gray);
+    g_ui_gray = nullptr;
+    PAL_LOGI(TAG, "released UI gray layer to reclaim PSRAM");
+  }
+}
+
+/* AA 是否真的可用：设置开了，且两层缓冲都分配成功。
+ * 分配失败时 apply_aa_setting() 会把设置关掉，这里只是二次确认。 */
+bool aa_buffers_ready() {
+  return reader::display::reader_gray_antialias() && g_ui_gray != nullptr;
+}
+
+/* 「灰度抗锯齿」= TextAA 开关。开启时分配 TextAA 的 13 个平面（624 KB）+
+ * UI 灰阶层（96 KB），关闭时全部释放。分配失败则保持 AA 关闭（回退 1bpp
+ * 单色），绝不影响阅读。 */
+bool apply_aa_setting(bool enabled) {
+  if (enabled) {
+    if (epd_textaa_enable(true) != 0 || ensure_ui_gray() != READER_OK) {
+      PAL_LOGE(TAG, "cannot allocate AA buffers; AA stays off");
+      epd_textaa_enable(false);
+      release_ui_gray();
+      reader::display::set_reader_gray_antialias(false);
+      return false;
+    }
+  } else {
+    epd_textaa_enable(false);
+    release_ui_gray();
+  }
+  g_presented = false;      /* 波形换了，屏上内容与缓存记录无关 */
+  g_presented_hash = 0;
+  g_gray_presented = false;
+  g_gray_presented_hash = 0;
+  return reader::display::set_reader_gray_antialias(enabled) == READER_OK;
+}
+
+/* 可安全回收的大块：灰度帧和 UI 灰阶层都能按需重建。
+ * 只给字体 PSRAM 分配失败时使用；不碰阅读会话/索引。
+ *
+ * AA 已经关掉时把 TextAA 的 624 KB 也一并放掉：设置页里"关抗锯齿"会先翻
+ * 开关再切 1bpp 字库，这一步的字体分配必须能看到那 624 KB。AA 开着时不能
+ * 动它（正在用的波形平面）。 */
 void reclaim_gray_buffers() {
   release_gray_frame();
-  epd_release_gray_shadow();
+  if (!reader::display::reader_gray_antialias()) {
+    release_ui_gray();
+    epd_textaa_enable(false);
+  }
 }
 
 uint32_t gray_frame_checksum() {
@@ -183,16 +250,25 @@ void present_frame() {
   g_next_refresh = EPD_REFRESH_PARTIAL;  /* 后续界面小改动默认走局部刷新 */
 
   /* 内容没变就跳过——但只对局刷成立：FAST 是用户显式清残影，即使画面
-   * 一个像素都没变也必须真的刷一次，否则残影清不掉。 */
+   * 一个像素都没变也必须真的刷一次，否则残影清不掉。
+   * AA 开启时也一样：TextAA 靠电荷跟踪决定哪些像素不驱动，跳过一次就少
+   * 一次放电荷的机会，所以同样只在 PARTIAL 下跳过。 */
   if (g_presented && hash == g_presented_hash && mode == EPD_REFRESH_PARTIAL) {
     PAL_LOGI(TAG, "frame unchanged; skipping EPD refresh");
     return;
   }
 
-  /* 基线由开机首屏的 FAST 建立（0x24/0x26 写同一幅图），之后的局刷
-   * 都基于它。灰度刷新会破坏单色基线，之后第一次 PARTIAL 由驱动自动
-   * 升级成 FAST（多一次整屏波形，不闪第二遍）。 */
-  const int ret = epd_display(g_frame, mode);
+  int ret;
+  if (aa_buffers_ready()) {
+    /* AA 开启：UI 文字也走 TextAA。1bpp 图形层 + 2bpp 文字灰阶层合成。 */
+    ret = epd_display_textaa_dual(g_frame, g_ui_gray);
+    if (ret != 0) {
+      PAL_LOGW(TAG, "text aa (ui) failed (%d); falling back to mono", ret);
+      ret = epd_display(g_frame, mode);
+    }
+  } else {
+    ret = epd_display(g_frame, mode);
+  }
   if (ret != 0) {
     PAL_LOGE(TAG, "epd_display(mode=%d) failed: %d", static_cast<int>(mode), ret);
     return;
@@ -203,40 +279,29 @@ void present_frame() {
   g_gray_presented = false;  /* 灰度帧已不在屏上 */
 }
 
-/* 灰度上屏。cleanup=true 强制走整屏 combined 波形（显式清残影）；
- * 否则先求脏矩形，小改动走窗口波形，大改动自动退化为整屏。
- *
- * TextAA 开启时阅读页文字走 epd_display_textaa()：3 个可见灰阶 + 电荷
- * 跟踪，未变化的像素不重驱动。它只有整屏路径（依赖逐像素电荷历史，
- * 不能只刷窗口），所以 cleanup 不影响它。失败自动回退到 4 级 combined，
- * 不会因为 TextAA 出问题而看不了书。 */
+/* 阅读页上屏：TextAA 是唯一的文字抗锯齿路径（4 级灰度阅读路径已删除）。
+ * 失败不静默吞掉——回退到 1bpp 单色整屏，保证用户至少能看清字。 */
 void present_gray(bool cleanup) {
   if (!epd_is_ready() || g_gray_frame == nullptr) return;
   if (g_present_batch_depth > 0) return;
+  (void)cleanup;  /* TextAA 只有整屏路径，电荷跟踪不能只刷窗口 */
 
-  if (g_next_refresh == EPD_REFRESH_FAST) cleanup = true;
   g_next_refresh = EPD_REFRESH_PARTIAL;
 
   const uint32_t hash = gray_frame_checksum();
-  if (!cleanup && g_gray_presented && hash == g_gray_presented_hash) {
+  if (g_gray_presented && hash == g_gray_presented_hash) {
     PAL_LOGI(TAG, "gray frame unchanged; skipping EPD refresh");
     return;
   }
 
-  int ret;
-  if (reader::display::reader_text_aa()) {
-    ret = epd_display_textaa(g_gray_frame);
-    if (ret != 0) {
-      PAL_LOGW(TAG, "text aa refresh failed (%d); falling back to 4-gray", ret);
-      ret = epd_display_gray4(g_gray_frame);
-    }
-  } else {
-    ret = cleanup ? epd_display_gray4(g_gray_frame)
-                  : epd_display_gray4_partial(g_gray_frame);
-  }
+  int ret = epd_display_textaa(g_gray_frame);
   if (ret != 0) {
-    PAL_LOGE(TAG, "epd gray refresh failed: %d", ret);
-    return;
+    PAL_LOGE(TAG, "text aa refresh failed (%d); falling back to mono", ret);
+    ret = epd_display(g_frame, EPD_REFRESH_FAST);
+    if (ret != 0) {
+      PAL_LOGE(TAG, "mono fallback failed: %d", ret);
+      return;
+    }
   }
   g_gray_presented = true;
   g_gray_presented_hash = hash;
@@ -646,11 +711,26 @@ extern "C" void reader_prefetch_busy_hook() {
   prefetch_next_reader_page();
 }
 
+/* render_current() 期间挂上 UI 灰阶层。无论从哪条路径返回（正常上屏、
+ * 图片页直接上屏、渲染失败、状态没有渲染器…）都必须在析构时清掉，否则
+ * ui_renderer.cpp 里的全局指针会指向已经出作用域的栈对象。 */
+struct UiGrayScope {
+  explicit UiGrayScope(reader::ui::GrayFrame* target) {
+    reader::ui::set_ui_gray_target(target);
+  }
+  ~UiGrayScope() { reader::ui::set_ui_gray_target(nullptr); }
+  UiGrayScope(const UiGrayScope&) = delete;
+  UiGrayScope& operator=(const UiGrayScope&) = delete;
+};
+
 /* 把当前状态渲染进帧缓冲，打印校验和。 */
 void render_current(reader::ui::StateMachine& ui) {
   if (g_use_prefetch_frame) {
     g_use_prefetch_frame = false;
-    if (ui.state() == reader::ui::State::Reader) {
+    if (ui.state() == reader::ui::State::Reader && !aa_buffers_ready()) {
+      /* 预渲染帧只有 1bpp 图形层，没有配对的灰阶层：AA 开启时不能直接提交
+       * （prefetch_next_reader_page() 在 AA 开启时本来就不预渲染，这里只是
+       * 防御设置中途切换的情况），退回正常渲染。 */
       std::memcpy(g_frame, g_prefetch_frame, sizeof(g_frame));
       present_frame();
       prefetch_next_reader_page();
@@ -659,6 +739,13 @@ void render_current(reader::ui::StateMachine& ui) {
     invalidate_prefetch();
   }
   const reader::ui::Frame frame = frame_view();
+
+  /* UI 灰阶层：AA 开启时文字额外画一份 2bpp 灰阶，图形仍只进 1bpp 层。
+   * 必须在 clear() 之前挂上 —— clear() 要同步清两层。 */
+  reader::ui::GrayFrame ui_gray{g_ui_gray, EPD_WIDTH, EPD_HEIGHT,
+                                 EPD_WIDTH / 4};
+  const UiGrayScope gray_scope(aa_buffers_ready() ? &ui_gray : nullptr);
+
   reader::ui::clear(frame);
 
   reader_err_t result = READER_OK;
@@ -708,8 +795,7 @@ void render_current(reader::ui::StateMachine& ui) {
         }
         g_epub_image_shown = 0xffffffffu;
       }
-      /* 灰度抗锯齿只在 2bpp 字库下才有意义；1bpp 字库没有灰度覆盖，
-       * 直接走更快、更干净的单色路径。 */
+      /* 阅读页走 2bpp TextAA 路径。1bpp 字库没有灰度覆盖，直接走单色。 */
       if (reader::display::reader_gray_antialias() &&
           reader::font::body_font_is_gray4()) {
         if (ensure_gray_frame() == READER_OK) {
@@ -720,13 +806,13 @@ void render_current(reader::ui::StateMachine& ui) {
               static_cast<int>(g_session.page()),
               static_cast<int>(g_session.page_count()));
           if (result == READER_OK) {
-            PAL_LOGI(TAG, "rendered reader (gray4) page %u/%u",
+            PAL_LOGI(TAG, "rendered reader (textaa) page %u/%u",
                      static_cast<unsigned>(g_session.page()),
                      static_cast<unsigned>(g_session.page_count()));
             present_gray(false);
             return;
           }
-          PAL_LOGW(TAG, "gray4 render failed: %s; using mono page",
+          PAL_LOGW(TAG, "textaa render failed: %s; using mono page",
                    reader_err_name(result));
         }
       }
@@ -896,6 +982,12 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
   if (ui.take_settings_changed()) {
     PAL_LOGI(TAG, "display/font settings changed");
     invalidate_prefetch();
+    /* 「灰度抗锯齿」在 menu.cpp 里只翻了持久化开关；TextAA 平面和 UI 灰阶层
+     * 的分配/释放在这里跟上。字体切换已经在 on_input() 里做完了，所以这里
+     * 拿到的是最终状态。 */
+    if (!apply_aa_setting(reader::display::reader_gray_antialias())) {
+      PAL_LOGE(TAG, "cannot apply AA setting; staying on mono path");
+    }
   }
 }
 
@@ -1231,17 +1323,15 @@ extern "C" void reader_ui_rescan(void) {
   render_current(g_ui);
 }
 
-/* TextAA 开关（给 reader_cli.c 的 C 接口）。开启时先分配 13 个平面
- * （480x800 约 624 KB PSRAM），分配失败就保持关闭并返回 -1，不影响
- * 原来的 4 级灰度路径。 */
-extern "C" int reader_app_text_aa(void) {
-  return reader::display::reader_text_aa() ? 1 : 0;
+/* 「灰度抗锯齿」开关（给 reader_cli.c / reader_ipc.c 的 C 接口）。
+ * 开启时分配 TextAA 的 13 个平面（624 KB）+ UI 灰阶层（96 KB），分配失败
+ * 就保持关闭并返回 -1，不影响单色阅读路径。 */
+extern "C" int reader_app_aa(void) {
+  return reader::display::reader_gray_antialias() ? 1 : 0;
 }
 
-extern "C" int reader_app_set_text_aa(int enabled) {
-  if (epd_textaa_enable(enabled != 0) != 0)
-    return -1;
-  return reader::display::set_reader_text_aa(enabled != 0) == READER_OK ? 0 : -1;
+extern "C" int reader_app_set_aa(int enabled) {
+  return apply_aa_setting(enabled != 0) ? 0 : -1;
 }
 
 }  // namespace
@@ -1272,11 +1362,15 @@ extern "C" int reader_app_start(void) {
     return -1;
   }
 
-  /* 字体轮换按 bpp 分组：灰度抗锯齿关 → 只用 1bpp 字库，开 → 只用 2bpp。
+  /* 「灰度抗锯齿」= TextAA：按保存的设置分配/释放 TextAA 平面 + UI 灰阶层。
+   * 分配失败时 apply_aa_setting() 会把设置改回关闭并落盘。
+   * 字体轮换按 bpp 分组：AA 关 → 只用 1bpp 字库，开 → 只用 2bpp。
    * 在扫描/恢复字体之前设定，discover_sd_fonts() 才能挑对变体。 */
+  apply_aa_setting(reader::display::reader_gray_antialias());
   reader::font::set_required_bpp(reader::display::reader_gray_antialias() ? 2 : 1);
   reader::font::set_font_switch_prepare_hook(release_reader_working_set);
-  /* 字库分配失败时只回收灰度帧/shadow：它们都能量建，不能动阅读会话。 */
+  /* 字库分配失败时只回收灰度帧/UI 灰阶层：它们都能量建，不能动阅读会话，
+   * 也不能动 TextAA 平面（AA 开着时它必须一直在）。 */
   reader::font::set_psram_reclaim_hook(reclaim_gray_buffers);
 
   if (reader_sdcard_mount() != 0) {

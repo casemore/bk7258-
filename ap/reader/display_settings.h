@@ -21,19 +21,13 @@ reader_err_t cycle_image_gamma();
 // black text on a white background when no preference has been saved.
 reader_err_t init();
 
-// Use a packed four-gray antialiased font and custom gray refresh in reading.
+// Text antialiasing (the "灰度抗锯齿" switch). ON = TextAA: a 3-level text
+// waveform with per-pixel charge tracking, used for both the reading page and
+// all UI text. OFF = everything goes through the 1bpp mono path.
+// Requires a 2bpp SD font; the font rotation is restricted accordingly.
 bool reader_gray_antialias();
 reader_err_t set_reader_gray_antialias(bool enabled);
 reader_err_t toggle_reader_gray_antialias();
-
-// Reading-page text antialiasing waveform. false = the existing 4-level
-// combined LUT (one activation, 80 frames, every pixel driven to its target
-// gray); true = TextAA (3 visible levels, 4-frame waveform, charge tracking
-// so unchanged pixels are not re-driven). Default off: the 4-level path is
-// unchanged and stays the fallback.
-bool reader_text_aa();
-reader_err_t set_reader_text_aa(bool enabled);
-reader_err_t toggle_reader_text_aa();
 
 bool inverted();
 reader_err_t set_inverted(bool enabled);

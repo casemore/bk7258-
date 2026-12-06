@@ -38,6 +38,21 @@ void gray_pixel(GrayFrame frame, int x, int y, uint8_t gray) {
   byte = static_cast<uint8_t>((byte & ~(0x03 << shift)) | (gray << shift));
 }
 
+// ── UI 文字灰阶叠加层 ────────────────────────────────────────────
+//
+// 只有文字绘制函数（draw_glyph / draw_glyph_half / draw_dash_1bpp）会写它。
+// 圆角框、分隔线、图标、进度点都是纯黑白，留在 1bpp 的 Frame 里不动 ——
+// 这样它们不会带上灰阶。
+
+GrayFrame* g_ui_gray_target = nullptr;
+
+// 把一个 2bpp coverage（0=无墨 .. 3=全墨）写进 UI 灰阶层。
+// 编码与阅读页一致：gray = 3 - coverage（0=黑 3=白）。
+void ui_gray_coverage(int x, int y, uint8_t coverage) {
+  if (g_ui_gray_target == nullptr) return;
+  gray_pixel(*g_ui_gray_target, x, y, static_cast<uint8_t>(3 - coverage));
+}
+
 // ── Dash fallback for glyphs the font does not contain ────────────
 //
 // Books routinely use the box-drawing characters (U+2500 ─ etc.) or the
@@ -107,6 +122,8 @@ void draw_dash_1bpp(Frame frame, int x, int baseline, const font::Font& font,
   for (int row = 0; row < rule.thickness; ++row) {
     for (int col = 0; col < rule.width; ++col) {
       pixel(frame, x + rule.left + col, baseline + rule.top + row, !inverted);
+      // 破折号是实心规则线，没有灰阶：灰阶层标成全黑，和 1bpp 层一致。
+      ui_gray_coverage(x + rule.left + col, baseline + rule.top + row, 3);
     }
   }
 }
@@ -119,26 +136,6 @@ void draw_dash_gray4(GrayFrame frame, int x, int baseline, const font::Font& fon
       gray_pixel(frame, x + rule.left + col, baseline + rule.top + row, 0);
     }
   }
-}
-
-// ── 3 级量化（TextAA 专用）───────────────────────────────────────
-//
-// TextAA 的文字 LUT 只有 4 行（黑 / 保持 / 灰 / 白），可见灰阶只有 3 个。
-// 2bpp 字库的 coverage 有 4 级（0..3），必须收敛。
-//
-// 为什么在渲染层量化而不是驱动层：
-//   coverage 是 FreeType 栅格化的原始覆盖率，在这里量化只丢一次信息；
-//   若先写进 2bpp 帧再由驱动合并，等于量化两次，而且驱动拿不到"哪个
-//   像素原本是深灰/浅灰"的上下文。
-//
-// 映射（0=无墨 3=全墨）：
-//   0 -> 0（白）  1,2 -> 1（那个唯一的灰）  3 -> 3（黑）
-// 即保留一个中间灰，字形最接近 4 级观感。
-//
-// 只在 TextAA 开启时生效；4 级 combined 路径拿到的仍是原始 4 级。
-uint8_t quantize_textaa_coverage(uint8_t coverage) {
-  if (!display::reader_text_aa()) return coverage;
-  return coverage == 0 ? 0 : (coverage == 3 ? 3 : 1);
 }
 
 int draw_glyph_gray4(GrayFrame frame, int x, int baseline, const font::Font& font,
@@ -160,11 +157,14 @@ int draw_glyph_gray4(GrayFrame frame, int x, int baseline, const font::Font& fon
   const int left = x + glyph->bearing_x;
   for (int row = 0; row < glyph->height; ++row) {
     for (int col = 0; col < glyph->width; ++col) {
-      const uint8_t coverage = quantize_textaa_coverage(gray4_source
+      // coverage 原样写进 2bpp 帧：驱动层 textaa_build_inputs() 会把 1/2 两个
+      // 中间灰合并成 TextAA 的那一个灰。这里不再做二次量化 —— 二次量化会
+      // 破坏字形（4 级字库的深浅两级压成一级后笔画粗细不均）。
+      const uint8_t coverage = gray4_source
           ? static_cast<uint8_t>((bitmap[row * row_bytes + col / 4] >>
                                   (6 - 2 * (col % 4))) & 0x03)
           : static_cast<uint8_t>((bitmap[row * row_bytes + col / 8] &
-                                  (0x80 >> (col % 8))) != 0 ? 3 : 0));
+                                  (0x80 >> (col % 8))) != 0 ? 3 : 0);
       if (coverage != 0) gray_pixel(frame, left + col, top + row,
                                     static_cast<uint8_t>(3 - coverage));
     }
@@ -230,7 +230,7 @@ int draw_glyph_gray4_half(GrayFrame frame, int x, int baseline, const font::Font
         }
       }
       if (coverage != 0) gray_pixel(frame, left + col / 2, top + row / 2,
-                                    static_cast<uint8_t>(3 - quantize_textaa_coverage(coverage)));
+                                    static_cast<uint8_t>(3 - coverage));
     }
   }
   return std::max<int>(glyph->advance / 2, 1);
@@ -253,6 +253,8 @@ int draw_glyph(Frame frame, int x, int baseline, const font::Font& font, uint32_
     return font.pixel_size;
   }
   const uint8_t* bitmap = font.bitmap + glyph->offset;
+  // 只有当前正文字体是 2bpp 时才有灰阶可写。内置 1bpp 字库（或 UI 用别的
+  // 字体时）强行量化只会得到 0/3 两级，等于白写一遍。
   const bool gray4_source = font::body_font_is_gray4() &&
                             font.bitmap == font::body_font().bitmap;
   const int row_bytes = gray4_source ? (glyph->width + 3) / 4
@@ -261,10 +263,16 @@ int draw_glyph(Frame frame, int x, int baseline, const font::Font& font, uint32_
   const int left = x + glyph->bearing_x;
   for (int row = 0; row < glyph->height; ++row) {
     for (int col = 0; col < glyph->width; ++col) {
-      const bool on = gray4_source
-          ? (((bitmap[row * row_bytes + col / 4] >> (6 - 2 * (col % 4))) & 3) >= 2)
-          : ((bitmap[row * row_bytes + col / 8] & (0x80 >> (col % 8))) != 0);
-      if (on) pixel(frame, left + col, top + row, !inverted);
+      const uint8_t coverage = gray4_source
+          ? static_cast<uint8_t>((bitmap[row * row_bytes + col / 4] >>
+                                  (6 - 2 * (col % 4))) & 0x03)
+          : static_cast<uint8_t>((bitmap[row * row_bytes + col / 8] &
+                                  (0x80 >> (col % 8))) != 0 ? 3 : 0);
+      // 1bpp 层：阈值化（>= 2 算黑），保持图形层现有行为。
+      if (coverage >= 2) pixel(frame, left + col, top + row, !inverted);
+      // 2bpp 层：保留完整灰阶。上屏时灰阶层有内容的像素以它为准，
+      // 所以这里连 coverage 1 的浅灰也要写 —— 只写 >= 2 等于丢掉抗锯齿。
+      if (coverage != 0) ui_gray_coverage(left + col, top + row, coverage);
     }
   }
   return std::max<int>(glyph->advance, 1);
@@ -338,20 +346,20 @@ int draw_glyph_half(Frame frame, int x, int baseline, const font::Font& font, ui
   const int left = x + glyph->bearing_x / 2;
   for (int row = 0; row < glyph->height; row += 2) {
     for (int col = 0; col < glyph->width; col += 2) {
-      bool on = false;
-      for (int dy = 0; dy < 2 && !on; ++dy) {
-        const int sy = row + dy;
-        if (sy >= glyph->height) break;
-        for (int dx = 0; dx < 2; ++dx) {
-          const int sx = col + dx;
-          if (sx >= glyph->width) break;
-          const bool source_on = gray4_source
-              ? (((bitmap[sy * row_bytes + sx / 4] >> (6 - 2 * (sx % 4))) & 3) >= 2)
-              : ((bitmap[sy * row_bytes + sx / 8] & (0x80 >> (sx % 8))) != 0);
-          if (source_on) { on = true; break; }
+      uint8_t coverage = 0;
+      for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+        const int sy = row + dy, sx = col + dx;
+        if (sy < glyph->height && sx < glyph->width) {
+          const uint8_t sample = gray4_source
+              ? static_cast<uint8_t>((bitmap[sy * row_bytes + sx / 4] >>
+                                      (6 - 2 * (sx % 4))) & 0x03)
+              : static_cast<uint8_t>((bitmap[sy * row_bytes + sx / 8] &
+                                      (0x80 >> (sx % 8))) != 0 ? 3 : 0);
+          coverage = std::max<uint8_t>(coverage, sample);
         }
       }
-      if (on) pixel(frame, left + col / 2, top + row / 2, !inverted);
+      if (coverage >= 2) pixel(frame, left + col / 2, top + row / 2, !inverted);
+      if (coverage != 0) ui_gray_coverage(left + col / 2, top + row / 2, coverage);
     }
   }
   return std::max<int>(glyph->advance / 2, 1);
@@ -438,10 +446,25 @@ void draw_back_label(Frame frame, const font::Font& font) {
 
 }  // namespace
 
+// app.cpp 通过这两个函数挂上/取下 UI 灰阶层，所以必须在匿名命名空间之外。
+// （g_ui_gray_target 本身在匿名命名空间里，这里是同一翻译单元内的访问。）
+void set_ui_gray_target(GrayFrame* target) { g_ui_gray_target = target; }
+GrayFrame* ui_gray_target() { return g_ui_gray_target; }
+
 void clear(Frame frame, bool white) {
   const bool actual_white = display::inverted() ? !white : white;
   const uint8_t value = actual_white ? 0xff : 0x00;
   std::fill(frame.pixels, frame.pixels + frame.stride * frame.height, value);
+  // 灰阶层与 1bpp 层同步清屏：2bpp 下 0xff = 每像素 11（白），0x00 = 黑。
+  if (g_ui_gray_target != nullptr &&
+      g_ui_gray_target->pixels != nullptr &&
+      g_ui_gray_target->width == frame.width &&
+      g_ui_gray_target->height == frame.height) {
+    std::fill(g_ui_gray_target->pixels,
+              g_ui_gray_target->pixels +
+                  g_ui_gray_target->stride * g_ui_gray_target->height,
+              value);
+  }
 }
 
 // ── Legacy draw_text (kept for source compatibility, delegates to font) ──

@@ -14,9 +14,9 @@
 //                = 10 保持   —— 上一屏已是目标状态，不驱动
 //                = 11 白     —— 驱动到白
 //
-// 注意只有 3 个可见灰阶（黑/一个灰/白），不是 4 级灰度。这是它与
-// epd_display_gray4 那套 4 级 LUT 的根本区别：后者每像素都要驱动到
-// 目标灰阶，前者靠"保持"编码跳过未变化的像素。
+// 注意只有 3 个可见灰阶（黑/一个灰/白），不是 4 级灰度。这是它与图片通路
+// 那套 4/16 级 LUT 的根本区别：后者每像素都要驱动到目标灰阶，前者靠
+// "保持"编码跳过未变化的像素。
 //
 // ── 电荷跟踪 ────────────────────────────────────────────────────
 // 每像素 1 字节 charge[]，记录它被净驱动了多少帧（黑为正、白为负）。
@@ -110,6 +110,39 @@ void textaa_finish(textaa_t *t, int black_dose, int hold_dose,
 /* 净驱动帧数：把 LUT 某一行的 10 个 group 展开，VSH1 记正、VSL 记负。
  * 与 Free-Ink 的 textDose() 逐条对应。lut 需含 105 字节的 VS+TP/RP 段。 */
 int textaa_dose(const uint8_t *lut, unsigned row);
+
+/* ── 输入编码 ────────────────────────────────────────────────────
+ *
+ * compose() 要两个 1bpp 输入：base（B/W 基线，1=白）和灰掩码（该像素
+ * "是不是那个抗锯齿灰"）。两者都必须是**控制器 RAM 顺序**：
+ *   RAM-X = 逻辑 y（height 方向，每 8 个 y 打包一字节），
+ *   RAM-Y = 逻辑 x；每行 height/8 字节，共 width 行。
+ *
+ * 调用方传入的帧是逻辑竖屏（width 列 x height 行）。width 必须是 8 的
+ * 倍数、height 也必须是 8 的倍数（480x800 满足）。 */
+
+/* 2bpp 绝对灰度帧（4 像素/字节，MSB 在前，0=黑 3=白）-> base + 灰掩码。
+ *
+ * 4 级输入收敛成 TextAA 的 3 级：两个中间灰（1 和 2）合并成那一个灰。
+ * 旧 4 级字库因此仍能工作，只是质量不如 fontconv --render gray3 生成的
+ * 原生 3 级字库。 */
+void textaa_build_inputs(const uint8_t *frame2bpp, int width, int height,
+                         uint8_t *bw, uint8_t *mask);
+
+/* UI 双层 -> base + 灰掩码。
+ *
+ *   frame1bpp  图形层（圆角框/分隔线/图标/进度点），1=白 0=黑
+ *   gray2bpp   文字灰阶层，未画到的像素是 3（白）
+ *
+ * 合成规则 —— 灰阶层有内容的像素以灰阶层为准，图形保持纯黑白：
+ *   gray == 3       -> 听图形层的：1bpp 白 -> base 白；1bpp 黑 -> base 黑
+ *   gray == 0       -> 文字全黑：base 黑，mask 0
+ *   gray == 1 或 2  -> 文字的中间灰：base 白，mask 1
+ *
+ * 这样文字的量化与阅读页完全一致（0->白、1/2->灰、3->黑），而圆角框、
+ * 分隔线、图标这些本来就没有灰阶的图形仍然只由 1bpp 层决定。 */
+void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
+                              int width, int height, uint8_t *bw, uint8_t *mask);
 
 #ifdef __cplusplus
 }

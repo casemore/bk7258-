@@ -352,6 +352,78 @@ int main() {
     check(bad.failed, "real panel: staging 800 rows (logical height) fails");
   }
 
+  // ── 8. 输入编码：2bpp 绝对灰度 -> base + 灰掩码 ──────────────────
+  //
+  // 用 8x8 的小面板，这样能逐字节断言而不是靠大面板上的统计性质。
+  // 平面是控制器 RAM 顺序：第 x 行 = 逻辑列 x 的 8 个 y 打包成一个字节，
+  // bit7 = y0。所以 8x8 面板的平面就是 8 个字节，plane[x] 对应逻辑列 x。
+  //
+  // 2bpp 源帧：每行 2 字节（4 像素/字节，MSB 在前）。
+  //   行 y=0 字节 0（x=0..3）：x0=0 黑、x1=1 浅灰、x2=2 深灰、x3=3 白
+  //   行 y=1 字节 0（x=0..3）：x0=3 白、x1=0 黑、x2=3 白、x3=3 白
+  //   其余全部 3（白，来自 0xff 填充）
+  {
+    constexpr int kW = 8, kH = 8;
+    constexpr size_t kPlaneSize = (kH / 8) * kW;   // 8
+
+    std::vector<uint8_t> frame2bpp((kW / 4) * kH, 0xff);
+    frame2bpp[0] = 0b00'01'10'11;        // y=0: 黑 / 浅灰 / 深灰 / 白
+    frame2bpp[kW / 4] = 0b11'00'11'11;   // y=1: 白 / 黑 / 白 / 白
+
+    std::vector<uint8_t> bw(kPlaneSize, 0xaa), mask(kPlaneSize, 0xaa);
+    textaa_build_inputs(frame2bpp.data(), kW, kH, bw.data(), mask.data());
+
+    // x=0：y0 黑（base 0）、y1..y7 白 -> 0b0111'1111
+    check(bw[0] == 0b0111'1111, "inputs: x=0 -> y0 black, y1..y7 white");
+    check(mask[0] == 0x00, "inputs: x=0 has no gray");
+    // x=1：y0 浅灰（base 白 + mask）、y1 黑、y2..y7 白 -> 0b1011'1111
+    check(bw[1] == 0b1011'1111, "inputs: x=1 -> y0 gray counts as white, y1 black");
+    check(mask[1] == 0b1000'0000, "inputs: x=1 -> gray mask marks y0");
+    // x=2：y0 深灰 —— 两个中间灰必须合并成同一个灰
+    check(bw[2] == 0xff, "inputs: x=2 -> y0 dark gray counts as white");
+    check(mask[2] == 0b1000'0000, "inputs: x=2 -> level 2 merges into the same gray");
+    // x=3：整列都是白
+    check(bw[3] == 0xff, "inputs: x=3 -> all white");
+    check(mask[3] == 0x00, "inputs: x=3 -> no gray");
+  }
+
+  // ── 9. 输入编码：UI 双层（1bpp 图形 + 2bpp 文字灰阶）────────────
+  //
+  //   1bpp 图形层：y=0 的 x=0 置黑（一个圆角框像素），其余全白。
+  //   2bpp 灰阶层：y=0 的 x0=3（没画）、x1=1 浅灰、x2=0 黑、x3=2 深灰；
+  //                其余全部 3（= 灰阶层没碰过）。
+  //
+  // 规则：灰阶层有内容的像素以灰阶层为准；灰阶层是 3（没碰）时听图形层的。
+  {
+    constexpr int kW = 8, kH = 8;
+    constexpr size_t kPlaneSize = (kH / 8) * kW;
+
+    std::vector<uint8_t> mono((kW / 8) * kH, 0xff);
+    mono[0] = 0b0111'1111;               // y=0: x0 黑，其余白
+    std::vector<uint8_t> gray((kW / 4) * kH, 0xff);
+    gray[0] = 0b11'01'00'10;             // y=0: 没碰 / 浅灰 / 黑 / 深灰
+
+    std::vector<uint8_t> bw(kPlaneSize, 0xaa), mask(kPlaneSize, 0xaa);
+    textaa_build_inputs_dual(mono.data(), gray.data(), kW, kH,
+                             bw.data(), mask.data());
+
+    // x=0：灰阶层没碰 -> 听图形层的（y0 黑）
+    check(bw[0] == 0b0111'1111, "dual: x=0 untouched by gray -> 1bpp black wins");
+    check(mask[0] == 0x00, "dual: x=0 no gray");
+    // x=1：文字浅灰 -> base 白 + 灰掩码
+    check(bw[1] == 0xff, "dual: x=1 text light gray -> base white");
+    check(mask[1] == 0b1000'0000, "dual: x=1 text gray -> mask set");
+    // x=2：文字全黑 -> base 黑、mask 0
+    check(bw[2] == 0b0111'1111, "dual: x=2 text black -> base black");
+    check(mask[2] == 0x00, "dual: x=2 text black -> no gray");
+    // x=3：文字深灰 -> 与浅灰合并成同一个灰
+    check(bw[3] == 0xff, "dual: x=3 text dark gray -> base white");
+    check(mask[3] == 0b1000'0000, "dual: x=3 level 2 merges into the same gray");
+    // x=4：灰阶层没碰、图形层是白 -> 纯白
+    check(bw[4] == 0xff, "dual: x=4 untouched -> 1bpp white wins");
+    check(mask[4] == 0x00, "dual: x=4 no gray");
+  }
+
   printf("\n%s (%d failure%s)\n", failures == 0 ? "all text_aa tests passed" : "TEXT_AA TESTS FAILED",
          failures, failures == 1 ? "" : "s");
   return failures != 0;

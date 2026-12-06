@@ -34,6 +34,17 @@ reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view
 reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_view text, int page, int pages);
 reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
                                     std::string_view text, int page, int pages);
+
+// UI 文字灰阶叠加层。nullptr = 不写灰阶（UI 走单色路径）。
+//
+// UI 图形（圆角框/分隔线/图标）本来就是纯黑白，留在 1bpp 的 Frame 里；文字的
+// 灰阶信息单独画到一个 2bpp 叠加层。上屏时两层合成 TextAA 输入（见
+// epd_display_textaa_dual），render_* 函数一行都不用改 —— 只有文字绘制
+// 函数多写一个缓冲。
+//
+// app.cpp 在 render_current() 开头设置、渲染结束后清空。
+void set_ui_gray_target(GrayFrame* target);
+GrayFrame* ui_gray_target();
 reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t sd_total, uint64_t sd_free);
 reader_err_t render_jump_menu(Frame frame, const std::vector<std::string_view>& chapter_titles, int selected_item, int first_visible);
 reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face current_face, uint8_t current_size,

@@ -226,6 +226,98 @@ void textaa_finish(textaa_t *t, int black_dose, int hold_dose,
     t->on_panel = true;
 }
 
+/* 逻辑帧坐标 (x, y) 在平面里的位置：平面按控制器 RAM 顺序存放，
+ * RAM-X = 逻辑 y（8 个一组），RAM-Y = 逻辑 x。 */
+static size_t plane_offset(int x, int y_block, int plane_row_bytes)
+{
+    return (size_t)x * plane_row_bytes + y_block;
+}
+
+void textaa_build_inputs(const uint8_t *frame2bpp, int width, int height,
+                         uint8_t *bw, uint8_t *mask)
+{
+    const int src_row_bytes = width / 4;
+    const int plane_row_bytes = height / 8;
+    const size_t plane_size = (size_t)plane_row_bytes * width;
+
+    memset(bw, 0, plane_size);
+    memset(mask, 0, plane_size);
+
+    for (int byte_x = 0; byte_x < src_row_bytes; ++byte_x) {
+        for (int y_block = 0; y_block < plane_row_bytes; ++y_block) {
+            uint8_t white_bits[4] = {0, 0, 0, 0};
+            uint8_t gray_bits[4] = {0, 0, 0, 0};
+
+            for (int dy = 0; dy < 8; ++dy) {
+                const uint8_t packed =
+                    frame2bpp[(size_t)(y_block * 8 + dy) * src_row_bytes + byte_x];
+                const uint8_t output_bit = (uint8_t)(0x80u >> dy);
+                for (int lane = 0; lane < 4; ++lane) {
+                    const uint8_t gray = (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
+                    if (gray != 0)              /* 非黑 = 基线白 */
+                        white_bits[lane] |= output_bit;
+                    if (gray == 1 || gray == 2) /* 两个中间灰 = 那个灰 */
+                        gray_bits[lane] |= output_bit;
+                }
+            }
+            for (int lane = 0; lane < 4; ++lane) {
+                const size_t output =
+                    plane_offset(byte_x * 4 + lane, y_block, plane_row_bytes);
+                bw[output] = white_bits[lane];
+                mask[output] = gray_bits[lane];
+            }
+        }
+    }
+}
+
+void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
+                              int width, int height, uint8_t *bw, uint8_t *mask)
+{
+    const int gray_row_bytes = width / 4;
+    const int mono_row_bytes = width / 8;
+    const int plane_row_bytes = height / 8;
+    const size_t plane_size = (size_t)plane_row_bytes * width;
+
+    memset(bw, 0, plane_size);
+    memset(mask, 0, plane_size);
+
+    for (int byte_x = 0; byte_x < gray_row_bytes; ++byte_x) {
+        for (int y_block = 0; y_block < plane_row_bytes; ++y_block) {
+            uint8_t white_bits[4] = {0, 0, 0, 0};
+            uint8_t gray_bits[4] = {0, 0, 0, 0};
+
+            for (int dy = 0; dy < 8; ++dy) {
+                const int y = y_block * 8 + dy;
+                const uint8_t packed =
+                    gray2bpp[(size_t)y * gray_row_bytes + byte_x];
+                const uint8_t output_bit = (uint8_t)(0x80u >> dy);
+                for (int lane = 0; lane < 4; ++lane) {
+                    const int x = byte_x * 4 + lane;
+                    const uint8_t gray = (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
+                    if (gray == 3) {
+                        /* 灰阶层没碰过这个像素：听 1bpp 图形层的。 */
+                        const uint8_t mono =
+                            frame1bpp[(size_t)y * mono_row_bytes + (x >> 3)];
+                        if ((mono & (uint8_t)(0x80u >> (x & 7))) != 0)
+                            white_bits[lane] |= output_bit;
+                    } else if (gray != 0) {
+                        /* 文字的中间灰：base 白 + 灰掩码。 */
+                        white_bits[lane] |= output_bit;
+                        gray_bits[lane] |= output_bit;
+                    }
+                    /* gray == 0：文字全黑 -> base 黑、mask 0，保持 0。 */
+                }
+            }
+            for (int lane = 0; lane < 4; ++lane) {
+                const size_t output =
+                    plane_offset(byte_x * 4 + lane, y_block, plane_row_bytes);
+                bw[output] = white_bits[lane];
+                mask[output] = gray_bits[lane];
+            }
+        }
+    }
+}
+
 int textaa_dose(const uint8_t *lut, unsigned row)
 {
     /* 展开 LUT 第 row 行的 10 个 group：
