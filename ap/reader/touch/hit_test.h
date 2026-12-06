@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "config.h"
 #include "menu.h"
 #include "touch/gesture.h"
 
@@ -38,6 +39,11 @@ struct Hit {
 
 // ---- 共用几何 ----
 
+// 主菜单标题区几何。渲染侧（ui_renderer.cpp）画标题/分隔线时必须用这组
+// 常量，否则 menu_first_row_y() 算出的首行位置会与画出来的标题错位。
+constexpr int kMenuTitleBaseTop = 40;  // 标题基线 = 40 + ascender
+constexpr int kMenuRuleGap = 12;       // 分隔线距标题 descender
+
 int menu_first_row_y();
 int menu_row_step();
 int menu_rows();
@@ -52,7 +58,15 @@ int list_row_at_y(int y, int first, int item_count);
 
 int submenu_header_height();
 int top_bar_height();
+
+// ---- 章节跳转列表 ----
+// 行几何曾在本文件和 ui_renderer.cpp 各写死一份（kRowTop=100/kRowPitch=72
+// 与 130 + row*72），两边一改就容易对不上。现在统一成函数，两侧都调它。
+constexpr int kChapterVisibleRows = CHAPTER_VISIBLE_ROWS;
+int chapter_first_row_y();   // 第一行的顶边 y
+int chapter_row_pitch();     // 行距（行高 + 行间距）
 int chapter_row_at_y(int y, int first, int item_count);
+
 int settings_row_at_y(int y);
 
 int reader_top_bar_height();

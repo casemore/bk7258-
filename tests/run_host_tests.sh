@@ -28,6 +28,15 @@ TJPGD_OBJ="$OUT/tjpgd.o"
 "$CC" -std=c11 -O2 -c "$MINIZ/miniz.c" -o "$MINIZ_OBJ"
 "$CC" -std=c11 -O2 -c "$CORE/third_party/tjpgd/tjpgd.c" -o "$TJPGD_OBJ"
 
+# u8g2 同理：纯 C 源码，单独编译成 .o 再与 C++ 一起链接。
+U8G2="$CORE/third_party/u8g2"
+U8G2_OBJS=()
+for src in "$U8G2"/*.c; do
+    obj="$OUT/u8g2_$(basename "$src" .c).o"
+    "$CC" -std=c99 -O2 -c -I"$U8G2" "$src" -o "$obj"
+    U8G2_OBJS+=("$obj")
+done
+
 # EPUB 内核共用的源文件。
 EPUB_CORE=("$EPUB/epub_common.cpp" "$EPUB/epub_zip.cpp" "$EPUB/epub_inflate.cpp")
 HOST_PAL="$HERE/host_pal.cpp"
@@ -77,6 +86,13 @@ run_test test_file_browser \
 # 触摸手势识别：不含硬件依赖，可完整在宿主验证
 run_test test_gesture \
     "$HERE/test_gesture.cpp" "$CORE/touch/gesture.cpp"
+
+# u8g2 图形适配层：u8g2 画的图形必须逐位正确落到 1bpp 帧上。
+# 依赖 display_settings（inverted 语义）与 host_pal（pal_psram_malloc：
+# tile 缓冲放 PSRAM，不占内部 SRAM），KV 走内存版 host_pal_kv。
+run_test test_ui_gfx \
+    "$HERE/test_ui_gfx.cpp" "$CORE/ui_gfx.cpp" "$CORE/display_settings.cpp" \
+    "$HERE/host_pal_kv.cpp" "$HOST_PAL" -I"$U8G2" "${U8G2_OBJS[@]}"
 
 # 图片通路：cover 几何 / YUYV 行缩放 / 16 级抖动 / 灰阶桶位平面 / 控制器顺序打包。
 # 纯计算，不需要屏和 SDK。

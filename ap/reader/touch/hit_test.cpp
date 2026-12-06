@@ -13,11 +13,21 @@ namespace reader::touch {
 namespace {
 
 // ---- 主菜单（与 render_main_menu 一致） ----
-constexpr int kTitleBaseTop = 40;      // 标题基线 = 40 + ascender
-constexpr int kRuleGap = 12;           // 分隔线距标题 descender
-constexpr int kMenuTopGap = 36;        // 第一行距分隔线
-constexpr int kMenuRowMin = 72;        // row_step 下限
-constexpr int kMenuRowExtra = 24;      // row_step = line_height + 24
+// kMenuTitleBaseTop / kMenuRuleGap 在 hit_test.h 里：渲染侧也要用它们画
+// 标题和分隔线，所以不能藏在本文件的匿名命名空间里。
+constexpr int kMenuTopGap = 28;        // 第一行距分隔线
+// 行高不再写死：5 行要把分隔线以下、屏幕底部以上的空间铺满，
+// 所以按可用高度反算。kMenuRowMin/kMenuRowMax 是大字体与小字体的保护区间。
+constexpr int kMenuRowMin = 72;        // 行高下限：保证点得准（手指接触面约 48px）
+constexpr int kMenuRowMax = 132;       // 行高上限：避免 5 行被拉成稀疏的几个大块
+constexpr int kMenuBottomPad = 20;     // 最后一行距屏幕底边
+
+// 章节跳转列表（与 render_jump_menu 一致）。标题基线 56，规则线在其下。
+constexpr int kChapterHeaderRuleY = 76;
+constexpr int kChapterTopGap = 16;     // 首行距规则线
+constexpr int kChapterRowMin = 60;     // 行高下限
+constexpr int kChapterRowMax = 88;     // 行高上限：8 行，行高太大会挤掉长标题
+constexpr int kChapterBottomPad = 16;  // 末行距屏幕底边
 
 constexpr int kListHeaderBaseline = 56;
 constexpr int kHighlightPadding = 6;
@@ -35,14 +45,21 @@ int top_bar_height() { return 64; }
 
 int menu_first_row_y() {
   const auto& font = reader::font::body_font();
-  const int title_baseline = kTitleBaseTop + font.ascender;
-  const int rule_y = title_baseline + static_cast<int>(font.descender) + kRuleGap;
+  const int title_baseline = kMenuTitleBaseTop + font.ascender;
+  const int rule_y = title_baseline + static_cast<int>(font.descender) + kMenuRuleGap;
   return rule_y + kMenuTopGap;
 }
 
+// 行高按可用高度反算，让 5 行铺满分隔线以下的屏幕，而不是固定 72px 后
+// 在底部留一大块空白（实测旧布局底部空 305px，占屏幕 38%）。
+//
+// 可用高度 = 屏幕高 - 首行 y - 底部留白，再除以行数。
+// 夹在 [kMenuRowMin, kMenuRowMax] 之间：下限保证触摸命中区够大，
+// 上限避免小字体时行被拉得过分离谱。
 int menu_row_step() {
-  const auto& font = reader::font::body_font();
-  return std::max<int>(font.line_height + kMenuRowExtra, kMenuRowMin);
+  const int available = EPD_HEIGHT - menu_first_row_y() - kMenuBottomPad;
+  const int fitted = available / menu_rows();
+  return std::max(kMenuRowMin, std::min(fitted, kMenuRowMax));
 }
 
 int menu_rows() { return 5; }  // 文件浏览器/WiFi/BLE/设置/关于（无休眠）
@@ -92,15 +109,27 @@ int list_row_at_y(int y, int first, int item_count) {
   return index;
 }
 
-// Chapter rows start at y=100 and advance by 72px in render_jump_menu.
+// ---- 章节跳转列表 ----
+// 行几何与主菜单同理：按可用高度反算行距，让 8 行铺满标题以下的空间。
+// 之前写死 kRowTop=100 / kRowPitch=72，8 行只占到 y=676，底部空 124px。
+int chapter_first_row_y() {
+  // 标题基线 56 与 render_jump_menu 的 draw_utf8(24, 56, "章节跳转") 对应；
+  // 分隔线在其下，之后是首行。
+  return kChapterHeaderRuleY + kChapterTopGap;
+}
+
+int chapter_row_pitch() {
+  const int available = EPD_HEIGHT - chapter_first_row_y() - kChapterBottomPad;
+  const int fitted = available / kChapterVisibleRows;
+  return std::max(kChapterRowMin, std::min(fitted, kChapterRowMax));
+}
+
 int chapter_row_at_y(int y, int first, int item_count) {
-  constexpr int kVisibleRows = CHAPTER_VISIBLE_ROWS;
-  constexpr int kRowTop = 100;
-  constexpr int kRowPitch = 72;
-  if (y < kRowTop) return -1;
-  const int row = (y - kRowTop) / kRowPitch;
+  const int top = chapter_first_row_y();
+  if (y < top) return -1;
+  const int row = (y - top) / chapter_row_pitch();
   const int index = first + row;
-  if (row >= kVisibleRows || index >= item_count) return -1;
+  if (row >= kChapterVisibleRows || index >= item_count) return -1;
   return index;
 }
 
