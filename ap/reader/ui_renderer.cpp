@@ -121,6 +121,26 @@ void draw_dash_gray4(GrayFrame frame, int x, int baseline, const font::Font& fon
   }
 }
 
+// ── 3 级量化（TextAA 专用）───────────────────────────────────────
+//
+// TextAA 的文字 LUT 只有 4 行（黑 / 保持 / 灰 / 白），可见灰阶只有 3 个。
+// 2bpp 字库的 coverage 有 4 级（0..3），必须收敛。
+//
+// 为什么在渲染层量化而不是驱动层：
+//   coverage 是 FreeType 栅格化的原始覆盖率，在这里量化只丢一次信息；
+//   若先写进 2bpp 帧再由驱动合并，等于量化两次，而且驱动拿不到"哪个
+//   像素原本是深灰/浅灰"的上下文。
+//
+// 映射（0=无墨 3=全墨）：
+//   0 -> 0（白）  1,2 -> 1（那个唯一的灰）  3 -> 3（黑）
+// 即保留一个中间灰，字形最接近 4 级观感。
+//
+// 只在 TextAA 开启时生效；4 级 combined 路径拿到的仍是原始 4 级。
+uint8_t quantize_textaa_coverage(uint8_t coverage) {
+  if (!display::reader_text_aa()) return coverage;
+  return coverage == 0 ? 0 : (coverage == 3 ? 3 : 1);
+}
+
 int draw_glyph_gray4(GrayFrame frame, int x, int baseline, const font::Font& font,
                      uint32_t codepoint) {
   const font::Glyph* glyph = font::find(font, codepoint);
@@ -140,11 +160,11 @@ int draw_glyph_gray4(GrayFrame frame, int x, int baseline, const font::Font& fon
   const int left = x + glyph->bearing_x;
   for (int row = 0; row < glyph->height; ++row) {
     for (int col = 0; col < glyph->width; ++col) {
-      const uint8_t coverage = gray4_source
+      const uint8_t coverage = quantize_textaa_coverage(gray4_source
           ? static_cast<uint8_t>((bitmap[row * row_bytes + col / 4] >>
                                   (6 - 2 * (col % 4))) & 0x03)
           : static_cast<uint8_t>((bitmap[row * row_bytes + col / 8] &
-                                  (0x80 >> (col % 8))) != 0 ? 3 : 0);
+                                  (0x80 >> (col % 8))) != 0 ? 3 : 0));
       if (coverage != 0) gray_pixel(frame, left + col, top + row,
                                     static_cast<uint8_t>(3 - coverage));
     }
@@ -210,7 +230,7 @@ int draw_glyph_gray4_half(GrayFrame frame, int x, int baseline, const font::Font
         }
       }
       if (coverage != 0) gray_pixel(frame, left + col / 2, top + row / 2,
-                                    static_cast<uint8_t>(3 - coverage));
+                                    static_cast<uint8_t>(3 - quantize_textaa_coverage(coverage)));
     }
   }
   return std::max<int>(glyph->advance / 2, 1);

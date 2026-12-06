@@ -43,6 +43,9 @@ typedef enum {
     READER_IPC_DOUBLE,
     READER_IPC_STATE,
     READER_IPC_DIR,
+    READER_IPC_TEXTAA_ON,
+    READER_IPC_TEXTAA_OFF,
+    READER_IPC_COUNT,
 } reader_ipc_cmd_t;
 
 /* 单生产者（IPC 线程）/单消费者（reader cmd 任务）环形队列。 */
@@ -52,6 +55,11 @@ static volatile unsigned s_tail;
 
 static beken_semaphore_t s_wakeup;
 static beken_thread_t s_task;
+
+/* TextAA 开关（app.cpp 里的 C 接口）。分配 13 个平面（624 KB PSRAM），
+ * 放在这个 8 KB 栈的任务里做，不能在 IPC 回调线程里做。 */
+int reader_app_text_aa(void);
+int reader_app_set_text_aa(int enabled);
 
 static void reader_ipc_execute(reader_ipc_cmd_t cmd)
 {
@@ -63,6 +71,18 @@ static void reader_ipc_execute(reader_ipc_cmd_t cmd)
     case READER_IPC_DOUBLE: reader_ui_inject(READER_UI_DOUBLE); break;
     case READER_IPC_STATE:  reader_ui_dump_state(); break;
     case READER_IPC_DIR:    reader_ui_rescan(); break;
+    case READER_IPC_TEXTAA_ON:
+        if (reader_app_set_text_aa(1) == 0) {
+            BK_LOGI(TAG, "textaa on\r\n");
+        } else {
+            BK_LOGE(TAG, "textaa on failed (allocation?)\r\n");
+        }
+        break;
+    case READER_IPC_TEXTAA_OFF:
+        reader_app_set_text_aa(0);
+        BK_LOGI(TAG, "textaa off\r\n");
+        break;
+    default: break;
     }
 }
 
@@ -77,7 +97,7 @@ static void reader_ipc_task(void *arg)
             const uint8_t cmd = s_queue[s_tail];
             s_tail = (s_tail + 1) % READER_IPC_QUEUE_LEN;
 
-            if (cmd < READER_IPC_DIR) {
+            if (cmd < READER_IPC_COUNT) {
                 reader_ipc_execute((reader_ipc_cmd_t)cmd);
             }
         }
@@ -127,6 +147,10 @@ static uint32_t reader_ipc_rx_cb(uint8_t *data, uint32_t size, void *param,
         reader_ipc_post(READER_IPC_STATE);
     } else if (strcmp(cmd, "dir") == 0) {
         reader_ipc_post(READER_IPC_DIR);
+    } else if (strcmp(cmd, "textaa_on") == 0) {
+        reader_ipc_post(READER_IPC_TEXTAA_ON);
+    } else if (strcmp(cmd, "textaa_off") == 0) {
+        reader_ipc_post(READER_IPC_TEXTAA_OFF);
     } else {
         BK_LOGW(TAG, "unknown cmd: %s\r\n", cmd);
         return BK_FAIL;

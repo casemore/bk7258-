@@ -62,6 +62,9 @@ run_test test_text_codec \
 run_test test_chapter_detector \
     "$HERE/test_chapter_detector.cpp" "$CORE/chapter_detector.cpp"
 
+run_test test_text_aa \
+    "$HERE/test_text_aa.cpp" "$CORE/text_aa.c"
+
 run_test test_dirty_rect \
     "$HERE/test_dirty_rect.cpp" "$CORE/dirty_rect.cpp"
 

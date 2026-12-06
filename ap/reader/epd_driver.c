@@ -25,6 +25,7 @@
 #include "pal/pal_mem.h"
 #include "pal/pal_rtos.h"
 #include "pal/pal_time.h"
+#include "text_aa.h"
 
 #define TAG "reader.epd"
 
@@ -1593,8 +1594,258 @@ int epd_display_gray16(const uint8_t *frame16)
 }
 
 /* ===============================================================
+ * TextAA（阅读页文字抗锯齿，可选）
+ *
+ * 与上面的 4 级灰度是两条独立路线，默认关闭，原路径一行未改。
+ *
+ * 4 级灰度（gray4_combined）：每像素都驱动到目标灰阶，80 帧自包含。
+ * TextAA：只有 3 个可见灰阶（黑/一个灰/白），靠"保持"编码跳过未变化
+ *         的像素，4 帧波形 + 逐像素电荷跟踪防残影。
+ *
+ * 激活序列照 Free-Ink Ssd1677Driver::displayGray 的 _textAa 分支：
+ *   powerOn -> 写 high 到 0x24、low 到 0x26 -> 载入文字 LUT
+ *   -> 0x3C=0xC0 -> 0x21=0 -> 0x22=0xCC -> 0x20
+ *
+ * LUT 是 Free-Ink 从 OEM 固件 26110201 逆向的 kX4ProTextSsd1677。
+ * 行含义按波形内容确定（test_text_aa.cpp 用剂量验证）：
+ *   row0 = 白（VSH1 为主，剂量 -17）
+ *   row1 = 保持（几乎不驱动，剂量 +2；驱动里静音这一行）
+ *   row2 = 灰（VSL/VSH1 抵消，剂量 +2）
+ *   row3 = 黑（VSL 为主，剂量 +24）
+ * =============================================================== */
+
+/* 文字 AA 专用 LUT（Free-Ink X4ProTextAaLuts.h kX4ProTextSsd1677，110 字节）。
+ * 帧率 0x33，比 4 级灰度的 0x8f 慢——文字波形不赶时间。 */
+static const uint8_t WS_TEXT_AA[EPD_LUT_BYTES] = {
+    /* row0 白 */
+    0x15, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* row1 保持 */
+    0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* row2 灰 */
+    0xA9, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* row3 黑 */
+    0x0A, 0xAA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* L4 VCOM */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    /* TP/RP */
+    0x03, 0x01, 0x02, 0x02, 0x00,
+    0x02, 0x08, 0x02, 0x08, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01,
+    /* 帧率 0x33 */
+    0x33, 0x33, 0x33, 0x33, 0x33,
+    /* VGH, VSH1, VSH2, VSL, VCOM */
+    0x17, 0x41, 0xA8, 0x32, 0x14,
+    0x00, 0x00,
+};
+
+static textaa_t s_textaa;
+static bool s_textaa_ready = false;
+
+/* 2bpp 绝对灰度 -> TextAA 的两个输入：B/W 基线 + 灰掩码。
+ *
+ * ★ 渲染层（ui_renderer.cpp 的 quantize_textaa_coverage）已经按 TextAA
+ *   的 3 级把 coverage 量化过：0→白、1,2→灰、3→黑。这里只需要把
+ *   "非黑即基线白"和"是那个灰"两件事分出来，不再做二次取舍。
+ *
+ *   4 级模式下（TextAA 关）本函数不会被调用 —— present_gray 只在
+ *   reader_text_aa() 为真时走 epd_display_textaa()。 */
+static void build_textaa_inputs(const uint8_t *frame2bpp, uint8_t *bw, uint8_t *mask)
+{
+    const int src_row_bytes = EPD_WIDTH / 4;
+    const int vendor_row_bytes = EPD_HEIGHT / 8;
+    int byte_x, y_block;
+
+    memset(bw, 0, EPD_ARRAY);
+    memset(mask, 0, EPD_ARRAY);
+
+    for (byte_x = 0; byte_x < src_row_bytes; byte_x++) {
+        for (y_block = 0; y_block < vendor_row_bytes; y_block++) {
+            uint8_t white_bits[4] = {0, 0, 0, 0};
+            uint8_t gray_bits[4] = {0, 0, 0, 0};
+            int dy, lane;
+
+            for (dy = 0; dy < 8; dy++) {
+                const uint8_t packed = frame2bpp[
+                    (size_t)(y_block * 8 + dy) * src_row_bytes + byte_x];
+                const uint8_t output_bit = (uint8_t)(0x80u >> dy);
+                for (lane = 0; lane < 4; lane++) {
+                    const uint8_t gray =
+                        (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
+                    if (gray != 0)                      /* 非黑 = 基线白 */
+                        white_bits[lane] |= output_bit;
+                    if (gray == 1 || gray == 2)         /* 两个中间灰 = 那个灰 */
+                        gray_bits[lane] |= output_bit;
+                }
+            }
+            for (lane = 0; lane < 4; lane++) {
+                const size_t output =
+                    (size_t)(byte_x * 4 + lane) * vendor_row_bytes + y_block;
+                bw[output] = white_bits[lane];
+                mask[output] = gray_bits[lane];
+            }
+        }
+    }
+}
+
+/* 一次性上屏（调用方已持锁）。 */
+static int textaa_display_locked(const uint8_t *frame2bpp)
+{
+    uint8_t *bw;
+    uint8_t *mask;
+    int rc = 0;
+
+    if (!s_textaa_ready) {
+        PAL_LOGE(TAG, "text aa not allocated");
+        return -1;
+    }
+
+    bw = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
+    mask = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
+    if (bw == NULL || mask == NULL) {
+        PAL_LOGE(TAG, "cannot allocate text aa inputs");
+        if (bw) pal_psram_free(bw);
+        if (mask) pal_psram_free(mask);
+        return -1;
+    }
+    build_textaa_inputs(frame2bpp, bw, mask);
+
+    /* 灰掩码喂进 low/high 两个平面（stage 期望整幅、y 连续）。
+     *
+     * ★ 行数是【平面行数】EPD_WIDTH(480)，不是逻辑帧行数 EPD_HEIGHT(800)：
+     *   平面是控制器 RAM 顺序，wb = EPD_HEIGHT/8 = 100 字节/行，
+     *   EPD_ARRAY = 48000 = 100 x 480，所以平面只有 480 行。
+     *   textaa_init() 传的 h 也是这个 480，两边必须一致。 */
+    textaa_begin(&s_textaa, bw);
+    textaa_stage(&s_textaa, 0, mask, 0, EPD_WIDTH);
+    textaa_stage(&s_textaa, 1, mask, 0, EPD_WIDTH);
+    if (!textaa_compose(&s_textaa)) {
+        PAL_LOGE(TAG, "text aa compose failed (rows %u/%u, failed=%d)",
+                 (unsigned)s_textaa.rows[0], (unsigned)s_textaa.rows[1],
+                 (int)s_textaa.failed);
+        textaa_invalidate(&s_textaa);
+        pal_psram_free(bw);
+        pal_psram_free(mask);
+        return -1;
+    }
+
+    s_gray_shadow_valid = false;
+    s_mono_baseline_valid = false;
+
+    /* 上电：前一次激活（FAST 的 0xC7）已下电。 */
+    EPD_W21_WriteCMD(0x22);
+    EPD_W21_WriteDATA(0xC0);   /* CLOCK_ON | ANALOG_ON */
+    EPD_W21_WriteCMD(0x20);
+    Epaper_wait_busy("textaa/poweron", EPD_BUSY_TIMEOUT_MS);
+    if (s_bus_stuck) {
+        textaa_invalidate(&s_textaa);
+        pal_psram_free(bw);
+        pal_psram_free(mask);
+        return -1;
+    }
+
+    /* high -> 0x24，low -> 0x26（照 Free-Ink 的写入顺序）。 */
+    write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
+    memcpy(s_ram, textaa_high(&s_textaa), EPD_ARRAY);
+    EPD_W21_WriteCMD(0x24);
+    EPD_W21_WriteDATAS(s_ram, EPD_ARRAY);
+    memcpy(s_ram, textaa_low(&s_textaa), EPD_ARRAY);
+    EPD_W21_WriteCMD(0x26);
+    EPD_W21_WriteDATAS(s_ram, EPD_ARRAY);
+
+    /* 载入文字 LUT，不静音任何行。
+     *
+     * Free-Ink 的 loadLut(bus, _textLut, _textAa.holdsGray() ? 1 : -1) 只在
+     * holdsGray() 为真时静音 row1（保持行），那是 EEGO 面板的 setHoldGray
+     * 特殊模式。X4 默认 false -> silentRow = -1 -> 全部行正常加载。
+     *
+     * 我之前无条件把前 10 字节清零（= row0），既静音错了行，又让"保持"
+     * 编码的像素完全不驱动 —— 首帧没有 history 时灰像素本该驱动，却因为
+     * 落到保持行而没动，表现为字空心。 */
+    Write_LUT(WS_TEXT_AA);
+
+    /* 边界 hold at VCOM；0x21 = CTRL1_NORMAL，两个平面都参与。 */
+    EPD_W21_WriteCMD(0x3C);
+    EPD_W21_WriteDATA(0xC0);
+    EPD_W21_WriteCMD(0x21);
+    EPD_W21_WriteDATA(0x00);
+    EPD_W21_WriteCMD(0x22);
+    EPD_W21_WriteDATA(0xCC);   /* CLOCK_ON|ANALOG_ON|MODE_SELECT|DISPLAY_START */
+    EPD_W21_WriteCMD(0x20);
+
+    /* 电荷历史在波形跑的同时更新（两个平面已在控制器 RAM 里）。
+     * code = LUT 行索引 = (low<<1)|high；参数顺序 {黑, 保持, 灰, 白}
+     * 对应 LUT 行 0/1/2/3。 */
+    textaa_finish(&s_textaa,
+                  textaa_dose(WS_TEXT_AA, 0),   /* black  行0 */
+                  textaa_dose(WS_TEXT_AA, 1),   /* hold   行1 */
+                  textaa_dose(WS_TEXT_AA, 2),   /* gray   行2 */
+                  textaa_dose(WS_TEXT_AA, 3));  /* white  行3 */
+    Epaper_wait_busy("textaa/refresh", EPD_BUSY_TIMEOUT_MS);
+
+    if (s_bus_stuck) {
+        textaa_invalidate(&s_textaa);
+        rc = -1;
+    } else {
+        PAL_LOGI(TAG, "text aa refresh done (median=%d)", s_textaa.median);
+    }
+
+    pal_psram_free(bw);
+    pal_psram_free(mask);
+    return rc;
+}
+
+/* ===============================================================
  * 应用层入口
  * =============================================================== */
+
+/* TextAA：分配/释放 13 个平面的 PSRAM（480x800 需 624 KB）。
+ * 只在设置里开启 TextAA 时分配，避免白占内存。 */
+int epd_textaa_enable(bool enabled)
+{
+    if (enabled) {
+        if (s_textaa_ready)
+            return 0;
+        const size_t bytes = (size_t)EPD_ARRAY * TEXTAA_PLANES;
+        uint8_t *storage = (uint8_t *)pal_psram_malloc(bytes);
+        if (storage == NULL) {
+            PAL_LOGE(TAG, "cannot allocate text aa planes (%u bytes)",
+                     (unsigned)bytes);
+            return -1;
+        }
+        textaa_init(&s_textaa, storage, EPD_HEIGHT / 8, EPD_WIDTH);
+        s_textaa_ready = true;
+        PAL_LOGI(TAG, "text aa enabled (%u bytes)", (unsigned)bytes);
+        return 0;
+    }
+    if (s_textaa_ready) {
+        pal_psram_free(s_textaa.storage);
+        memset(&s_textaa, 0, sizeof(s_textaa));
+        s_textaa_ready = false;
+        PAL_LOGI(TAG, "text aa disabled");
+    }
+    return 0;
+}
+
+/* TextAA 上屏。失败返回 -1，调用方应回退到 epd_display_gray4。 */
+int epd_display_textaa(const uint8_t *frame2bpp)
+{
+    int result;
+
+    if (!s_ready || s_bus_stuck || frame2bpp == NULL)
+        return -1;
+    if (!lock())
+        return -1;
+    result = textaa_display_locked(frame2bpp);
+    unlock();
+    return result;
+}
 
 int epd_init(void)
 {

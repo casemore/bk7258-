@@ -10,6 +10,7 @@
 //   reader double   双击确认
 //   reader state    打印当前状态
 //   reader dir      重新扫描 SD 根目录
+//   reader textaa   开关 TextAA（阅读页文字抗锯齿波形），默认关闭
 //
 // 注意：这些命令是**调试后门**，不进产品 UI。
 
@@ -23,9 +24,35 @@
 
 #define TAG "reader.cli"
 
+/* app.cpp 里实现的 C 接口（那里是 C++，用 extern "C" 导出）。 */
+int reader_app_text_aa(void);
+int reader_app_set_text_aa(int enabled);
+
 static void reader_cli_help(void)
 {
-    BK_LOGI(TAG, "reader up|down|ok|back|double|state|dir\r\n");
+    BK_LOGI(TAG, "reader up|down|ok|back|double|state|dir|textaa\r\n");
+}
+
+/* TextAA 开关。开启时分配 13 个平面（480x800 约 624 KB PSRAM），关闭时释放。
+ * 分配失败会保持关闭状态，不影响原来的 4 级灰度路径。 */
+static void reader_cli_textaa(int argc, char **argv)
+{
+    int enable;
+    if (argc >= 3 && os_strcmp(argv[2], "off") == 0) {
+        enable = 0;
+    } else if (argc >= 3 && os_strcmp(argv[2], "on") == 0) {
+        enable = 1;
+    } else {
+        BK_LOGI(TAG, "textaa is %s; usage: reader textaa on|off\r\n",
+                reader_app_text_aa() ? "on" : "off");
+        return;
+    }
+
+    if (reader_app_set_text_aa(enable) != 0) {
+        BK_LOGE(TAG, "cannot switch text aa (allocation failed?); unchanged\r\n");
+        return;
+    }
+    BK_LOGI(TAG, "textaa %s\r\n", enable ? "on" : "off");
 }
 
 static void reader_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
@@ -53,6 +80,8 @@ static void reader_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, c
         reader_ui_dump_state();
     } else if (os_strcmp(cmd, "dir") == 0) {
         reader_ui_rescan();
+    } else if (os_strcmp(cmd, "textaa") == 0) {
+        reader_cli_textaa(argc, argv);
     } else {
         reader_cli_help();
     }

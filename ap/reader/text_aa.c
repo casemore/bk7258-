@@ -1,0 +1,255 @@
+// READER TextAA —— 4 编码 + 电荷跟踪的实现
+//
+// 逐条对齐 Free-Ink SDK 的 X4ProTextAa：
+//   compose()  X4ProTextAa.h:129-155
+//   finish()   X4ProTextAa.h:156-239
+//   textDose() Ssd1677Driver.cpp:1125-1139
+// 语义由 tests/test_text_aa.cpp 对照参考实现验证。
+
+#include "text_aa.h"
+
+#include <string.h>
+
+void textaa_init(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t height)
+{
+    memset(t, 0, sizeof(*t));
+    t->storage = storage;
+    t->wb = width_bytes;
+    t->h = height;
+    t->size = (uint32_t)width_bytes * height;
+}
+
+void textaa_invalidate(textaa_t *t)
+{
+    t->active = false;
+    t->on_panel = false;
+    t->history = false;
+    t->charge_valid = false;
+    t->failed = false;
+    t->median = 0;
+    t->rows[0] = t->rows[1] = 0;
+}
+
+void textaa_begin(textaa_t *t, const uint8_t *bw)
+{
+    t->active = (t->storage != NULL && bw != NULL);
+    t->rows[0] = t->rows[1] = 0;
+    t->failed = false;
+    if (t->active)
+        memcpy(textaa_base(t), bw, t->size);
+}
+
+void textaa_stage(textaa_t *t, unsigned plane, const uint8_t *data,
+                  uint16_t y, uint16_t rows)
+{
+    if (t->storage == NULL || plane > 1)
+        return;
+    /* 未 begin() 就直接喂数据：视作新一轮，计数归零。 */
+    if (!t->active && plane == 0 && y == 0) {
+        t->rows[0] = t->rows[1] = 0;
+        t->failed = false;
+    }
+    if (data == NULL || rows == 0 || y != t->rows[plane] ||
+        y >= t->h || rows > (uint16_t)(t->h - y)) {
+        t->failed = true;
+        return;
+    }
+    memcpy(textaa_low(t) + (size_t)plane * t->size + (size_t)y * t->wb,
+           data, (size_t)rows * t->wb);
+    t->rows[plane] = (uint16_t)(t->rows[plane] + rows);
+}
+
+bool textaa_planes_complete(const textaa_t *t)
+{
+    return !t->failed && t->rows[0] == t->h && t->rows[1] == t->h;
+}
+
+bool textaa_compose(textaa_t *t)
+{
+    if (!t->active || t->failed || t->rows[0] != t->h || t->rows[1] != t->h)
+        return false;
+
+    uint8_t *base = textaa_base(t);
+    uint8_t *lo = textaa_low(t);
+    uint8_t *hi = textaa_high(t);
+    const uint8_t *ink = textaa_ink(t);
+    const uint8_t *hot = textaa_hot(t);
+
+    for (uint32_t i = 0; i < t->size; ++i) {
+        /* 输入：lo/hi 是"该像素是不是灰"的掩码（两个平面各一份）。 */
+        const uint8_t gray = (uint8_t)(lo[i] | hi[i]);
+        /* 基线里不属于灰的部分就是白。 */
+        const uint8_t white = (uint8_t)(base[i] & ~gray);
+        /* 上一屏已经是白、这次还是白 -> 可以保持不动。 */
+        uint8_t hold = t->history ? (uint8_t)(white & ~ink[i]) : 0;
+        /* 电荷过载的像素不能保持，强制驱动一次把电荷放掉。 */
+        if (t->charge_valid)
+            hold &= (uint8_t)~hot[i];
+
+        /* 目标编码 (high, low)：00 黑 / 01 灰 / 10 保持 / 11 白
+         *   黑    low=0 high=0
+         *   灰    low=1 high=0
+         *   保持  low=0 high=1
+         *   白    low=1 high=1
+         *
+         * ★ 不取反。SSD1677 选 LUT 行用的是 (RED<<1)|BW，也就是
+         *   (low<<1)|high —— 不是 (high<<1)|low：
+         *     黑   (0,0) -> 行 0
+         *     保持 (1,0) -> 行 1
+         *     灰   (0,1) -> 行 2
+         *     白   (1,1) -> 行 3
+         *   文字 LUT kX4ProTextSsd1677 的行序正是 0=黑/1=保持/2=灰/3=白，
+         *   与 Free-Ink 的 finish(textDose(0), textDose(2), textDose(1),
+         *   textDose(3)) = finish(black, gray, hold, white) 一致。
+         *
+         *   我之前在这里按位取反，是因为把行索引当成了 (high<<1)|low。
+         *   那样黑->行3(白)、白->行0(黑)、灰->行1(保持)：黑白反了，
+         *   灰落到"保持"行不驱动 —— 正是"黑底白字 + 字空心"的原因。 */
+        lo[i] = (uint8_t)((gray & 0xff) | (white & ~hold));
+        hi[i] = white;
+    }
+    return true;
+}
+
+/* 剂量按 LUT 行索引 code = (low<<1)|high 传入：
+ *   black_dose -> code 0（行 0）
+ *   hold_dose  -> code 1（行 1）
+ *   gray_dose  -> code 2（行 2）
+ *   white_dose -> code 3（行 3） */
+void textaa_finish(textaa_t *t, int black_dose, int hold_dose,
+                   int gray_dose, int white_dose)
+{
+    uint8_t *base = textaa_base(t);
+    uint8_t *lo = textaa_low(t);
+    uint8_t *hi = textaa_high(t);
+    uint8_t *ink = textaa_ink(t);
+    int8_t *charge = textaa_charge(t);
+    uint8_t *hot = textaa_hot(t);
+    /* doses 按 LUT 行索引 code = (low<<1)|high 排列：
+     *   code 0 = 行 0 = 黑
+     *   code 1 = 行 1 = 保持
+     *   code 2 = 行 2 = 灰
+     *   code 3 = 行 3 = 白
+     * 所以调用方必须按 {黑, 保持, 灰, 白} 的顺序传。 */
+    const int doses[4] = {black_dose, hold_dose, gray_dose, white_dose};
+    uint32_t histogram[256];
+    memset(histogram, 0, sizeof(histogram));
+
+    /* nextCharge：先按中位数归一，再加上本帧该编码的剂量。
+     * 归一用 (previous - median) * 998 / 1024，四舍五入——与 OEM 固件
+     * 26110201 (0x421877f6: +512, >>10) 一致。 */
+    const int median = t->median;
+    const bool charge_valid = t->charge_valid;
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < t->size; ++i) {
+        const uint8_t l = lo[i];
+        const uint8_t h = hi[i];
+
+        /* ink 记下"这一屏实际显示的墨"：~high。黑/白/灰都由它区分，
+         * 下一帧的 hold 判断靠它。base 里把灰当白存，与 ink 配合可以
+         * 在后续窗口刷新里区分"灰"和"纯白"。 */
+        ink[i] = (uint8_t)~h;
+        base[i] = (uint8_t)(h | l);
+
+        /* 空白和纯笔画常常整字节 8 个像素状态相同：一次性处理，
+         * 连直方图权重一起加 8。 */
+        if ((l == 0 || l == 0xff) && (h == 0 || h == 0xff)) {
+            uint8_t previous = 0;
+            if (charge_valid)
+                previous = (uint8_t)charge[i * 8];
+            bool uniform = true;
+            if (charge_valid) {
+                for (unsigned bit = 1; bit < 8; ++bit) {
+                    if ((uint8_t)charge[i * 8 + bit] != previous) {
+                        uniform = false;
+                        break;
+                    }
+                }
+            }
+            if (uniform) {
+                /* code = LUT 行索引 = (RED<<1)|BW = (low<<1)|high。
+                 * 整字节统一时取 bit0 即可（8 个像素同码）。 */
+                const unsigned code = (unsigned)((l & 2) | (h & 1));
+                int v = 0;
+                if (charge_valid)
+                    v = ((int)(int8_t)previous - median) * 998 + 512;
+                v = (v >> 10) + doses[code];
+                if (v < -127) v = -127;
+                if (v > 127) v = 127;
+                memset(charge + i * 8, (int)(int8_t)v, 8);
+                histogram[v + 128] += 8;
+                continue;
+            }
+        }
+
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            const unsigned shift = 7 - bit;
+            /* code = LUT 行索引 = (RED<<1)|BW = (low<<1)|high */
+            const unsigned code = (unsigned)(((l >> shift) & 1) * 2 + ((h >> shift) & 1));
+            const int previous = charge_valid ? (int)charge[i * 8 + bit] : 0;
+            int v = 0;
+            if (charge_valid)
+                v = (previous - median) * 998 + 512;
+            v = (v >> 10) + doses[code];
+            if (v < -127) v = -127;
+            if (v > 127) v = 127;
+            charge[i * 8 + bit] = (int8_t)v;
+            ++histogram[v + 128];
+        }
+    }
+
+    /* 中位数：直方图累加到一半（size*8 像素的一半）时的那个值。 */
+    for (int i = 0; i < 256; ++i) {
+        count += histogram[i];
+        if (count > (uint32_t)t->size * 4 - 1) {
+            t->median = i - 128;
+            break;
+        }
+    }
+
+    /* hot 掩码：charge > median + 11 的像素。
+     * 阈值 11 = ceil(10 * 1024 / 998)，OEM 固件的 stock threshold。 */
+    const int threshold = t->median + 11;
+    for (uint32_t i = 0; i < t->size; ++i) {
+        uint8_t mask = 0;
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            if ((int)charge[i * 8 + bit] > threshold)
+                mask |= (uint8_t)(0x80u >> bit);
+        }
+        hot[i] = mask;
+    }
+
+    t->active = false;
+    t->history = true;
+    t->charge_valid = true;
+    t->on_panel = true;
+}
+
+int textaa_dose(const uint8_t *lut, unsigned row)
+{
+    /* 展开 LUT 第 row 行的 10 个 group：
+     *   VS 段 lut[row*10 + group] 每 2 bit 是一个子相位的电平
+     *     1 = VSH1（驱白）  2 = VSL（驱黑）  0 = VSS / 3 = VSH2（不计）
+     *   TP/RP 段 lut[50 + group*5 + phase] 是该子相位的帧数，
+     *   RP lut[50 + group*5 + 4] 是重复次数（实际跑 RP+1 遍）。
+     *
+     * 符号约定照 Free-Ink Ssd1677Driver::textDose()：
+     *   dose += level == 1 ? frames : level == 2 ? -frames : 0;
+     * 即 VSH1 记正、VSL 记负 —— 与"黑为正"的电荷语义相反，因为这是
+     * OEM 固件的电荷模型方向，不是物理驱动方向。 */
+    int dose = 0;
+    for (unsigned group = 0; group < 10; ++group) {
+        const uint8_t levels = lut[row * 10 + group];
+        const int repeats = (int)lut[50 + group * 5 + 4] + 1;
+        for (unsigned phase = 0; phase < 4; ++phase) {
+            const unsigned level = (unsigned)((levels >> (6 - phase * 2)) & 3);
+            const int frames = (int)lut[50 + group * 5 + phase] * repeats;
+            if (level == 1)
+                dose += frames;
+            else if (level == 2)
+                dose -= frames;
+        }
+    }
+    return dose;
+}

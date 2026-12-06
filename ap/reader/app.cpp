@@ -204,7 +204,12 @@ void present_frame() {
 }
 
 /* 灰度上屏。cleanup=true 强制走整屏 combined 波形（显式清残影）；
- * 否则先求脏矩形，小改动走窗口波形，大改动自动退化为整屏。 */
+ * 否则先求脏矩形，小改动走窗口波形，大改动自动退化为整屏。
+ *
+ * TextAA 开启时阅读页文字走 epd_display_textaa()：3 个可见灰阶 + 电荷
+ * 跟踪，未变化的像素不重驱动。它只有整屏路径（依赖逐像素电荷历史，
+ * 不能只刷窗口），所以 cleanup 不影响它。失败自动回退到 4 级 combined，
+ * 不会因为 TextAA 出问题而看不了书。 */
 void present_gray(bool cleanup) {
   if (!epd_is_ready() || g_gray_frame == nullptr) return;
   if (g_present_batch_depth > 0) return;
@@ -218,8 +223,17 @@ void present_gray(bool cleanup) {
     return;
   }
 
-  const int ret = cleanup ? epd_display_gray4(g_gray_frame)
-                          : epd_display_gray4_partial(g_gray_frame);
+  int ret;
+  if (reader::display::reader_text_aa()) {
+    ret = epd_display_textaa(g_gray_frame);
+    if (ret != 0) {
+      PAL_LOGW(TAG, "text aa refresh failed (%d); falling back to 4-gray", ret);
+      ret = epd_display_gray4(g_gray_frame);
+    }
+  } else {
+    ret = cleanup ? epd_display_gray4(g_gray_frame)
+                  : epd_display_gray4_partial(g_gray_frame);
+  }
   if (ret != 0) {
     PAL_LOGE(TAG, "epd gray refresh failed: %d", ret);
     return;
@@ -1215,6 +1229,19 @@ extern "C" void reader_ui_rescan(void) {
   PAL_LOGI(TAG, "rescan: %s (%d entries)", reader_err_name(result),
            static_cast<int>(g_ui.browser().entries().size()));
   render_current(g_ui);
+}
+
+/* TextAA 开关（给 reader_cli.c 的 C 接口）。开启时先分配 13 个平面
+ * （480x800 约 624 KB PSRAM），分配失败就保持关闭并返回 -1，不影响
+ * 原来的 4 级灰度路径。 */
+extern "C" int reader_app_text_aa(void) {
+  return reader::display::reader_text_aa() ? 1 : 0;
+}
+
+extern "C" int reader_app_set_text_aa(int enabled) {
+  if (epd_textaa_enable(enabled != 0) != 0)
+    return -1;
+  return reader::display::set_reader_text_aa(enabled != 0) == READER_OK ? 0 : -1;
 }
 
 }  // namespace

@@ -26,6 +26,15 @@ bool reader_gray_antialias();
 reader_err_t set_reader_gray_antialias(bool enabled);
 reader_err_t toggle_reader_gray_antialias();
 
+// Reading-page text antialiasing waveform. false = the existing 4-level
+// combined LUT (one activation, 80 frames, every pixel driven to its target
+// gray); true = TextAA (3 visible levels, 4-frame waveform, charge tracking
+// so unchanged pixels are not re-driven). Default off: the 4-level path is
+// unchanged and stays the fallback.
+bool reader_text_aa();
+reader_err_t set_reader_text_aa(bool enabled);
+reader_err_t toggle_reader_text_aa();
+
 bool inverted();
 reader_err_t set_inverted(bool enabled);
 reader_err_t toggle_inverted();

@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -83,6 +84,18 @@ int epd_display_gray4(const uint8_t *frame2bpp);
 int epd_display_gray4_partial(const uint8_t *frame2bpp);
 int epd_display_image_gray4(const uint8_t *frame16);
 int epd_display_gray16(const uint8_t *frame16);
+
+/* ── TextAA（阅读页文字抗锯齿，可选）──────────────────────────────
+ *
+ * 与上面的 4 级灰度是两条独立路线：4 级每像素都驱动到目标灰阶（80 帧）；
+ * TextAA 只有 3 个可见灰阶（黑/一个灰/白），靠"保持"编码跳过未变化的
+ * 像素，4 帧波形 + 逐像素电荷跟踪防残影。
+ *
+ * 4 级输入会收敛成 3 级：两个中间灰（1 和 2）合并成那一个灰阶。
+ *
+ * 需先 epd_textaa_enable(true) 分配 13 个平面（480x800 约 624 KB PSRAM）。 */
+int epd_textaa_enable(bool enabled);
+int epd_display_textaa(const uint8_t *frame2bpp);
 
 /* 释放 gray shadow（PSRAM 回收钩子/字体切换前调用）。 */
 void epd_release_gray_shadow(void);

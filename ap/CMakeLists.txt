@@ -20,6 +20,7 @@ set(srcs
     reader/reader_ipc.c
     reader/touch_probe.c
     reader/epd_driver.c
+    reader/text_aa.c
 
     pal/pal_err.c
     pal/pal_time.c
