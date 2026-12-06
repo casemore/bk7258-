@@ -926,6 +926,9 @@ static void trigger_custom_gray(const char *step, uint8_t option,
     Epaper_wait_busy(step, timeout_ms);
 }
 
+/* 定义在图片灰度段；epd_display_image_gray4 / epd_display_gray16 都要用。 */
+static void mono_fast_clear_white(void);
+
 /* 校准矩阵的 4 级图像刷新：先整屏擦白，再按灰度桶逐个重建。
  * frame16: 0=黑 .. 15=白。 */
 int epd_display_image_gray4(const uint8_t *frame16)
@@ -955,6 +958,15 @@ int epd_display_image_gray4(const uint8_t *frame16)
     s_mono_baseline_valid = false;
     /* 图片通路把 0x26 改成了灰度平面的一部分：TextAA 记的屏上状态过期。 */
     leave_textaa(false);
+
+    /* ★ 先走一次 1bpp FAST 白屏（见 mono_fast_clear_white 的说明）：
+     * 4 级通路原先只有下面这段 6 帧自定义擦除，压不掉 TextAA 的中间灰。 */
+    mono_fast_clear_white();
+    if (s_bus_stuck) {
+        pal_psram_free(plane);
+        unlock();
+        return -1;
+    }
 
     /* 公共整屏擦除：每个像素先过 6 帧 VSL，再重建校准灰度。 */
     prepare_custom_gray();
@@ -1014,71 +1026,31 @@ int epd_display_image_gray4(const uint8_t *frame16)
     return rc;
 }
 
-/* VSL 擦黑：把屏上每个像素压到同一个黑，给 16 灰度矩阵一个统一的起点。
+/* ★ 打开图片前的 1bpp FAST 白屏：两条图片通路（4 级 / 16 级）的统一入口。
  *
  * ── 为什么需要 ────────────────────────────────────────────────────
  *
- * 16 灰度矩阵的每一级都靠绝对剂量序列得到灰阶。以最浅的 level 15 为例：
- *   6 帧 VSL（驱黑）+ 32 帧 VSH1（驱白）+ 40 帧 VSL（驱黑）
- *   净 = 46 驱黑 − 32 驱白 = 净驱黑 14
- * 这个序列假设起点是"完全擦白"。参考实现 refresh_16gray 的注释写明：
- *   "every pixel starts the matrix doses from a fully scrubbed white"
+ * 灰度矩阵的每一级都靠绝对剂量序列得到灰阶，它假设起点是"完全擦白"。
+ * 关掉 TextAA 时这个前提天然成立：进图片通路前最后一次刷新是 1bpp 局刷
+ * （EPD_Dis_PartAll 走 OTP 波形），屏上只有纯白和纯黑。
  *
- * 以前这个前提天然成立：进图片通路前最后一次刷新是 1bpp 局刷
- * （EPD_Dis_PartAll 走 OTP 波形），屏上只有纯白和纯黑，6 帧 VSL lead-in
- * 足够把两者压到同一个黑。
+ * 开了 TextAA 之后屏上有真正的中间灰 —— "保持"编码让上一屏已是目标状态的
+ * 像素完全不驱动，墨量取决于历史，各像素不一致。矩阵的 6 帧 lead-in 从"灰"
+ * 起跑压不平，浅色区起点偏灰，净剂量算得对但起点错了，结果发脏/残影。
  *
- * UI 改走 TextAA 之后屏上有了真正的中间灰 —— TextAA 的"保持"编码让上一屏
- * 已是目标状态的像素完全不驱动，墨量取决于历史，各像素不一致。6 帧 VSL
- * 从"灰"起跑压不到同样的黑，矩阵的浅色区起点偏灰，净剂量算出来一样但
- * 结果发脏。
+ * 修法就是最直接的一条：进图片通路前先老老实实刷一次 1bpp FAST 白屏。
+ * EPD_Update_Fast() 走厂方 WS_80_127 波形（0x24/0x26 都是白），屏上无论
+ * 原来是黑、白还是中间灰，都被重置到同一个干净的白。
  *
- * ── 参数 ─────────────────────────────────────────────────────────
- *
- * 40 帧 VSL，取自参考实现 GRAY_ERASE_FRAMES。所有像素都选 row0（两个平面
- * 都写 0），row0 = pack_phases(2,0,0,0) 即纯 VSL 驱黑，没有任何 VSH1 回程。
- * 帧率 0x8f 与矩阵一致，擦黑和随后的剂量在同一时间基线上。 */
-static void vsl_erase_to_black(void)
+ * ── 试过但无效的做法（不要重走）──────────────────────────────────
+ *   - 手搓 LUT 的 40 帧自定义擦除（VSL 擦黑 / 净驱白），在自定义 LUT 上
+ *     压不掉 TextAA 的中间灰；
+ *   - 显式写 0x03/0x04/0x2C 模拟寄存器（原以为 VCOM 继承 0x14 是主因）；
+ *   - 每次激活前单独 0x22=0xC0 上电（booster 爬坡期欠驱动）。
+ * 上面三条都让寄存器"更正确"，但都没把墨从屏上赶走 —— 真正管用的是厂方
+ * 1bpp 波形本身。 */
+static void mono_fast_clear_white(void)
 {
-    uint8_t lut[EPD_LUT_REG_BYTES];
-    static const uint8_t source[3] = {0x41, 0xA8, 0x32};  /* VSH1/VSH2/VSL */
-
-    memset(lut, 0, sizeof(lut));
-    lut[0] = pack_phases(2, 0, 0, 0);   /* row0：纯 VSL 驱黑 */
-    lut[30] = pack_phases(0, 0, 0, 0);  /* row3：零驱动（不会被选） */
-    lut[40] = pack_phases(0, 0, 0, 0);  /* VCOM 保持 DCVCOM */
-    lut[50] = 40;                       /* 子相位 A：40 帧 VSL */
-    lut[51] = 1;                        /* 其余子相位给合法时序值 */
-    lut[54] = 0;                        /* RP = 0 -> 这一相只跑一次 */
-    apply_lut_frame_rate(lut);          /* 0x8f，与矩阵一致 */
-
-    prepare_custom_gray();
-    EPD_W21_WriteCMD(0x04);
-    EPD_W21_WriteDATAS(source, sizeof(source));
-    load_custom_gray_lut(lut);
-
-    /* 两个平面都写 0：选行 (0x26<<1)|0x24 = 0 -> row0 纯驱黑。 */
-    write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
-    EPD_W21_WriteCMD(0x24);
-    write_repeat(0x00);
-    write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
-    EPD_W21_WriteCMD(0x26);
-    write_repeat(0x00);
-    trigger_custom_gray("vsl erase to black", 0xc7, EPD_GRAY16_MAX_TIMEOUT_MS);
-}
-
-/* 厂方快速波形清屏：0x24/0x26 都写白，再走 WS_80_127 快刷。
- * 16 级灰度用它把每个像素重置到完全干净的白。
- *
- * 先跑一次 VSL 擦黑：TextAA 之后屏上有真正的中间灰，矩阵的 6 帧 VSL
- * lead-in 压不平它们（见 vsl_erase_to_black 的说明）。擦黑 + 厂方快刷白
- * 之后，每个像素都从同一个干净的白起跑，矩阵的绝对剂量序列才成立。 */
-static void vendor_fast_clear_white(void)
-{
-    vsl_erase_to_black();
-    if (s_bus_stuck)
-        return;
-
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x24);
     write_repeat(0xFF);
@@ -1179,10 +1151,13 @@ int epd_display_gray16(const uint8_t *frame16)
     ram1 = planes;
     ram2 = planes + EPD_ARRAY;
 
-    /* 矩阵剂量前先走厂方快速波形清屏。 */
-    vendor_fast_clear_white();
-    s_mono_baseline_valid = false;
+    /* 先作废 TextAA 的面板/电荷历史，再开始任何控制器复位或擦屏。
+     * 此后每一步都可能改变面板状态；不能等清屏完成后才宣布旧历史失效。 */
     leave_textaa(false);
+    s_mono_baseline_valid = false;
+
+    /* 矩阵剂量前先走一次 1bpp FAST 白屏，建立绝对波形起点。 */
+    mono_fast_clear_white();
     if (s_bus_stuck) {
         pal_psram_free(planes);
         unlock();
@@ -1403,6 +1378,35 @@ static bool s_textaa_restore_owed = false;
  * "图"，所以取反。FULL/FAST/图片通路自己重写两个平面，不需要这一步。
  *
  * 调用方必须已持锁。 */
+/* 显式下电：0x3C=0x80 -> 0x22=0x03 -> 0x20，等 200ms 再等 BUSY。
+ *
+ * 0x22 的 bit1/bit0 是 ANALOG_OFF | CLOCK_OFF：关模拟电源轨（VGH/VGL）和
+ * 内部振荡器。纯命令，不碰 GPIO —— 本板 EPD 只有 SPI + DC/RST/BUSY 六根脚，
+ * 没有面板电源使能脚（board_pins.h），3.3V 常供，下电只能靠控制器内部关轨。
+ *
+ * 照 Free-Ink Ssd1677Driver::powerOffController()。
+ *
+ * ── 为什么 TextAA 需要它 ────────────────────────────────────────────
+ * 单色通路用的 0xC7 / 0xFF 都带 ANALOG_OFF|CLOCK_OFF，刷新后自动下电；
+ * TextAA 用的 0xCC 低两位是 00，是唯一一条刷新后还带电的通路。参考实现在
+ * TextAA 波形跑完后显式调 powerOffController()，本工程漏了这一步。
+ *
+ * 带电状态下：
+ *   - 下一次刷新的 prepare_custom_gray() 硬件复位是"热复位"，拉不回 OTP 校准值；
+ *   - textaa_finish() 的电荷记账假设每次刷新结束都下电；
+ *   - 断电后 FPC 上任何扰动都会把残余电荷推到像素上（碰线浮现脏色）。
+ */
+static void epd_power_off(void)
+{
+    EPD_W21_WriteCMD(0x3C);
+    EPD_W21_WriteDATA(0x80);   /* 边框固定 VSS，不跟着 LUT 跳 */
+    EPD_W21_WriteCMD(0x22);
+    EPD_W21_WriteDATA(0x03);   /* ANALOG_OFF | CLOCK_OFF */
+    EPD_W21_WriteCMD(0x20);
+    pal_delay_ms(200);
+    Epaper_wait_busy("power_off", EPD_BUSY_TIMEOUT_MS);
+}
+
 static void leave_textaa(bool need_old_plane)
 {
     const bool owed = s_textaa_restore_owed;
@@ -1544,28 +1548,38 @@ static int textaa_alloc_inputs(uint8_t **bw, uint8_t **mask)
  * 只在设置里开启 TextAA 时分配，避免白占内存。 */
 int epd_textaa_enable(bool enabled)
 {
+    if (!lock())
+        return -1;
     if (enabled) {
-        if (s_textaa_ready)
+        if (s_textaa_ready) {
+            unlock();
             return 0;
+        }
         const size_t bytes = (size_t)EPD_ARRAY * TEXTAA_PLANES;
         uint8_t *storage = (uint8_t *)pal_psram_malloc(bytes);
         if (storage == NULL) {
             PAL_LOGE(TAG, "cannot allocate text aa planes (%u bytes)",
                      (unsigned)bytes);
+            unlock();
             return -1;
         }
         textaa_init(&s_textaa, storage, EPD_HEIGHT / 8, EPD_WIDTH);
         s_textaa_ready = true;
         PAL_LOGI(TAG, "text aa enabled (%u bytes)", (unsigned)bytes);
+        unlock();
         return 0;
     }
     if (s_textaa_ready) {
+        /* 释放 TextAA 缓冲前先恢复其欠写的 0x26 单色旧帧。
+         * 这与后续局刷离开 TextAA 时的基线修复一致。 */
+        leave_textaa(true);
         pal_psram_free(s_textaa.storage);
         memset(&s_textaa, 0, sizeof(s_textaa));
         s_textaa_ready = false;
         s_textaa_restore_owed = false;
         PAL_LOGI(TAG, "text aa disabled");
     }
+    unlock();
     return 0;
 }
 
