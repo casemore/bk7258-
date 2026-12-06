@@ -80,6 +80,10 @@ uint32_t g_gray_presented_hash = 0;
 extern bool g_presented;
 extern uint32_t g_presented_hash;
 
+/* reclaim_gray_buffers() 为了给大字体腾出连续块，释放过 TextAA 平面和
+ * UI 灰阶层。字体加载完之后要按当前设置补回来。 */
+bool g_aa_buffers_reclaimed = false;
+
 reader_err_t ensure_gray_frame() {
   if (g_gray_frame != nullptr) return READER_OK;
   g_gray_frame = static_cast<uint8_t*>(pal_psram_malloc(EPD_GRAY_BYTES));
@@ -148,18 +152,30 @@ bool apply_aa_setting(bool enabled) {
   return reader::display::set_reader_gray_antialias(enabled) == READER_OK;
 }
 
-/* 可安全回收的大块：灰度帧和 UI 灰阶层都能按需重建。
- * 只给字体 PSRAM 分配失败时使用；不碰阅读会话/索引。
+/* 可安全回收的大块。给字体 PSRAM 分配失败时使用；不碰阅读会话/索引。
  *
- * AA 已经关掉时把 TextAA 的 624 KB 也一并放掉：设置页里"关抗锯齿"会先翻
- * 开关再切 1bpp 字库，这一步的字体分配必须能看到那 624 KB。AA 开着时不能
- * 动它（正在用的波形平面）。 */
+ * ── 为什么必须无条件释放 TextAA 平面 + UI 灰阶层 ──────────────────
+ *
+ * FreeRTOS heap_4 只合并**相邻**空闲块，不会移动已分配的块。所以堆里的
+ * 常驻块会把空闲空间切成几段，任何一个单块都可能装不下大字体位图 —— 即使
+ * 空闲总量绰绰有余。实测：AP heap 14.93 MB，free 14.88 MB，但最大单块
+ * < 8.75 MB，于是 8.75 / 9.09 / 10.74 MB 的字库全部 NO_MEM，而 5.33 MB
+ * 的能加载。
+ *
+ * 卡在堆中间的就是这三个常驻块：TextAA 平面 624 KB + UI 灰阶层 96 KB
+ * + u8g2 tile 48 KB = 768 KB（与 free 的差值 773 KB 精确吻合，差 5 KB
+ * 是块头）。tile 缓冲是 u8g2 后端常驻的，动不了；另外两个是纯派生状态，
+ * 释放后由 apply_pending_actions() 里的 apply_aa_setting() 重建。
+ *
+ * 字体切换发生在设置页（屏幕上是 UI 画面，不是阅读页），此刻释放 TextAA
+ * 平面不会丢任何东西：textaa_invalidate() 本来就在每次非 TextAA 刷屏后
+ * 作废它，下次刷新按"无 history"全屏驱动重建基线。 */
 void reclaim_gray_buffers() {
   release_gray_frame();
-  if (!reader::display::reader_gray_antialias()) {
-    release_ui_gray();
-    epd_textaa_enable(false);
-  }
+  release_ui_gray();
+  epd_textaa_enable(false);
+  /* 记下来：字体加载完之后 apply_pending_actions() 要把 AA 缓冲补回来。 */
+  g_aa_buffers_reclaimed = true;
 }
 
 uint32_t gray_frame_checksum() {
@@ -979,12 +995,16 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
     g_next_refresh = EPD_REFRESH_FAST;
   }
 
-  if (ui.take_settings_changed()) {
+  if (ui.take_settings_changed() || g_aa_buffers_reclaimed) {
     PAL_LOGI(TAG, "display/font settings changed");
     invalidate_prefetch();
     /* 「灰度抗锯齿」在 menu.cpp 里只翻了持久化开关；TextAA 平面和 UI 灰阶层
      * 的分配/释放在这里跟上。字体切换已经在 on_input() 里做完了，所以这里
-     * 拿到的是最终状态。 */
+     * 拿到的是最终状态。
+     *
+     * g_aa_buffers_reclaimed：reclaim_gray_buffers() 为了让大字体拿到连续块
+     * 释放过 AA 缓冲（设置没变也要补回来），否则 AA 会在字体切换后静默失效。 */
+    g_aa_buffers_reclaimed = false;
     if (!apply_aa_setting(reader::display::reader_gray_antialias())) {
       PAL_LOGE(TAG, "cannot apply AA setting; staying on mono path");
     }
@@ -1362,16 +1382,24 @@ extern "C" int reader_app_start(void) {
     return -1;
   }
 
-  /* 「灰度抗锯齿」= TextAA：按保存的设置分配/释放 TextAA 平面 + UI 灰阶层。
-   * 分配失败时 apply_aa_setting() 会把设置改回关闭并落盘。
-   * 字体轮换按 bpp 分组：AA 关 → 只用 1bpp 字库，开 → 只用 2bpp。
-   * 在扫描/恢复字体之前设定，discover_sd_fonts() 才能挑对变体。 */
-  apply_aa_setting(reader::display::reader_gray_antialias());
-  reader::font::set_required_bpp(reader::display::reader_gray_antialias() ? 2 : 1);
+  /* 字体轮换按 bpp 分组：AA 关 → 只用 1bpp 字库，开 → 只用 2bpp。
+   * 在扫描/恢复字体之前设定，discover_sd_fonts() 才能挑对变体。
+   *
+   * 钩子必须在分配 AA 缓冲**之前**挂上：set_required_bpp() 加载字体时会先
+   * 调 release_reader_working_set() 把 TextAA 平面和 UI 灰阶层释放掉（给大
+   * 字体腾出连续块），所以 AA 缓冲要在字体确定之后再分配。 */
   reader::font::set_font_switch_prepare_hook(release_reader_working_set);
-  /* 字库分配失败时只回收灰度帧/UI 灰阶层：它们都能量建，不能动阅读会话，
-   * 也不能动 TextAA 平面（AA 开着时它必须一直在）。 */
+  /* 字库分配失败时的兜底回收：灰度帧 + UI 灰阶层 + TextAA 平面都是纯派生
+   * 状态，能量建；阅读会话和索引不能动。 */
   reader::font::set_psram_reclaim_hook(reclaim_gray_buffers);
+
+  reader::font::set_required_bpp(reader::display::reader_gray_antialias() ? 2 : 1);
+
+  /* 「灰度抗锯齿」= TextAA：按保存的设置分配 TextAA 平面（624 KB）+
+   * UI 灰阶层（96 KB）。放在字体之后 —— 上面的钩子可能已经把它们释放过。
+   * 分配失败时 apply_aa_setting() 会把设置改回关闭并落盘。 */
+  g_aa_buffers_reclaimed = false;
+  apply_aa_setting(reader::display::reader_gray_antialias());
 
   if (reader_sdcard_mount() != 0) {
     PAL_LOGW(TAG, "SD not mounted; browser will be empty");
