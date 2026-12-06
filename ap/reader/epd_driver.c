@@ -1015,9 +1015,28 @@ int epd_display_image_gray4(const uint8_t *frame16)
 }
 
 /* 厂方快速波形清屏：0x24/0x26 都写白，再走 WS_80_127 快刷。
- * 16 级灰度用它把每个像素重置到完全干净的白。 */
+ * 16 级灰度用它把每个像素重置到完全干净的白。
+ *
+ * ★ 必须先硬复位并恢复温度/边框寄存器。
+ *
+ * 这个函数以前没有复位，因为它总是跟在 EPD_Dis_PartAll() 之后 —— 后者
+ * 自带硬件复位 + 0x18=0x80 + 0x3C=0x80，寄存器本来就是干净的。UI 改走
+ * TextAA 之后这个前提没了：textaa_display_locked() 留下的是 0x3C=0xC0
+ * （border hold at VCOM）和 0x21=0x00（两个平面都参与），清屏沿用它们
+ * 就会按错误的模式解释 0x26，表现为白场不干净、浅色发脏。
+ *
+ * 参考实现 Ssd1677Driver::refresh_vendor_fast() 第一行就是 reset()，
+ * 正是这个原因。这里只做最小必要：硬复位 + 恢复 0x18/0x3C，与
+ * prepare_custom_gray() 的前置一致，不引入别的屏的初始化序列。 */
 static void vendor_fast_clear_white(void)
 {
+    Epaper_wait_busy("vendor-clear/pre-reset", EPD_BUSY_TIMEOUT_MS);
+    hardware_reset_pulse();
+    EPD_W21_WriteCMD(0x18);
+    EPD_W21_WriteDATA(0x80);
+    EPD_W21_WriteCMD(0x3C);
+    EPD_W21_WriteDATA(0x80);
+
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x24);
     write_repeat(0xFF);
