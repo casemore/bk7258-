@@ -1378,13 +1378,20 @@ static bool s_textaa_restore_owed = false;
  * "图"，所以取反。FULL/FAST/图片通路自己重写两个平面，不需要这一步。
  *
  * 调用方必须已持锁。 */
-/* 显式下电：0x3C=0x80 -> 0x22=0x03 -> 0x20，等 200ms 再等 BUSY。
+/* 显式下电：0x3C=0x80 -> 0x22=0x03 -> 0x20，等 1ms 再等 BUSY。
  *
  * 0x22 的 bit1/bit0 是 ANALOG_OFF | CLOCK_OFF：关模拟电源轨（VGH/VGL）和
  * 内部振荡器。纯命令，不碰 GPIO —— 本板 EPD 只有 SPI + DC/RST/BUSY 六根脚，
  * 没有面板电源使能脚（board_pins.h），3.3V 常供，下电只能靠控制器内部关轨。
  *
  * 照 Free-Ink Ssd1677Driver::powerOffController()。
+ *
+ * ── 等待时间：1ms ──────────────────────────────────────────────────
+ * Free-Ink 的 200ms 是 X4 Pro 的量产实测下电时间；但它给 picco 板走的是
+ * `powerOffController(bus, 1)`，注释写明"idle shutdown uses BUSY, with one
+ * tick for command propagation" —— 固定延时只是为了给命令一点传播时间，真正
+ * 的下电完成由随后的 waitBusy() 判断。本工程本来就每步都轮询 BUSY，所以
+ * 用 1ms：每次 TextAA 刷新少等约 200ms。
  *
  * ── 为什么 TextAA 需要它 ────────────────────────────────────────────
  * 单色通路用的 0xC7 / 0xFF 都带 ANALOG_OFF|CLOCK_OFF，刷新后自动下电；
@@ -1403,7 +1410,7 @@ static void epd_power_off(void)
     EPD_W21_WriteCMD(0x22);
     EPD_W21_WriteDATA(0x03);   /* ANALOG_OFF | CLOCK_OFF */
     EPD_W21_WriteCMD(0x20);
-    pal_delay_ms(200);
+    pal_delay_ms(1);           /* 命令传播；下电完成由下面的 waitBusy 判断 */
     Epaper_wait_busy("power_off", EPD_BUSY_TIMEOUT_MS);
 }
 
@@ -1516,6 +1523,15 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
         textaa_invalidate(&s_textaa);
         rc = -1;
     } else {
+        /* ★ 下电。0x22=0xCC 的低两位是 00，不带 ANALOG_OFF|CLOCK_OFF，
+         * 所以 TextAA 是唯一一条刷新后还带电的通路；单色通路的 0xC7/0xFF
+         * 每次都自带下电。这里补齐，让"TextAA -> 图片"变成冷启动。
+         *
+         * 控制器 RAM 保留（0x22=0x03 只关模拟轨，不是 0x10 深睡），
+         * 局刷的 0x26 基线不受影响。TextAA 自己的 ink[]/charge[] 在
+         * PSRAM 里，更与控制器 RAM 无关。 */
+        epd_power_off();
+
         /* 屏上现在是 TextAA 画面：0x26 里是 low 平面，局刷前必须重建。 */
         s_textaa_restore_owed = true;
         PAL_LOGI(TAG, "text aa refresh done (median=%d)", s_textaa.median);
