@@ -1694,29 +1694,14 @@ int epd_init(void)
     if (!lock())
         return -1;
 
-    /* 上电必须先跑一次厂商 1bpp 波形完成初始化，再交给 TextAA。
+    /* 上电只做硬件复位 + 配置，不刷屏。
      *
-     * ── 为什么 ────────────────────────────────────────────────────
      * 例程 loop() 开场是 EPD_HW_Init -> WhiteScreen_White -> delay(1s) ->
-     * EPD_HW_Init_Fast -> 写基线。本工程为了开机少闪几次，只保留了
-     * EPD_HW_Init()，首屏交给 app 以 EPD_REFRESH_FAST 刷出。
-     *
-     * 但 app 的 present_frame() 在 AA 开启时直接走 epd_display_textaa_dual()，
-     * g_next_refresh 里的 EPD_REFRESH_FAST 被忽略 —— 于是 AA 开着时整个
-     * 生命周期里从来没跑过一次厂商 1bpp 波形，首屏就是 TextAA 的
-     * 0x22=0xCC + 自定义 LUT。
-     *
-     * 实机对照实验：关掉 AA 按 reset，开机首屏走厂商 WS_80_127，之后图片
-     * 正常；开着 AA 首屏走 TextAA，之后图片发脏。唯一差别就是"开机有没有
-     * 跑过一次厂商波形"。
-     *
-     * 另外 hw_init_common() 没有 0x46/0x47 自动清 RAM（crosspoint 与
-     * Free-Ink 的 init 都有），复位后 0x24/0x26 内容不确定。厂商波形对此
-     * 不敏感（自己把同一幅图写进两个平面），TextAA 首帧的绝对剂量序列
-     * 却没有校准过的起点。
-     *
-     * 所以这里补上：先 0x46/0x47 把两个平面填白，再跑一次厂商整屏白。
-     * 代价是开机多闪一次。 */
+     * EPD_HW_Init_Fast -> 写基线，一共闪三次（两次整屏 + 一次快刷）。
+     * 本工程开机后紧接着就显示主菜单，所以这里只保留 EPD_HW_Init；
+     * 首屏由 app 以 EPD_REFRESH_FAST 一次刷出（约 1.7s，只闪一次）。
+     * FAST 波形用到的 LUT 由 EPD_Update_Fast() 自己写，不依赖
+     * EPD_HW_Init_Fast()（它尾部 0x22=0x91 会额外触发一次刷屏）。 */
     s_bus_stuck = false;
     s_mono_baseline_valid = false;
     /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废。 */
@@ -1728,31 +1713,6 @@ int epd_init(void)
         unlock();
         return -1;
     }
-
-    /* 0x46/0x47：自动把 BW / RED RAM 填成白（0xF7），各等一次 BUSY。
-     * 照 crosspoint initDisplayController() 与 Free-Ink initController()。 */
-    EPD_W21_WriteCMD(0x46);
-    EPD_W21_WriteDATA(0xF7);
-    Epaper_READBUSY("init/auto-write-bw");
-    EPD_W21_WriteCMD(0x47);
-    EPD_W21_WriteDATA(0xF7);
-    Epaper_READBUSY("init/auto-write-red");
-    if (s_bus_stuck) {
-        unlock();
-        return -1;
-    }
-
-    /* 厂商整屏白：0x24 写白 + EPD_Update()（WS_20_80 温度曲线）。
-     * 把屏上电时的随机电荷状态重置成确定的"完全擦白"，这才是 TextAA
-     * 自定义 LUT 剂量序列的合法起点。 */
-    write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
-    EPD_WhiteScreen_White();
-    if (s_bus_stuck) {
-        unlock();
-        return -1;
-    }
-    /* 0x24 写了白，0x26 也是白（0x47 填的），单色局刷基线成立。 */
-    s_mono_baseline_valid = true;
 
     s_ready = true;
     unlock();
