@@ -84,6 +84,21 @@ SDK 顶层以 Apache-2.0 发布，但其中 `ap/components/bk_trustengine/` 下�
 | TJpgDec (tjpgd) | R0.03, (C) ChaN 2021 | ChaN 自由软件条款：可自由使用/修改/再分发于个人、非盈利或商业产品，风险自负；再分发源码须保留版权声明 |
 | stb_image | v2.30, Sean Barrett | 双许可，MIT 或 Unlicense（本项目按 MIT 使用） |
 | miniz | 2.1.0, Rich Geldreich | Public Domain (Unlicense) |
+| u8g2 | 2.37.1, olikraus | BSD-2-Clause（全文见 `ap/reader/third_party/u8g2/LICENSE`） |
+
+u8g2 已按本项目需要裁剪（只保留图形能力），与上游的差异：
+
+- 不含 `u8g2_fonts.c` / `u8x8_fonts.c`（字体表）：本项目文字由 `reader_font`
+  的 Noto 字库渲染，u8g2 的字体格式与之不兼容。
+- 不含 `u8g2_d_setup.c`：数百个具体显示屏的 setup 函数，本项目用自建的
+  纯内存后端（见 `ap/reader/ui_gfx.cpp`）。
+- 不含 `u8g2_message.c` / `u8g2_selection_list.c` / `u8g2_input_value.c` /
+  `u8g2_button.c` / `u8log*.c`：交互式对话框，依赖 u8sl_* 字符串列表与菜单
+  事件循环；本工程触摸输入走自己的 gesture/hit_test。
+- 不含 `u8g2_d_memory.c`：为各种屏幕尺寸内置的静态缓冲（274 KB .bss），
+  本项目自备 tile 缓冲。
+
+裁剪后共 24 个 C 文件，上游 2.37.1 的其余源码未作修改。
 
 SDK 内含（未修改，随 SDK 一同分发）：
 

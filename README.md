@@ -46,7 +46,7 @@ projects/reader/
 │   │   ├── image_scale.* / image_frame16.* / image_dither.*
 │   │   ├── bmp_decoder.*      # 独立 BMP 解码（1/2/24-bit）
 │   │   ├── epub/              # ZIP/deflate、XHTML→文本、缓存、插图（JPEG/BMP）
-│   │   ├── third_party/       # tjpgd（baseline JPEG）、stb（progressive 兜底）、miniz
+│   │   ├── third_party/       # tjpgd（baseline JPEG）、stb（progressive 兜底）、miniz、u8g2（图形）
 │   │   ├── touch/             # 驱动封装 + 手势 + 命中测试
 │   │   ├── wifi_*.cpp         # SoftAP + HTTP 传书
 │   │   └── reader_sdcard.[ch] # SD 挂载与目录枚举
@@ -101,11 +101,11 @@ python3 projects/reader/tools/flash_table.py
 ./projects/reader/tests/run_host_tests.sh
 ```
 
-当前 **20 项全绿**（`run_host_tests.sh` 的 `passed: 20`）：
+当前 **22 项全绿**（`run_host_tests.sh` 的 `passed: 22`）：
 
 - 基础内核：text_codec / chapter_detector / dirty_rect / text_layout /
   reader_index / index_pipeline / gesture / image_pipeline / wifi_http /
-  **file_browser**；
+  **file_browser** / **ui_gfx**（u8g2 图形适配层）；
 - EPUB 提取：epub_xml / epub_marker / epub_zip / epub_meta / epub_html /
   epub_layout / epub_cache / epub_fixtures / **epub_image**；
 - pytest（Python 原型）。
