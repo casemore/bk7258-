@@ -1077,23 +1077,70 @@ static void ssd1677_vendor_init(void)
     }
 }
 
+/* 净驱白清屏：把屏上每个像素（含 TextAA 留下的中间灰）真正驱到白。
+ *
+ * ── 为什么不能用 WS_80_127 ────────────────────────────────────────
+ *
+ * WS_80_127 的四行波形完全相同：先 36 帧 VSH1 驱白，再 36 帧 VSL 驱黑，
+ * 净驱动电荷 = 0。它靠"来回振荡"打散残影，对已经是纯白的像素有效 —— 这
+ * 正是旧固件的前提（进图片通路前屏上是 1bpp）。
+ *
+ * UI 改走 TextAA 之后屏上有了真正的中间灰，净电荷 0 意味着清屏后灰阶
+ * 像素仍然是灰的。16 灰度矩阵从这个"灰"而不是"白"起跑，浅色区就带着
+ * 上一页的墨 —— 表现为浅色发脏。
+ *
+ * ── 这张 LUT ─────────────────────────────────────────────────────
+ *
+ * 只填 row0（清屏时 0x24=0x26=0x00，选行 (0x26<<1)|0x24 = 0）：4 个子相位
+ * 全部 VSH1 驱白，10 帧 x 4 = 40 帧纯驱白，净驱白 +40，没有任何 VSL 回程
+ * 把墨带回来。row3（0x24=0x26=0xFF）填零驱动以防万一。
+ *
+ * 帧率用 0x8f，与 16 灰度矩阵一致 —— 清屏和随后的矩阵剂量在同一个时间
+ * 基线上，40 帧的时长与矩阵的单次激活相当。
+ *
+ * VSH1/VSL/VCOM 走 0x04/0x2C，与矩阵剂量同一组值（0x4b/0xa8/0x32/0x30）。 */
+static void textaa_gray_to_white_clear(void)
+{
+    uint8_t lut[EPD_LUT_REG_BYTES];
+    static const uint8_t source[3] = {0x4B, 0xA8, 0x32};  /* VSH1/VSH2/VSL */
+
+    memset(lut, 0, sizeof(lut));
+    lut[0] = pack_phases(1, 1, 1, 1);   /* row0：4 个子相位全 VSH1 驱白 */
+    lut[30] = pack_phases(0, 0, 0, 0);  /* row3：零驱动（清屏不会选到） */
+    lut[40] = pack_phases(0, 0, 0, 0);  /* VCOM 保持 DCVCOM */
+    lut[50] = 10;                       /* 子相位 A：10 帧 */
+    lut[51] = 10;                       /* 子相位 B：10 帧 */
+    lut[52] = 10;                       /* 子相位 C：10 帧 */
+    lut[53] = 10;                       /* 子相位 D：10 帧 */
+    lut[54] = 0;                        /* RP = 0 -> 这一相只跑一次 */
+    lut[55] = 1;                        /* group1 未用，给一个合法时序值 */
+    apply_lut_frame_rate(lut);          /* 0x8f，与矩阵一致 */
+
+    prepare_custom_gray();
+    EPD_W21_WriteCMD(0x04);
+    EPD_W21_WriteDATAS(source, sizeof(source));
+    EPD_W21_WriteCMD(0x2C);
+    EPD_W21_WriteDATA(0x30);            /* 与矩阵剂量同一个 VCOM */
+    load_custom_gray_lut(lut);
+
+    /* 两个平面都写 0：选行 (0x26<<1)|0x24 = 0 -> row0 净驱白。 */
+    write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
+    EPD_W21_WriteCMD(0x24);
+    write_repeat(0x00);
+    write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
+    EPD_W21_WriteCMD(0x26);
+    write_repeat(0x00);
+    trigger_custom_gray("gray-to-white clear", 0xc7, EPD_GRAY16_MAX_TIMEOUT_MS);
+}
+
 /* 厂方快速波形清屏：0x24/0x26 都写白，再走 WS_80_127 快刷。
- * 16 级灰度用它把每个像素重置到完全干净的白。
  *
- * ★ 必须先做完整的硬复位 + 0x12 软件复位 + 厂商初始化序列。
+ * ★ 之前这条路径没有复位，且 WS_80_127 的净驱白为 0，清不掉 TextAA 留下
+ * 的中间灰。现在由 textaa_gray_to_white_clear() 先把屏驱到真正的白，这里
+ * 只负责用厂方 OTP 快刷做最后一次"振荡清残影"（它对已经是白的像素有效）。
  *
- * 这个函数以前没有任何复位，因为它总是跟在 EPD_Dis_PartAll() 之后 ——
- * 后者自带硬件复位 + 0x18=0x80 + 0x3C=0x80，寄存器本来就是干净的。UI 改走
- * TextAA 之后这个前提没了：textaa_display_locked() 留下的是 0x3C=0xC0
- * （border hold at VCOM）和 0x21=0x00（两个平面都参与），清屏沿用它们
- * 就会按错误的模式解释 0x26。
- *
- * 还要 0x12 软件复位，不能只做硬复位脉冲：TextAA 靠"保持"编码让上一屏
- * 已是目标状态的像素完全不驱动，面板电荷会累积。WS_80_127 是单色快刷
- * 波形，只把像素驱动到全白或全黑，清不掉 TextAA 留下的中间灰。旧固件
- * 屏上是 1bpp，本来就没有中间灰，所以不需要这一步。
- *
- * 序列逐条对应参考实现 Ssd1677Driver::reset()。 */
+ * 保留完整的硬复位 + 0x12 + 厂商序列：TextAA 留下 0x3C=0xC0 / 0x21=0x00，
+ * 沿用它们会按错误的模式解释 0x26。 */
 static void vendor_fast_clear_white(void)
 {
     Epaper_wait_busy("vendor-clear/pre-reset", EPD_BUSY_TIMEOUT_MS);
@@ -1105,6 +1152,12 @@ static void vendor_fast_clear_white(void)
         return;
     ssd1677_vendor_init();
 
+    /* 先净驱白：把 TextAA 的中间灰真正驱到白。 */
+    textaa_gray_to_white_clear();
+    if (s_bus_stuck)
+        return;
+
+    /* 再用厂方快刷振荡一次，清掉残留的边界电荷。 */
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x24);
     write_repeat(0xFF);
