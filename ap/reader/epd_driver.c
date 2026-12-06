@@ -856,15 +856,52 @@ static void hardware_reset_pulse(void)
     pal_delay_ms(10);
 }
 
-/* 自定义灰度波形的公共前置：等忙 -> 硬复位 -> 温度/边框寄存器。 */
+/* 自定义灰度波形的公共前置：每次激活前把控制器恢复到已知的完整状态。
+ *
+ * ── 为什么必须补全 ────────────────────────────────────────────────
+ * 硬件复位之后控制器寄存器回到默认值，不是本工程配置好的那一组。原先这里
+ * 只补 0x18 + 0x3C，缺了下面这些（对比厂商 EPD_HW_Init_4G() 与本工程
+ * hw_init_common()）：
+ *
+ *   0x12 SWRESET   —— 复位后必须先软复位，等 BUSY
+ *   0x0C booster   —— AE C7 C3 C0 80。升压电路（VGH/VGL）的驱动能力直接
+ *                     决定剂量；缺了它矩阵每一级的绝对剂量都不准
+ *   0x01 driver    —— 门数与扫描方向
+ *   0x11 entry     —— RAM 写入方向。复位后回到默认值，与本工程期望的
+ *                     X+/Y+ 不一定一致，会让整帧 48000 字节写错位置
+ *
+ * 0x44/0x45/0x4E/0x4F 由随后的 write_controller_window() 写。
+ *
+ * ── 与 hw_init_common() 的唯一差异：0x3C = 0x80 ────────────────────
+ * 灰度波形期间边框不应跟着数据跳（否则每次激活边框都被驱动），固定在 VSS。 */
 static void prepare_custom_gray(void)
 {
     Epaper_wait_busy("gray/pre-reset", EPD_BUSY_TIMEOUT_MS);
     hardware_reset_pulse();
+
+    EPD_W21_WriteCMD(0x12);     /* SWRESET */
+    Epaper_READBUSY("gray/swreset");
+
     EPD_W21_WriteCMD(0x18);
     EPD_W21_WriteDATA(0x80);
-    EPD_W21_WriteCMD(0x3C);
+
+    EPD_W21_WriteCMD(0x0C);     /* Booster soft-start */
+    EPD_W21_WriteDATA(0xAE);
+    EPD_W21_WriteDATA(0xC7);
+    EPD_W21_WriteDATA(0xC3);
+    EPD_W21_WriteDATA(0xC0);
     EPD_W21_WriteDATA(0x80);
+
+    EPD_W21_WriteCMD(0x01);     /* Driver output control */
+    EPD_W21_WriteDATA((EPD_WIDTH - 1) % 256);
+    EPD_W21_WriteDATA((EPD_WIDTH - 1) / 256);
+    EPD_W21_WriteDATA(0x02);
+
+    EPD_W21_WriteCMD(0x3C);     /* Border：灰度期间固定 VSS */
+    EPD_W21_WriteDATA(0x80);
+
+    EPD_W21_WriteCMD(0x11);     /* Data entry mode：X+/Y+ */
+    EPD_W21_WriteDATA(0x03);
 }
 
 /* 自定义灰度只写 0x32 的 105 字节，不走例程 Write_LUT 的 0x03/0x04/0x2C。 */
