@@ -1020,27 +1020,80 @@ int epd_display_image_gray4(const uint8_t *frame16)
     return rc;
 }
 
+/* SSD1677 厂商初始化序列（GDEM0397T81P 的 reset() 逐条移植）。
+ *
+ * 控制器同为 SSD1677，所以这套序列在本屏（GDEQ0426T82-T01C）上同样适用：
+ * 硬复位 + 0x12 软件复位之后，控制器 RAM 和全部寄存器都回到不确定状态，
+ * 必须重新装一遍几何/升压/边框配置才能写图。
+ *
+ * 与 hw_init_common() 的差别只有 0x3C：hw_init_common 用 0x01（跟随
+ * VCOM），这里用 0x80（VSS，固定电平）—— 灰度波形期间边框不应该跟着
+ * 数据翻转。 */
+static void ssd1677_vendor_init(void)
+{
+    EPD_W21_WriteCMD(0x18);     /* 温度传感器 */
+    EPD_W21_WriteDATA(0x80);
+
+    EPD_W21_WriteCMD(0x0C);     /* 升压电路软启动 */
+    {
+        static const uint8_t booster[5] = {0xAE, 0xC7, 0xC3, 0xC0, 0x80};
+        EPD_W21_WriteDATAS(booster, sizeof(booster));
+    }
+
+    EPD_W21_WriteCMD(0x01);     /* 驱动输出控制 */
+    EPD_W21_WriteDATA((EPD_WIDTH - 1) & 0xFF);
+    EPD_W21_WriteDATA((EPD_WIDTH - 1) >> 8);
+    EPD_W21_WriteDATA(0x02);
+
+    EPD_W21_WriteCMD(0x3C);     /* 边框波形 */
+    EPD_W21_WriteDATA(0x80);
+
+    EPD_W21_WriteCMD(0x11);     /* 数据进入模式 */
+    EPD_W21_WriteDATA(0x03);
+
+    EPD_W21_WriteCMD(0x44);     /* RAM-X 起止 */
+    {
+        const uint8_t ram_x[4] = {0x00, 0x00,
+                                  (uint8_t)((EPD_HEIGHT - 1) & 0xFF),
+                                  (uint8_t)((EPD_HEIGHT - 1) >> 8)};
+        EPD_W21_WriteDATAS(ram_x, sizeof(ram_x));
+    }
+    EPD_W21_WriteCMD(0x45);     /* RAM-Y 起止 */
+    {
+        const uint8_t ram_y[4] = {0x00, 0x00,
+                                  (uint8_t)((EPD_WIDTH - 1) & 0xFF),
+                                  (uint8_t)((EPD_WIDTH - 1) >> 8)};
+        EPD_W21_WriteDATAS(ram_y, sizeof(ram_y));
+    }
+    EPD_W21_WriteCMD(0x4E);     /* RAM-X 计数器 */
+    {
+        const uint8_t zero[2] = {0x00, 0x00};
+        EPD_W21_WriteDATAS(zero, sizeof(zero));
+    }
+    EPD_W21_WriteCMD(0x4F);     /* RAM-Y 计数器 */
+    {
+        const uint8_t zero[2] = {0x00, 0x00};
+        EPD_W21_WriteDATAS(zero, sizeof(zero));
+    }
+}
+
 /* 厂方快速波形清屏：0x24/0x26 都写白，再走 WS_80_127 快刷。
  * 16 级灰度用它把每个像素重置到完全干净的白。
  *
- * ★ 必须先复位并恢复温度/边框寄存器。
+ * ★ 必须先做完整的硬复位 + 0x12 软件复位 + 厂商初始化序列。
  *
- * 这个函数以前没有复位，因为它总是跟在 EPD_Dis_PartAll() 之后 —— 后者
- * 自带硬件复位 + 0x18=0x80 + 0x3C=0x80，寄存器本来就是干净的。UI 改走
+ * 这个函数以前没有任何复位，因为它总是跟在 EPD_Dis_PartAll() 之后 ——
+ * 后者自带硬件复位 + 0x18=0x80 + 0x3C=0x80，寄存器本来就是干净的。UI 改走
  * TextAA 之后这个前提没了：textaa_display_locked() 留下的是 0x3C=0xC0
  * （border hold at VCOM）和 0x21=0x00（两个平面都参与），清屏沿用它们
  * 就会按错误的模式解释 0x26。
  *
- * ★ 还要 0x12 软件复位，不能只做硬复位脉冲。
+ * 还要 0x12 软件复位，不能只做硬复位脉冲：TextAA 靠"保持"编码让上一屏
+ * 已是目标状态的像素完全不驱动，面板电荷会累积。WS_80_127 是单色快刷
+ * 波形，只把像素驱动到全白或全黑，清不掉 TextAA 留下的中间灰。旧固件
+ * 屏上是 1bpp，本来就没有中间灰，所以不需要这一步。
  *
- * TextAA 靠"保持"编码让上一屏已是目标状态的像素完全不驱动，面板上的
- * 电荷会累积。WS_80_127 是单色快刷波形，只把像素驱动到全白或全黑；对
- * TextAA 留下的中间灰清除能力不足。旧固件屏上是 1bpp，本来就没有中间
- * 灰，所以不需要这一步。参考实现 Ssd1677Driver::reset() 是
- * 硬复位 + 0x12，正是这个原因。
- *
- * 这里只取最小必要部分：硬复位 + 0x12 + 恢复 0x18/0x3C，不引入参考实现
- * 那套 GDEM0397T81P 的初始化序列（那是另一块屏）。 */
+ * 序列逐条对应参考实现 Ssd1677Driver::reset()。 */
 static void vendor_fast_clear_white(void)
 {
     Epaper_wait_busy("vendor-clear/pre-reset", EPD_BUSY_TIMEOUT_MS);
@@ -1050,10 +1103,7 @@ static void vendor_fast_clear_white(void)
     Epaper_wait_busy("vendor-clear/swreset", EPD_BUSY_TIMEOUT_MS);
     if (s_bus_stuck)
         return;
-    EPD_W21_WriteCMD(0x18);
-    EPD_W21_WriteDATA(0x80);
-    EPD_W21_WriteCMD(0x3C);
-    EPD_W21_WriteDATA(0x80);
+    ssd1677_vendor_init();
 
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
     EPD_W21_WriteCMD(0x24);
