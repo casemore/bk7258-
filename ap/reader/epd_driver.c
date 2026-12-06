@@ -963,6 +963,10 @@ int epd_display_image_gray4(const uint8_t *frame16)
         EPD_W21_WriteCMD(0x04);
         EPD_W21_WriteDATAS(source, 3);
     }
+    /* VCOM 必须显式写：load_custom_gray_lut() 只发 0x32，不碰 0x2C。
+     * 详见 epd_display_gray16 里的说明（TextAA 把 VCOM 留在 0x14）。 */
+    EPD_W21_WriteCMD(0x2C);
+    EPD_W21_WriteDATA(0x30);
     memset(lut, 0, sizeof(lut));
     lut[0] = pack_phases(2, 0, 0, 0);
     lut[50] = 6;
@@ -980,6 +984,8 @@ int epd_display_image_gray4(const uint8_t *frame16)
         prepare_custom_gray();
         EPD_W21_WriteCMD(0x04);
         EPD_W21_WriteDATAS(source, 3);
+        EPD_W21_WriteCMD(0x2C);
+        EPD_W21_WriteDATA(0x30);
 
         memset(lut, 0, sizeof(lut));
         lut[0] = pack_phases(1, 2, 0, 0);
@@ -1278,6 +1284,23 @@ int epd_display_gray16(const uint8_t *frame16)
             prepare_custom_gray();
             EPD_W21_WriteCMD(0x04);
             EPD_W21_WriteDATAS(source, 3);
+            /* ★ 必须显式写 VCOM。
+             *
+             * load_custom_gray_lut() 只发 0x32 的 105 字节，不碰 0x2C，
+             * 所以每次 pack 的 VCOM 都是"上一次 Write_LUT 留下的值"。
+             * prepare_custom_gray() 里的硬件复位不会把 VCOM 恢复成任何
+             * 可预期的值。
+             *
+             * 以前这是隐式正确的：进 16 灰度之前最后一次刷新是 1bpp 局刷，
+             * 走 OTP 波形，VCOM 停在默认档。UI 改走 TextAA 之后，
+             * Write_LUT(WS_TEXT_AA) 把 VCOM 压到 0x14（WS_80_127 是 0x30、
+             * WS_20_80 是 0x48）。VCOM 偏低时净驱动电荷不足，浅色的
+             * "先驱黑再驱白"白回程压不掉残留墨 —— 浅色发脏。
+             *
+             * 取 0x30：与本函数开头的 vendor_fast_clear_white() 所用的
+             * WS_80_127 一致，矩阵剂量就从同一个 VCOM 起跑。 */
+            EPD_W21_WriteCMD(0x2C);
+            EPD_W21_WriteDATA(0x30);
             load_custom_gray_lut(lut);
             write_gray_precomputed_plane(ram1, true);
             write_gray_precomputed_plane(ram2, false);
