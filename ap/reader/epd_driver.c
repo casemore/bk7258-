@@ -173,6 +173,17 @@ static bool s_dma_fail_logged = false;
 static reader_mutex_t s_lock = NULL;
 static epd_partial_busy_hook_t s_partial_busy_hook = NULL;
 
+/* 面板当前是否带电。TextAA 用 0x22=0xCC 刷新，低两位不带 ANALOG_OFF|CLOCK_OFF，
+ * 所以它自己不会下电；单色通路的 0xC7/0xFF 每次都自带下电。
+ * 放在这里是因为图片灰度通路（prepare_custom_gray）也要读它。 */
+static bool s_power_on = false;
+
+/* "保持上电"策略。置位期间 TextAA 刷完不下电，下一次刷新也就跳过 0x22=0xC0
+ * 升压（省 82ms）。由应用层按 UI 状态控制：进阅读界面打开，离开阅读界面时
+ * 关闭并立刻补一次下电。实测面板长时间带电不影响 TextAA 的电荷追踪，
+ * 所以阅读期间保持上电是安全的。 */
+static bool s_hold_power = false;
+
 static void busy_probe(void);
 /* 定义在 TextAA 段；图片通路在它前面就要用。 */
 static void leave_textaa(bool need_old_plane);
@@ -892,6 +903,9 @@ static void prepare_custom_gray(void)
 {
     Epaper_wait_busy("gray/pre-reset", EPD_BUSY_TIMEOUT_MS);
     hardware_reset_pulse();
+    /* 硬复位后电源轨状态不再可知，按"已下电"处理，让下一次 TextAA 刷新
+     * 照常升压。图片通路本来就走 0xC7 自带下电。 */
+    s_power_on = false;
 
     EPD_W21_WriteCMD(0x12);     /* SWRESET */
     Epaper_READBUSY("gray/swreset");
@@ -1457,10 +1471,10 @@ static void epd_power_off(void);
  * TextAA 用的 0xCC 低两位是 00，是唯一一条刷新后还带电的通路。参考实现在
  * TextAA 波形跑完后显式调 powerOffController()，本工程漏了这一步。
  *
- * 带电状态下：
+ * 带电状态下的顾虑（实测结论见 s_hold_power 的注释）：
  *   - 下一次刷新的 prepare_custom_gray() 硬件复位是"热复位"，拉不回 OTP 校准值；
- *   - textaa_finish() 的电荷记账假设每次刷新结束都下电；
  *   - 断电后 FPC 上任何扰动都会把残余电荷推到像素上（碰线浮现脏色）。
+ * 本工程只在非阅读界面下电，阅读期间保持带电，实测无残影。
  */
 static void epd_power_off(void)
 {
@@ -1471,6 +1485,7 @@ static void epd_power_off(void)
     EPD_W21_WriteCMD(0x20);
     pal_delay_ms(1);           /* 命令传播；下电完成由下面的 waitBusy 判断 */
     Epaper_wait_busy("power_off", EPD_BUSY_TIMEOUT_MS);
+    s_power_on = false;
 }
 
 static void leave_textaa(bool need_old_plane)
@@ -1531,21 +1546,23 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
 
     s_mono_baseline_valid = false;
 
-    /* 上电：上一次刷新结束一定下过电（见 textaa_display_locked 末尾的
-     * epd_power_off()），所以这里无条件升压。
+    /* 上电：只有面板确实下过电才升压（约 82ms）。
      *
-     * 试过"面板还带电时跳过这一步"（省 82ms），但正常阅读一页要 40~70 秒，
-     * 远超任何空闲阈值，等于每次翻页都还是得升压 —— 省不到，反而破坏了
-     * "每次刷新结束都下电"这个 textaa_finish() 电荷记账所依赖的不变式。 */
-    EPD_W21_WriteCMD(0x22);
-    EPD_W21_WriteDATA(0xC0);   /* CLOCK_ON | ANALOG_ON */
-    EPD_W21_WriteCMD(0x20);
-    Epaper_wait_busy("textaa/poweron", EPD_BUSY_TIMEOUT_MS);
-    if (s_bus_stuck) {
-        textaa_invalidate(&s_textaa);
-        return -1;
+     * 阅读期间应用层会打开 s_hold_power，TextAA 刷完不下电，于是这里
+     * 连续翻页都能跳过这一步。离开阅读界面时应用层关闭该策略并补一次
+     * 下电，下一次刷新才需要重新升压。 */
+    if (!s_power_on) {
+        EPD_W21_WriteCMD(0x22);
+        EPD_W21_WriteDATA(0xC0);   /* CLOCK_ON | ANALOG_ON */
+        EPD_W21_WriteCMD(0x20);
+        Epaper_wait_busy("textaa/poweron", EPD_BUSY_TIMEOUT_MS);
+        if (s_bus_stuck) {
+            textaa_invalidate(&s_textaa);
+            return -1;
+        }
+        s_power_on = true;
+        t_poweron = pal_now_ms() - t_start;
     }
-    t_poweron = pal_now_ms() - t_start;
 
     /* high -> 0x24，low -> 0x26（照 Free-Ink 的写入顺序）。 */
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
@@ -1590,20 +1607,24 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
         textaa_invalidate(&s_textaa);
         rc = -1;
     } else {
-        /* ★ 下电。0x22=0xCC 的低两位是 00，不带 ANALOG_OFF|CLOCK_OFF，
-         * 所以 TextAA 是唯一一条刷新后还带电的通路；单色通路的 0xC7/0xFF
-         * 每次都自带下电。这里补齐，让"TextAA -> 图片"变成冷启动。
+        /* ★ 下电策略。
          *
-         * 这段 138ms 发生在画面已经显示完之后，用户看不到，所以它不影响
-         * 翻页的感知延迟 —— 曾经把它推迟到"空闲 2 秒再下电"想省掉它，
-         * 但正常阅读一页要 40~70 秒，下一次翻页照样得重新升压，省不到；
-         * 反而让面板长时间带电，破坏 textaa_finish() 电荷记账所依赖的
-         * "每次刷新结束都下电"这个前提（见 epd_power_off 上方注释）。
+         * 0x22=0xCC 的低两位是 00，不带 ANALOG_OFF|CLOCK_OFF，所以 TextAA
+         * 刷完面板还带电；单色通路的 0xC7/0xFF 每次都自带下电。
+         *
+         * 阅读期间（s_hold_power）故意不下电：下一次翻页的 0x22=0xC0 升压
+         * 要 82ms，而正常阅读一页 40~70 秒，期间反复上电下电纯属浪费。
+         * 实测面板长时间带电不影响 TextAA 的电荷追踪（median 稳定、无残影），
+         * 所以这里不再坚持"每次刷新结束都下电"。
+         *
+         * 非阅读界面（菜单/文件列表/设置/图片）每次刷完照常下电，保证
+         * 屏幕静态显示时电源轨是关的。离开阅读界面时应用层会关闭该策略
+         * 并立刻补一次下电（epd_set_hold_power(false)）。
          *
          * 控制器 RAM 保留（0x22=0x03 只关模拟轨，不是 0x10 深睡），
-         * 局刷的 0x26 基线不受影响。TextAA 自己的 ink[]/charge[] 在
-         * PSRAM 里，更与控制器 RAM 无关。 */
-        epd_power_off();
+         * 局刷的 0x26 基线不受影响。 */
+        if (!s_hold_power)
+            epd_power_off();
 
         /* 屏上现在是 TextAA 画面：0x26 里是 low 平面，局刷前必须重建。 */
         s_textaa_restore_owed = true;
@@ -1747,7 +1768,9 @@ int epd_init(void)
      * EPD_HW_Init_Fast()（它尾部 0x22=0x91 会额外触发一次刷屏）。 */
     s_bus_stuck = false;
     s_mono_baseline_valid = false;
-    /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废。 */
+    /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废；
+     * 电源轨也随复位回到未知，按"已下电"处理。 */
+    s_power_on = false;
     s_textaa_restore_owed = false;
     if (s_textaa_ready)
         textaa_invalidate(&s_textaa);
@@ -1771,6 +1794,24 @@ int epd_is_ready(void)
 void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook)
 {
     s_partial_busy_hook = hook;
+}
+
+void epd_set_hold_power(bool hold)
+{
+    if (!lock()) {
+        s_hold_power = hold;
+        return;
+    }
+    const bool was = s_hold_power;
+    s_hold_power = hold;
+
+    /* 从"保持上电"切回普通策略：面板现在多半还带着电，立刻补一次下电，
+     * 避免离开阅读界面后电源轨一直开着。这次下电只发生一次，不在翻页路径上。 */
+    if (was && !hold && s_power_on && s_ready && !s_bus_stuck) {
+        epd_power_off();
+        PAL_LOGD(TAG, "hold power released; panel powered off");
+    }
+    unlock();
 }
 
 int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)
@@ -1817,8 +1858,12 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)
     }
 
     const bool failed = s_bus_stuck;
-    if (!failed && mode != EPD_REFRESH_PARTIAL)
-        s_mono_baseline_valid = true;
+    if (!failed) {
+        /* 0xC7 / 0xFF 都带 ANALOG_OFF|CLOCK_OFF，刷完是下电状态。 */
+        s_power_on = false;
+        if (mode != EPD_REFRESH_PARTIAL)
+            s_mono_baseline_valid = true;
+    }
     unlock();
     return failed ? -1 : 0;
 }
@@ -1839,6 +1884,7 @@ int epd_clear(uint8_t value)
         EPD_WhiteScreen_Black();
     /* 清屏只写 0x24，0x26 还是旧内容，不能当单色局刷基线。 */
     s_mono_baseline_valid = false;
+    s_power_on = false;   /* 0xC7 自带 ANALOG_OFF|CLOCK_OFF */
 
     unlock();
     return 0;
@@ -1854,6 +1900,7 @@ void epd_sleep(void)
     /* 深睡后控制器 RAM 内容不可信，TextAA 的屏上记录一并作废。 */
     leave_textaa(false);
     EPD_DeepSleep();
+    s_power_on = false;
     s_ready = false;
     unlock();
 }
@@ -1879,6 +1926,7 @@ void epd_selftest(void)
     PAL_LOGI(TAG, "selftest: white again");
     EPD_WhiteScreen_White();
     s_mono_baseline_valid = false;
+    s_power_on = false;
 
     unlock();
 }

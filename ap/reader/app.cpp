@@ -1066,8 +1066,21 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
     }
   }
 
+  /* 阅读期间保持面板上电：TextAA 刷完不下电，翻页就能跳过 0x22=0xC0
+   * 的 82ms 升压。正常阅读一页 40~70 秒，每次翻页都重新升压纯属浪费。
+   *
+   * 进入阅读界面必须在渲染**之前**打开，首屏就能保持上电；离开时放在
+   * 渲染**之后**，让新界面自己的 0xC7/0xFF 顺带下电，不必再补一次 138ms
+   * 的显式下电。JumpMenu 是阅读页弹出的章节列表，仍然用 TextAA，算在
+   * 阅读期间内。 */
+  const bool in_reader = ui.state() == reader::ui::State::Reader ||
+                         ui.state() == reader::ui::State::JumpMenu;
+  if (in_reader) epd_set_hold_power(true);
+
   apply_pending_actions(ui);
   render_current(ui);
+
+  if (!in_reader) epd_set_hold_power(false);
 }
 
 

@@ -66,6 +66,17 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode);
 typedef void (*epd_partial_busy_hook_t)(void);
 void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
 
+/* 阅读期间保持面板上电。
+ *
+ * TextAA 用 0x22=0xCC 刷新，低两位不带 ANALOG_OFF|CLOCK_OFF，本身不会下电。
+ * hold=true 时刷完不下电，下一次翻页跳过 0x22=0xC0 升压（省约 82ms）。
+ * 正常阅读一页 40~70 秒，每次翻页都重新升压纯属浪费；实测长时间带电不影响
+ * TextAA 的电荷追踪（median 稳定、无残影）。
+ *
+ * hold=false 时如果面板还带电，会立刻补一次下电（约 138ms），保证离开阅读
+ * 界面后电源轨是关的。所以只在进/出阅读界面时调用，不要放进翻页路径。 */
+void epd_set_hold_power(bool hold);
+
 /* ── 图片灰度（4 / 16 级）──────────────────────────────────────
  *
  * SSD1677 自定义波形实现：
