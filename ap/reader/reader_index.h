@@ -81,7 +81,21 @@ constexpr uint16_t kHeaderSize = 40;
 //      start 2 raw bytes early, so page N opened with page N-1's trailing
 //      newline; that newline took a line of its own and pushed the last line of
 //      the page off the bottom, losing characters at every page break.
-constexpr uint32_t kPaginationVersion = 5;
+//   6: a UTF-16 page that ran out of transcode window (or of a 512 KiB read
+//      block) is no longer committed as a short page. Such a page held only the
+//      couple of lines left before an arbitrary byte offset, and the next page
+//      resumed mid-sentence, so every window boundary cut a paragraph in half.
+//      Pages built by rule 5 keep those fragments, hence this bump.
+//   7: an EPUB page holding nothing but an invisible chapter marker is no longer
+//      committed when the read block ended right after the marker. Such a page
+//      (a few dozen bytes) drew as a blank page at the start of the chapter.
+//      Pages built by rule 6 keep those blank pages, hence this bump.
+//   8: the chapter-title page break now requires visible text on the page, not
+//      merely a laid-out line. A book that leaves a blank line before a title
+//      used to get a page holding only that newline, which drew as a blank page
+//      before the chapter (实教28.txt page 348, 2 bytes). Pages built by rule 7
+//      keep those blank pages, hence this bump.
+constexpr uint32_t kPaginationVersion = 8;
 
 struct Metadata {
   uint64_t file_size = 0;
@@ -95,6 +109,11 @@ struct ChapterRecord {
 };
 
 uint32_t crc32(const uint8_t* data, size_t size);
+// Checks only the fixed header (magic, container version, file size, mtime,
+// layout signature). decode() runs exactly this check first, so a caller that
+// wants to know "would this cache be rejected?" without reading the page table
+// can call it with the first kHeaderSize bytes.
+bool header_matches(const uint8_t* bytes, size_t size, const Metadata& expected);
 // Signature of everything that determines page boundaries for a given file:
 // the geometry, the font metrics, the encoding and kPaginationVersion. A cache
 // whose signature differs from the freshly computed one is discarded.

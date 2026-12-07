@@ -560,9 +560,22 @@ bool book_needs_indexing(const reader::browser::Entry& entry) {
     return !fresh;
   }
 
-  /* TXT：看 .ridx 是否存在。这里只做一次 stat，不解析内容。 */
-  const std::string index_path = std::string(entry.path) + IDX_EXT;
-  return !pal_file_exists(index_path.c_str());
+  /* TXT：不能只看 .ridx 是否存在。文件存在但内容过期（文件被换过、字号/页边距
+   * 改过、kPaginationVersion 提升过）时 build_index() 会重建，而这里若只看
+   * stat，用户就会在没有任何提示的情况下等一次整本重排——实教28.txt 上就
+   * 出现过：日志里 INVALID_CRC 重建了 992 页，屏上却没有提示页。
+   *
+   * index_is_fresh() 只读索引的 40 字节文件头，并自己探测源文件编码，所以
+   * 代价是两次 open + 少量读，远小于误判后白刷一屏（FAST 整屏 1.7s），也远
+   * 小于一次几十秒的静默重建。 */
+  reader::text::Reader probe;
+  if (probe.open(entry.path.c_str()) != READER_OK) {
+    /* 连源文件都打不开：交给下面的 open 去报错，这里不显示提示页。 */
+    return false;
+  }
+  const bool fresh = probe.index_is_fresh();
+  probe.close();
+  return !fresh;
 }
 
 /* 打开文件浏览里选中的 TXT / EPUB。失败返回 false，调用方画错误页。 */

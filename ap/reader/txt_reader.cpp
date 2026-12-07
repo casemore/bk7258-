@@ -61,6 +61,11 @@ constexpr uint32_t kQueueWaitMs = 30000;
 // longer than kPageReadLimit, so growing past that could not help.
 constexpr size_t kUtf16FirstWindow = 4 * 1024;
 constexpr size_t kUtf16MaxWindow = 64 * 1024;
+// The UTF-16 walk drops the already-consumed prefix of its UTF-8 buffer once it
+// is this long. The window budget is measured from the page start, so without
+// compaction the budget shrinks page by page until it reaches zero and the walk
+// starts asking the caller for more input on every page.
+constexpr size_t kUtf16CompactThreshold = 8 * 1024;
 // Upper bound of the UTF-8 buffer handed to layout. One page may never be
 // longer than kPageReadLimit in raw bytes, and a window is measured in UTF-8
 // bytes after transcoding, so this holds unless a file is mostly surrogate
@@ -412,6 +417,31 @@ bool Reader::index_needs_rebuild() {
   return load_index(metadata, check) != READER_OK;
 }
 
+bool Reader::index_is_fresh() {
+  if (file_ == nullptr) return false;
+  const int64_t probe = pal_file_size(file_);
+  if (probe < 0) return false;
+  const uint64_t end = static_cast<uint64_t>(probe);
+  const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
+
+  // Header-only probe: kHeaderSize bytes, no CRC, no page table. The caller runs
+  // this before the blocking open, so it must not read the whole index; the
+  // full check stays in load_index().
+  pal_file_t* stored = pal_file_open_read(index_path().c_str());
+  if (stored == nullptr) return false;
+  uint8_t header[index_format::kHeaderSize];
+  const int64_t stored_size = pal_file_size(stored);
+  bool ok = stored_size >= static_cast<int64_t>(index_format::kHeaderSize) &&
+            pal_file_seek(stored, 0) == READER_OK &&
+            pal_file_read_exact(stored, header, sizeof header) != 0;
+  pal_file_close(stored);
+  if (!ok) return false;
+  // index_format::decode() checks exactly these header fields before it looks
+  // at the body, so a header match here means the body would at least be
+  // considered; a CRC failure is the rare case this fast path tolerates.
+  return index_format::header_matches(header, sizeof header, metadata);
+}
+
 reader_err_t Reader::seek(uint64_t offset) {
   if (file_ == nullptr || offset > static_cast<uint64_t>(INT64_MAX)) return READER_ERR_INVALID_STATE;
   return pal_file_seek(file_, offset);
@@ -573,13 +603,10 @@ void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
                                const layout::ExtendedAdvance* wide_advances,
                                size_t wide_count, bool is_le, size_t& utf8_cursor,
                                size_t& window, std::string& utf8_buf,
+                               size_t& raw_after_window,
                                layout::Page& page, PageIndex& index,
                                reader_err_t& result, bool& done,
                                int64_t& transcode_us, int64_t& layout_us) {
-  // Set when a fresh window was transcoded but has not produced a page yet.
-  // If it runs dry below without advancing, the block is too small and the
-  // caller must supply more raw input instead of this loop spinning.
-  bool window_pending_restart = false;
   // Budget in UTF-8 bytes a page may see past its own start. The firmware hands
   // layout a whole window (>= kUtf16FirstWindow), which is deliberately much
   // more than one page: layout_page() looks at the remaining input to decide
@@ -604,69 +631,120 @@ void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
     config.markers = explicit_markers_;
     const int max_lines = config.height / config.line_height;
 
-    // Nothing left to lay out in the current window: transcode the next one.
-    // This buffer is reused deliberately -- transcoding appends, so the caller
-    // must clear it exactly once per window, never per page.
+    // Make sure the buffer holds input for the page about to be laid out. The
+    // buffer is transcoded in windows so a book never has to be held in memory,
+    // but a window boundary is an arbitrary point in the text: layout stops
+    // there because it has no more input, not because the page is full. A page
+    // that ended at a window edge used to be committed as-is, so a paragraph
+    // was cut in half across the page break ("由老师擅自" / "决定学长的未来").
+    // Whenever a page comes out short of a full screen and the file has more
+    // text, the window is extended and the page is laid out again from the same
+    // page offset.
+    //
+    // Buffer layout: utf8_buf[0..utf8_cursor) is already consumed by previous
+    // pages, utf8_cursor is the page start, and the buffer ends at raw offset
+    // raw_after_window of `raw`. `window` is the UTF-8 budget of one transcode
+    // pass, measured from the page start.
     if (utf8_cursor >= utf8_buf.size()) {
-      if (window_pending_restart) {
-        // This window already failed to serve a single page: more raw input is
-        // needed than the block holds. The caller refills and calls back.
-        return;
-      }
-      window_pending_restart = true;
+      // Nothing buffered for this page. Transcode a fresh window from the page
+      // start; raw_cursor stays put because it is the page's raw offset and is
+      // advanced below by exactly what the page consumes.
       utf8_buf.clear();
       utf8_cursor = 0;
-      t_oom_stage = "transcode_window";
-      const int64_t tc_start = pal_now_us();
-      const uint8_t* src = reinterpret_cast<const uint8_t*>(raw.data() + raw_cursor);
-      // The window is transcoded from the page start, and `raw_cursor` must stay
-      // there: it is the raw offset of the page about to be laid out, and it is
-      // advanced below by exactly the raw bytes that page consumes. Advancing it
-      // here as well (by the whole window) made every page that starts right
-      // after a window look like it began a whole window further into the file,
-      // which produced page spans of 27-53 KB instead of ~1 KB. read_page()
-      // rejects anything over kPageReadLimit (16 KiB), so every page past the
-      // first window boundary failed to load and the book looked unsupported.
-      codec::transcode_utf16_to_utf8_limit(
-          src, raw.size() - raw_cursor, is_le,
-          // The BOM must stay in the buffer. Layout already skips a UTF-8 BOM at
-          // the beginning of the file, and dropping it here instead made the
-          // buffer no longer start at raw_cursor: page N's UTF-8 consumption was
-          // mapped back to raw bytes without those 2 BOM bytes, so every page
-          // from the second one on started one character too early. That page
-          // then opened with the previous page's trailing newline, which costs a
-          // line of its own, and the last line of real text was pushed off the
-          // bottom and never drawn -- characters vanishing at every page break.
-          false, window, utf8_buf);
-      transcode_us += pal_now_us() - tc_start;
-      t_transcode_calls = t_transcode_calls + 1;
-      t_transcode_bytes = t_transcode_bytes + utf8_buf.size();
-      if (utf8_buf.empty()) {
-        // Nothing was transcoded. At EOF this is trailing garbage -- an odd
-        // trailing byte or half a surrogate pair -- so the build is simply
-        // finished (the caller's at_eof check treats it the same way). Before
-        // EOF the input is not what the sniffer thought it was.
+      raw_after_window = raw_cursor;
+    }
+
+    // Grow until the page either fills, ends at a chapter title, or the file
+    // runs out. One growth step transcodes only what the buffer does not hold
+    // yet, so nothing is transcoded twice and the buffer never shrinks.
+    for (;;) {
+      // Top up the buffer to the current window budget, if there is raw input
+      // left and the budget has room for more.
+      const size_t held = utf8_buf.size();
+      if (raw_after_window < raw.size() && window > utf8_cursor + held) {
+        t_oom_stage = "transcode_window";
+        const int64_t tc_start = pal_now_us();
+        // The window is transcoded from the page start. `raw_cursor` must stay
+        // there: it is the raw offset of the page about to be laid out, and it
+        // is advanced below by exactly the raw bytes that page consumes.
+        // Advancing it here as well (by the whole window) made every page that
+        // starts right after a window look like it began a whole window further
+        // into the file, which produced page spans of 27-53 KB instead of
+        // ~1 KB. read_page() rejects anything over kPageReadLimit (16 KiB), so
+        // every page past the first window boundary failed to load and the book
+        // looked unsupported.
+        const size_t extra_raw = codec::transcode_utf16_to_utf8_limit(
+            reinterpret_cast<const uint8_t*>(raw.data() + raw_after_window),
+            raw.size() - raw_after_window, is_le,
+            // The BOM must stay in the buffer. Layout already skips a UTF-8 BOM
+            // at the beginning of the file, and dropping it here instead made
+            // the buffer no longer start at raw_cursor: page N's UTF-8
+            // consumption was mapped back to raw bytes without those 2 BOM
+            // bytes, so every page from the second one on started one character
+            // too early. That page then opened with the previous page's trailing
+            // newline, which costs a line of its own, and the last line of real
+            // text was pushed off the bottom and never drawn -- characters
+            // vanishing at every page break.
+            false, window - utf8_cursor - held, utf8_buf);
+        transcode_us += pal_now_us() - tc_start;
+        t_transcode_calls = t_transcode_calls + 1;
+        t_transcode_bytes = t_transcode_bytes + (utf8_buf.size() - held);
+        // A lone high surrogate at the window edge is deliberately left
+        // unconsumed so a pair is never split; the next window picks it up. If
+        // the input really ends there, nothing more can be transcoded.
+        raw_after_window += extra_raw;
+      }
+
+      if (utf8_cursor >= utf8_buf.size()) {
+        // Nothing was transcoded for this page. At EOF this is trailing garbage
+        // -- an odd trailing byte or half a surrogate pair -- so the build is
+        // simply finished (the caller's at_eof check treats it the same way).
+        // Before EOF the input is not what the sniffer thought it was.
         if (!at_eof) result = READER_ERR_INVALID_SIZE;
         return;
       }
-      // A lone high surrogate at the window edge is deliberately left
-      // unconsumed so a pair is never split; the next window picks it up.
-    }
 
-    const std::string_view layout_input(utf8_buf.data() + utf8_cursor,
-                                        utf8_buf.size() - utf8_cursor);
-    const int64_t layout_start = pal_now_us();
-    t_oom_stage = "layout_page";
-    layout::layout_page_into(page, layout_input, layout_font, config);
-    layout_us += pal_now_us() - layout_start;
+      const std::string_view layout_input(utf8_buf.data() + utf8_cursor,
+                                          utf8_buf.size() - utf8_cursor);
+      const int64_t layout_start = pal_now_us();
+      t_oom_stage = "layout_page";
+      layout::layout_page_into(page, layout_input, layout_font, config);
+      layout_us += pal_now_us() - layout_start;
 
-    // page.line_count, not page.lines.size(): see the UTF-8 loop below.
-    const bool complete_page = page.line_count >= max_lines ||
-                               page.ended_at_chapter_break || page.forced_break;
-    if (page.consumed_bytes == 0 || page.consumed_bytes > layout_input.size()) {
-      result = READER_ERR_INVALID_SIZE;
-      done = true;
-      return;
+      // page.line_count, not page.lines.size(): see the UTF-8 loop below.
+      const bool complete_page = page.line_count >= max_lines ||
+                                 page.ended_at_chapter_break || page.forced_break;
+      if (page.consumed_bytes == 0 || page.consumed_bytes > layout_input.size()) {
+        result = READER_ERR_INVALID_SIZE;
+        done = true;
+        return;
+      }
+      // The page stopped at the end of the buffer without filling. That is a
+      // window edge, not a page end: extend the window and lay the page out
+      // again from the same offset.
+      if (complete_page || page.consumed_bytes != layout_input.size()) break;
+      if (raw_after_window < raw.size()) {
+        if (window < kUtf16MaxWindow) {
+          window = std::min(window * 2, kUtf16MaxWindow);
+          continue;
+        }
+        // The window is at its cap and still cannot fill one page: the page is
+        // longer than kPageReadLimit could ever serve, so more transcoding would
+        // not help. Commit it rather than spin.
+        PAL_LOGW(TAG, "page at raw %u does not fill with a %u KiB window (lines=%u/%d)",
+                 static_cast<unsigned>(raw_cursor),
+                 static_cast<unsigned>(window / 1024),
+                 static_cast<unsigned>(page.line_count), max_lines);
+        break;
+      }
+      // The block itself ran out. Committing here would cut the paragraph at a
+      // 512 KiB block edge, which is just as arbitrary as a window edge: ask
+      // for the next block and retry this page. Only the real end of the file
+      // makes a short page legitimate.
+      if (!at_eof) {
+        return;
+      }
+      break;
     }
 
     t_oom_stage = "offsets_push_back";
@@ -687,12 +765,15 @@ void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
         utf8_buf.data() + utf8_cursor, page.consumed_bytes);
     utf8_cursor += page.consumed_bytes;
     raw_cursor += raw_consumed;
-    window_pending_restart = false;
 
-    // Grow the window only when a page needed more than the window could give
-    // and raw input for it still exists; shrink nothing, the size is reused.
-    if (!complete_page && raw_cursor < raw.size() && window < kUtf16MaxWindow) {
-      window = std::min(window * 2, kUtf16MaxWindow);
+    // Drop the consumed prefix once it is large enough to matter. The window
+    // budget is measured from the page start, so without this the budget would
+    // shrink page by page and eventually reach zero while the buffer still had
+    // room to grow. raw_after_window is an absolute raw offset, so dropping
+    // UTF-8 bytes does not affect it.
+    if (utf8_cursor >= kUtf16CompactThreshold) {
+      utf8_buf.erase(0, utf8_cursor);
+      utf8_cursor = 0;
     }
   }
 }
@@ -882,6 +963,8 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   size_t utf16_window = kUtf16FirstWindow;
   // How far into utf8_buf the current page has been laid out, in UTF-8 bytes.
   size_t utf8_cursor = 0;
+  // Raw offset where the buffered UTF-8 stream ends (see build_utf16_pages).
+  size_t raw_after_window = 0;
   while (!done) {
     Block block{};
     const int64_t wait_start = pal_now_us();
@@ -904,6 +987,12 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     oom_progress_pending_cap = pending.capacity();
     t_oom_stage = "pending_erase";
     if (pending_cursor != 0) {
+      // `raw` is `pending`, and raw_after_window is an offset into it, so it
+      // moves down with the erase. It must NOT be reset: the buffered UTF-8
+      // still holds everything up to the old offset, and utf8_cursor still
+      // points at the pending page inside that buffer. Claiming the buffer was
+      // empty would re-transcode the same text and duplicate it.
+      raw_after_window -= pending_cursor;
       pending.erase(0, pending_cursor);
       pending_offset += pending_cursor;
       pending_cursor = 0;
@@ -958,8 +1047,8 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
       const size_t pages_before = index.offsets.size();
       build_utf16_pages(pending, pending_cursor, pending_offset, at_eof, layout_font,
                         bmp_advances.get(), wide_advances.get(), wide_count, is_le,
-                        utf8_cursor, utf16_window, utf8_buf, page, index, result, done,
-                        transcode_total_us, layout_total_us);
+                        utf8_cursor, utf16_window, utf8_buf, raw_after_window, page, index,
+                        result, done, transcode_total_us, layout_total_us);
       // The helper walks many pages per call; feed the idle task here the same
       // way the UTF-8 loop does per page, so the task watchdog never fires.
       if (index.offsets.size() != pages_before && pal_now_us() - last_yield_us >= 100000) {
@@ -1011,6 +1100,19 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
       // collect_glyphs=false, so `lines` is empty even when the page is full.
       const bool complete_page = page.line_count >= max_lines ||
                                  page.ended_at_chapter_break || page.forced_break;
+      // A page holding nothing but an invisible chapter marker is either a
+      // genuinely empty chapter or a block that ended right after the marker.
+      // layout_page_into() cannot tell them apart -- it reports both as
+      // forced_break -- so the decision belongs here, where the remaining input
+      // is known. Committing the second case produced a blank page at the start
+      // of a chapter whenever the marker line happened to end exactly on a
+      // 512 KiB read-block boundary (reproduced: a 20-byte page holding only the
+      // marker). Before EOF the block simply needs more input.
+      const bool marker_only_page = page.line_count == 0 && page.forced_break &&
+                                    explicit_markers_ && page.consumed_bytes > 0 &&
+                                    epub::scan_marker_line(layout_input, 0).kind ==
+                                        epub::MarkerKind::Chapter;
+      if (marker_only_page && !at_eof && page.consumed_bytes == layout_input.size()) break;
       if (page.needs_more_input) {
         // 标记行跨在待排版缓冲的末尾。EOF 时说明缓存被截断/损坏；否则
         // 再取一个块，用完整的标记行重排这一页。

@@ -47,6 +47,18 @@ class Reader {
   bool explicit_markers() const { return explicit_markers_; }
   void close();
   bool index_needs_rebuild();
+  /**
+   * 缓存索引是否可以直接使用：索引文件存在，且文件头里的 file_size、
+   * modified_time、layout_signature 都与当前参数一致。
+   *
+   * 只读 40 字节文件头，不做 CRC 校验，也不解析页表。调用方用它决定
+   * 「要不要先给用户显示建索引提示」——那个判断发生在打开书的阻塞调用
+   * 之前，不能为此读一遍整本索引。
+   *
+   * index_needs_rebuild() 才是完整判断（含 CRC 与页表解析），用于决定
+   * 是否真的重建。
+   */
+  bool index_is_fresh();
   reader_err_t read_page(uint32_t page, std::string& utf8);
   reader_err_t build_index(PageIndex& index);
   uint32_t page_count() const { return static_cast<uint32_t>(index_.offsets.size()); }
@@ -73,7 +85,7 @@ class Reader {
                          const uint8_t* bmp_advances,
                          const layout::ExtendedAdvance* wide_advances, size_t wide_count,
                          bool is_le, size_t& utf8_cursor, size_t& window,
-                         std::string& utf8_buf, layout::Page& page, PageIndex& index,
+                         std::string& utf8_buf, size_t& raw_after_window, layout::Page& page, PageIndex& index,
                          reader_err_t& result, bool& done,
                          int64_t& transcode_us, int64_t& layout_us);
   reader_err_t save_index(const index_format::Metadata& metadata, const PageIndex& index);

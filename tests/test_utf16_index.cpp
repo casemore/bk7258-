@@ -130,6 +130,50 @@ void check_drawn(reader::text::Reader& reader) {
   assert(lossy == 0);
 }
 
+// Every page except the last must be a full page. A short page in the middle of
+// the book means the paginator ended a page for a reason that has nothing to do
+// with the text: the UTF-16 walk committed a page when its transcode window ran
+// out, so the page stopped a few lines in and the next page started with the
+// rest of the paragraph. The user sees a sentence cut in half across a page
+// break (e.g. "由老师擅自" / "决定学长的未来").
+void check_pages_full(reader::text::Reader& reader) {
+  const auto& font = reader::font::body_font();
+  reader::layout::Config config;
+  config.width = 480;
+  config.height = 800 - 52;
+  config.line_height = font.line_height;
+  config.tab_columns = 4;
+  config.position_glyphs = false;
+  config.collect_glyphs = false;
+  config.markers = false;
+  config.beginning_of_file = false;
+  // Same rule the indexer uses, so a page that ends at a chapter title is
+  // expected to be short.
+  config.break_before_chapter = true;
+  const int max_lines = config.height / config.line_height;
+
+  size_t short_pages = 0;
+  for (uint32_t p = 0; p + 1 < reader.page_count(); ++p) {
+    std::string text;
+    assert(reader.read_page(p, text) == READER_OK);
+    config.source_offset = reader.page_offset(p);
+    reader::layout::Page page;
+    reader::layout::layout_page_into(page, text, font, config);
+    if (page.line_count < max_lines && !page.ended_at_chapter_break) {
+      if (short_pages == 0) {
+        std::printf("page %u holds %u of %d lines (span %llu bytes, starts with 0x%02X)\n", p,
+                    static_cast<unsigned>(page.line_count), max_lines,
+                    static_cast<unsigned long long>(reader.page_offset(p + 1) -
+                                                    reader.page_offset(p)),
+                    text.empty() ? 0u : static_cast<unsigned>(static_cast<unsigned char>(text[0])));
+      }
+      ++short_pages;
+    }
+  }
+  std::printf("pages that end before they are full: %zu/%u\n", short_pages, reader.page_count());
+  assert(short_pages == 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -169,6 +213,9 @@ int main(int argc, char** argv) {
   check_coverage(path, raw, reader);
   // ...and the renderer must actually draw every character of every page.
   check_drawn(reader);
+  // ...and no page may stop short of a full page (a window boundary must never
+  // end a page).
+  check_pages_full(reader);
 
   // A second open must reuse the saved .ridx instead of rebuilding.
   reader::text::Reader again;

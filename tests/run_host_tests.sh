@@ -102,6 +102,30 @@ run_test test_utf16_index \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
     "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
+# 判断「要不要显示建索引提示」必须看索引内容而不是文件是否存在：文件存在但
+# 签名过期时曾经静默重建整本（实教28.txt 重建 992 页却没有提示页）。
+run_test test_index_freshness \
+    "$HERE/test_index_freshness.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
+    "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
+    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+
+# 章节标题前有一个空行时，那一行不能被单独提交成一页（实教28.txt 第 348 页
+# 只有 2 字节，就是一个换行，阅读时显示为空白页）。
+run_test test_blank_line_chapter \
+    "$HERE/test_blank_line_chapter.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
+    "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
+    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+
+# EPUB 缓存分页：章节标记行正好结束在 512 KiB 读块边界时，不能提交一个只有
+# 隐形标记的空页（固件里曾出现 20 字节的空白页）。
+run_test test_epub_block_boundary \
+    "$HERE/test_epub_block_boundary.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
+    "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
+    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+
 # 文件浏览：.jpg/.jpeg/.JPG/.JPEG 必须进入图片项（假 VFS，不需要 SD 卡）
 run_test test_file_browser \
     "$HERE/test_file_browser.cpp" "$CORE/file_browser.cpp" "$AP/pal/pal_err.c"

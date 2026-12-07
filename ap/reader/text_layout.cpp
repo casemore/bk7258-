@@ -155,6 +155,10 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
   int lines = 0;
   bool at_line_start = true;
   bool consumed_chapter_marker = false;
+  // Whether the page holds anything the reader can see. A line made only of
+  // spaces (a blank line between paragraphs) does not count: see the chapter
+  // title check below.
+  bool has_visible_text = false;
   while (cursor < utf8.size() && lines < max_lines) {
     // EPUB cache markers. They are only recognised at a line start; the cache
     // writer always puts them there, and mid-line control bytes stay text.
@@ -206,7 +210,14 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
     // or leaving the current page with a ragged tail. This is what makes
     // chapter pages full.
     // EPUB chapters are explicit markers, so the heuristic stays off there.
-    if (!config.markers && config.break_before_chapter && lines > 0 &&
+    //
+    // has_visible_text, not lines > 0: a book that leaves a blank line before
+    // the title (most TXT conversions do) put that one blank line on the page
+    // and then broke for the title, so the page held nothing but a newline and
+    // drew as a blank page -- one before every chapter that followed a blank
+    // line. Breaking is only worthwhile when the page would otherwise keep
+    // text the reader can see.
+    if (!config.markers && config.break_before_chapter && has_visible_text &&
         is_chapter_title_line(utf8, cursor)) {
       // This page is finished, not truncated: the caller must advance to the
       // title instead of buffering more input and retrying the same page.
@@ -238,6 +249,9 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
     size_t last_break_count = 0;
     size_t previous_offset = 0;
     bool ended_with_newline = false;
+    // Set when this line holds a character the reader can actually see, so a
+    // page made of nothing but blank/indented lines is still a blank page.
+    bool line_has_visible = false;
 
     while (cursor < utf8.size()) {
       const Decoded decoded = decode_one(utf8, cursor);
@@ -297,6 +311,7 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
       ++count;
       width += advance;
       cursor = decoded.end;
+      if (decoded.codepoint != ' ') line_has_visible = true;
       if (decoded.codepoint == ' ') {
         last_break_cursor = cursor;
         last_break_count = count;
@@ -319,6 +334,7 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
     }
     ++lines;
     at_line_start = ended_with_newline;
+    if (line_has_visible) has_visible_text = true;
   }
 
   // A page that held only invisible chapter markers (an empty chapter, or a

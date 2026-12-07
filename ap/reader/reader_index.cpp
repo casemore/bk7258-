@@ -83,14 +83,18 @@ bool encode(const Metadata& metadata, const OffsetVector& offsets,
   return true;
 }
 
+bool header_matches(const uint8_t* bytes, size_t size, const Metadata& expected) {
+  if (bytes == nullptr || size < kHeaderSize) return false;
+  return get32(bytes) == kMagic && get16(bytes + 4) == kVersion &&
+         get16(bytes + 6) == kHeaderSize && get64(bytes + 8) == expected.file_size &&
+         get64(bytes + 16) == expected.modified_time &&
+         get64(bytes + 24) == expected.layout_signature;
+}
+
 bool decode(const uint8_t* bytes, size_t size, const Metadata& expected,
             OffsetVector& offsets,
             std::vector<ChapterRecord>& chapters) {
-  if (bytes == nullptr || size < kHeaderSize || get32(bytes) != kMagic ||
-      get16(bytes + 4) != kVersion ||
-      get16(bytes + 6) != kHeaderSize ||
-      get64(bytes + 8) != expected.file_size || get64(bytes + 16) != expected.modified_time ||
-      get64(bytes + 24) != expected.layout_signature) return false;
+  if (!header_matches(bytes, size, expected)) return false;
   const uint32_t count = get32(bytes + 32);
   const size_t body_size = static_cast<size_t>(count) * 8;
   if (count == 0 || size < kHeaderSize + body_size) return false;
