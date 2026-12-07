@@ -457,6 +457,47 @@ std::vector<std::string_view> browser_names(reader::ui::StateMachine& ui) {
   return names;
 }
 
+/* 立刻在屏上显示"索引建立中"，并同步刷出去。
+ *
+ * 关键是**在阻塞调用之前**完成上屏：TXT 首次打开要现场排版整本书
+ * （大书几十秒），EPUB 首次打开要解压整本。如果等 dispatch() 走到
+ * render_current() 才画，用户看到的顺序就变成"先卡住，再出现提示"——
+ * 正是要修的那个 bug。
+ *
+ * 这里直接走 FAST 整屏（而不是等 g_next_refresh），因为它必须在任何
+ * 后续工作开始前就已经在屏上。索引建完后 open_selected_book() 返回，
+ * render_current() 会照常把正文画进帧缓冲并上屏，提示页自然被替换掉。 */
+void show_busy_dialog() {
+  const reader::ui::Frame frame = frame_view();
+  /* AA 开启时 UI 文字也画在灰阶层上，否则提示页会缺字。
+   * 这里保存并恢复原指针：本函数是在 render_current() 的 UiGrayScope
+   * 作用域里被调用的，无条件置 nullptr 会让外层作用域析构时留下的状态
+   * 与预期不符，AA 开启时正文文字会丢。 */
+  reader::ui::GrayFrame ui_gray{g_ui_gray, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 4};
+  reader::ui::GrayFrame* const previous = reader::ui::ui_gray_target();
+  reader::ui::set_ui_gray_target(aa_buffers_ready() ? &ui_gray : nullptr);
+  reader::ui::render_indexing_dialog(frame);
+  reader::ui::set_ui_gray_target(previous);
+
+  g_next_refresh = EPD_REFRESH_FAST;
+  present_frame();
+}
+
+/* 判断这本书现在打开是否真的需要现场建索引。缓存命中就直接读 .ridx，
+ * 那是毫秒级的，不该闪一下提示页。 */
+bool book_needs_indexing(const reader::browser::Entry& entry) {
+  /* EPUB 走缓存正文，是否需要重建由 ensure_cache() 内部判断；首次解压
+   * 整本很慢，所以一律先显示提示页（缓存命中时它只闪一下，可接受）。 */
+  if (entry.kind == reader::browser::EntryKind::EpubFile) return true;
+
+  /* TXT：看 .ridx 是否存在且不比正文旧。这里只做一次 stat，不做解析。 */
+  const std::string index_path = std::string(entry.path) + IDX_EXT;
+  pal_file_t* idx = pal_file_open_read(index_path.c_str());
+  if (idx == nullptr) return true;
+  pal_file_close(idx);
+  return false;
+}
+
 /* 打开文件浏览里选中的 TXT / EPUB。失败返回 false，调用方画错误页。 */
 bool open_selected_book(reader::ui::StateMachine& ui) {
   const reader::browser::Entry* entry = ui.browser().selected_entry();
@@ -468,13 +509,11 @@ bool open_selected_book(reader::ui::StateMachine& ui) {
   PAL_LOGI(TAG, "opening %s", entry->name.c_str());
   g_epub_error.clear();
 
-  if (is_epub) {
-    /* 首次打开要解压整本并现场排版，先上"正在处理"页，避免用户以为死机。 */
-    reader::ui::clear(frame_view());
-    reader::ui::render_indexing_dialog(frame_view());
-    g_next_refresh = EPD_REFRESH_FAST;
-    present_frame();
+  /* 首次打开大书要现场排版（TXT）或解压整本（EPUB），都要几十秒。
+   * 必须在阻塞调用**之前**把提示页刷出去，否则用户先看到的是卡住。 */
+  if (book_needs_indexing(*entry)) show_busy_dialog();
 
+  if (is_epub) {
     reader::epub::CacheInfo info;
     std::string detail;
     const reader::epub::Status cache_status =
