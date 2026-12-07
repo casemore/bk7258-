@@ -66,12 +66,6 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode);
 typedef void (*epd_partial_busy_hook_t)(void);
 void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
 
-/* 空闲下电。TextAA 刷完面板仍带电（0x22=0xCC 不带 ANALOG_OFF），
- * 为的是让连续翻页省掉每次约 82ms 的升压等待；超过 2 秒没有新画面才真正
- * 下电，避免长期带电时 FPC 扰动推出脏色。应用主循环周期调用即可，
- * 函数自己判断要不要下电，不会阻塞。 */
-void epd_power_idle_tick(void);
-
 /* ── 图片灰度（4 / 16 级）──────────────────────────────────────
  *
  * SSD1677 自定义波形实现：

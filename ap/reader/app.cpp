@@ -1298,10 +1298,6 @@ void touch_task(void* arg) {
       render_current(g_ui);
     }
 
-    /* TextAA 刷完面板仍带电（省掉连续翻页时每次 82ms 的升压等待），
-     * 空闲够久再真正下电。放主循环里是因为它必须和 EPD 操作串行。 */
-    epd_power_idle_tick();
-
     pal_delay_ms(10);
   }
 }
