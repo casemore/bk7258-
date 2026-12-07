@@ -794,7 +794,8 @@ reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view
 
 // ── Reader page ───────────────────────────────────────────────────
 
-reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_view text, int page, int pages) {
+reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_view text, int page, int pages,
+                                bool epub_markers) {
   (void)path;
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& body_font = font::body_font();
@@ -807,6 +808,8 @@ reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_
   config.tab_columns = 4;
   config.source_offset = 0;
   config.beginning_of_file = page == 0;
+  // Must match the paginator that produced the page index. See the header.
+  config.markers = epub_markers;
   const layout::Page laid_out = layout::layout_page(text, body_font, config);
   int baseline = LAYOUT_MARGIN_TOP + std::max<int>(body_font.ascender, 1);
   for (const auto& line : laid_out.lines) {
@@ -864,7 +867,8 @@ reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_
 }
 
 reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
-                                    std::string_view text, int page, int pages) {
+                                    std::string_view text, int page, int pages,
+                                    bool epub_markers) {
   (void)path;
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 ||
       frame.stride != 120) return READER_ERR_INVALID_ARG;
@@ -880,6 +884,8 @@ reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
   config.tab_columns = 4;
   config.source_offset = 0;
   config.beginning_of_file = page == 0;
+  // Must match the paginator that produced the page index. See the header.
+  config.markers = epub_markers;
   const layout::Page laid_out = layout::layout_page(text, layout_font, config);
   int baseline = LAYOUT_MARGIN_TOP + std::max<int>(layout_font.ascender, 1);
   for (const auto& line : laid_out.lines) {
@@ -974,7 +980,9 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
   }
 
   if (has_sd) {
-    const uint64_t sd_used = sd_total - sd_free;
+    /* sd_total 是卡的原始扇区数，sd_free 是 FatFs 的空闲簇 x 簇大小，两者不同源。
+     * 正常情况下 free 不可能超过 total，但真出现时不能让无符号减法回绕成天文数字。 */
+    const uint64_t sd_used = sd_free < sd_total ? sd_total - sd_free : 0;
     const int base_row = sd_y + kCardPad;
     draw_label_value_row(frame, font,
                          base_row + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2,

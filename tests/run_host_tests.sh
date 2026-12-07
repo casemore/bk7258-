@@ -46,8 +46,19 @@ fail=0
 
 run_test() {
     local name="$1"; shift
+    # Sources/objects and link-only flags may be mixed; -l/-pthread style flags
+    # must come after the objects, so they are collected and appended.
+    local sources=() link_flags=()
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -l*|-pthread|-Wl,*|-L*) link_flags+=("$arg") ;;
+            *) sources+=("$arg") ;;
+        esac
+    done
     printf "== %-28s " "$name"
-    if "$CXX" "${FLAGS[@]}" "$@" -o "$OUT/$name" && "$OUT/$name"; then
+    if "$CXX" "${FLAGS[@]}" "${sources[@]}" -o "$OUT/$name" "${link_flags[@]}" \
+        && "$OUT/$name"; then
         echo "PASS"
         pass=$((pass + 1))
     else
@@ -81,6 +92,15 @@ run_test test_index_pipeline \
 
 run_test test_reader_index \
     "$HERE/test_reader_index.cpp" "$CORE/reader_index.cpp"
+
+# 真实 Reader 的 UTF-16 分页：索引必须覆盖整本书，且每一页都要能被 read_page()
+# 读出来（页跨度不得超过 16 KiB）。test_index_pipeline 用的是手写的分页模型，
+# 固件里的双重推进 bug 它看不见，所以这里直接驱动 txt_reader.cpp。
+run_test test_utf16_index \
+    "$HERE/test_utf16_index.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
+    "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
+    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
 # 文件浏览：.jpg/.jpeg/.JPG/.JPEG 必须进入图片项（假 VFS，不需要 SD 卡）
 run_test test_file_browser \
@@ -156,7 +176,7 @@ run_test test_epub_image \
     "$HERE/test_epub_image.cpp" "${EPUB_CORE[@]}" "$EPUB/epub_image.cpp" \
     "$EPUB/epub_jpeg_progressive.cpp" "$CORE/third_party/stb/stb_image_impl.cpp" \
     "$CORE/image_scale.cpp" "$CORE/image_frame16.cpp" "$CORE/image_dither.cpp" \
-    "$CORE/bmp_decoder.cpp" "$MINIZ_OBJ" "$TJPGD_OBJ" "$HOST_PAL"
+    "$CORE/bmp_decoder.cpp" "$MINIZ_OBJ" "$TJPGD_OBJ" "$HOST_PAL" "$AP/pal/pal_err.c"
 
 # Python 原型测试（排版/分页/索引格式的主机参考实现）
 PYTEST=""

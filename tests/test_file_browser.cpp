@@ -27,14 +27,18 @@ struct FakeDir {
   struct dirent entry{};
 };
 
-std::vector<std::pair<std::string, bool>> g_entries;  // name -> is_dir
+constexpr char kSdRoot[] = "/sdcard";
+
+// 目录 -> 该目录下的 (名字, 是否目录)。默认只登记 /sdcard；子目录由测试按需添加，
+// 这样 enter_selected() / parent() 才能在宿主上真实地进出目录。
+std::map<std::string, std::vector<std::pair<std::string, bool>>> g_dirs;
 std::map<std::string, std::string> g_heads;            // full path -> first bytes
 std::map<int, std::pair<std::string, size_t>> g_open_files;
 std::set<std::string> g_fail_stat;                     // 模拟 f_stat 失败
 int g_next_fd = 10;
 
 void add_entry(const char* name, bool is_dir) {
-  g_entries.emplace_back(name, is_dir);
+  g_dirs[kSdRoot].emplace_back(name, is_dir);
 }
 
 void set_head(const char* name, std::string head) {
@@ -51,9 +55,11 @@ struct __dir {
 extern "C" {
 
 DIR* bk_vfs_opendir(const char* name) {
-  (void)name;
+  if (name == nullptr) return nullptr;
+  auto it = g_dirs.find(name);
+  if (it == g_dirs.end()) return nullptr;
   auto* dir = new __dir;
-  for (const auto& item : g_entries) {
+  for (const auto& item : it->second) {
     dir->data.names.push_back(item.first);
     dir->data.is_dir.push_back(item.second);
   }
@@ -78,16 +84,20 @@ struct dirent* bk_vfs_readdir(DIR* dirp) {
 
 int bk_vfs_stat(const char* pathname, struct stat* statbuf) {
   if (pathname == nullptr || statbuf == nullptr) return -1;
-  std::string path(pathname);
-  for (const auto& item : g_entries) {
-    const std::string full = std::string("/sdcard/") + item.first;
-    if (full == path) {
-      if (g_fail_stat.count(full) != 0) return -1;
-      std::memset(statbuf, 0, sizeof(*statbuf));
-      statbuf->st_mode = item.second ? S_IFDIR : S_IFREG;
-      statbuf->st_size = 1024;
-      return 0;
-    }
+  const std::string path(pathname);
+  const auto slash = path.find_last_of('/');
+  if (slash == std::string::npos) return -1;
+  const std::string dir = slash == 0 ? "/" : path.substr(0, slash);
+  const std::string base = path.substr(slash + 1);
+  auto it = g_dirs.find(dir);
+  if (it == g_dirs.end()) return -1;
+  for (const auto& item : it->second) {
+    if (item.first != base) continue;
+    if (g_fail_stat.count(path) != 0) return -1;
+    std::memset(statbuf, 0, sizeof(*statbuf));
+    statbuf->st_mode = item.second ? S_IFDIR : S_IFREG;
+    statbuf->st_size = 1024;
+    return 0;
   }
   return -1;
 }
@@ -216,6 +226,21 @@ int main() {
   for (int i = 0; i < 6; ++i) browser.select_next();
   browser.ensure_selected_visible(4);
   assert(selected() == 6 && first() == 3);
+
+  // ── 返回上一级（回归：曾经没人调用 parent()，长按直接跳回主菜单）────────
+  // parent() 在 SD 根目录必须拒绝（READER_ERR_INVALID_STATE），由上层回主菜单；
+  // 在子目录里必须回到父目录，而不是回根、更不是回主菜单。
+  g_dirs["/sdcard/sub"] = {{"inner.txt", false}};
+  assert(browser.open(kSdRoot) == READER_OK);
+  assert(browser.selected_entry() != nullptr);
+  assert(browser.selected_entry()->kind == reader::browser::EntryKind::Directory);
+  assert(browser.enter_selected() == READER_OK);
+  assert(browser.path() == "/sdcard/sub");
+  assert(browser.entries().size() == 1);
+  assert(browser.parent() == READER_OK);
+  assert(browser.path() == kSdRoot);
+  assert(browser.parent() == READER_ERR_INVALID_STATE);
+  assert(browser.path() == kSdRoot);
 
   std::printf("PASS file browser jpeg\n");
   return 0;

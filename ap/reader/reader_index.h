@@ -71,7 +71,17 @@ constexpr uint16_t kHeaderSize = 40;
 //   2: chapter breaks only insert boundaries; no layout boundary is dropped
 //   3: chapter titles are placed while laying out (always line 0 of a page),
 //      so chapter pages are full and a title is never split across pages
-constexpr uint32_t kPaginationVersion = 3;
+//   4: UTF-16 index builds no longer double-advance the raw cursor at every
+//      transcode window. Indexes built by rule 3 for UTF-16 files have a page
+//      span of one whole window after each window boundary (27-53 KB instead of
+//      ~1 KB), which read_page() rejects, so the book opened with 0 readable
+//      pages. Such an index still passes decode()'s range and ordering checks,
+//      hence this bump.
+//   5: the UTF-16 transcode window keeps the BOM. Dropping it made every page
+//      start 2 raw bytes early, so page N opened with page N-1's trailing
+//      newline; that newline took a line of its own and pushed the last line of
+//      the page off the bottom, losing characters at every page break.
+constexpr uint32_t kPaginationVersion = 5;
 
 struct Metadata {
   uint64_t file_size = 0;

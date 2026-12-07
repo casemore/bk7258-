@@ -709,7 +709,8 @@ void prefetch_next_reader_page() {
   reader::ui::Frame prefetch{g_prefetch_frame, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 8};
   reader::ui::clear(prefetch);
   if (reader::ui::render_reader_page(prefetch, g_session.path(), next_text, next,
-                                     g_session.page_count()) != READER_OK) {
+                                     g_session.page_count(),
+                                     g_session.explicit_markers()) != READER_OK) {
     invalidate_prefetch();
     return;
   }
@@ -820,7 +821,8 @@ void render_current(reader::ui::StateMachine& ui) {
           result = reader::ui::render_reader_page_gray4(
               gray_frame, g_session.path(), g_session.text(),
               static_cast<int>(g_session.page()),
-              static_cast<int>(g_session.page_count()));
+              static_cast<int>(g_session.page_count()),
+              g_session.explicit_markers());
           if (result == READER_OK) {
             PAL_LOGI(TAG, "rendered reader (textaa) page %u/%u",
                      static_cast<unsigned>(g_session.page()),
@@ -835,7 +837,8 @@ void render_current(reader::ui::StateMachine& ui) {
       result = reader::ui::render_reader_page(frame, g_session.path(),
                                               g_session.text(),
                                               static_cast<int>(g_session.page()),
-                                              static_cast<int>(g_session.page_count()));
+                                              static_cast<int>(g_session.page_count()),
+                                              g_session.explicit_markers());
       break;
 
     case reader::ui::State::JumpMenu: {
@@ -859,7 +862,8 @@ void render_current(reader::ui::StateMachine& ui) {
 
     case reader::ui::State::About:
       result = reader::ui::render_about_screen(
-          frame, "BK7258 " __DATE__, reader_sdcard_capacity_bytes(), 0);
+          frame, "BK7258 " __DATE__, reader_sdcard_capacity_bytes(),
+          reader_sdcard_free_bytes());
       break;
 
     case reader::ui::State::WiFiFileMgr: {

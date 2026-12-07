@@ -193,7 +193,9 @@ void StateMachine::handle_file_browser(const input::Event& event) {
     browser_.select_next();
     browser_.ensure_selected_visible(reader::touch::list_rows());
   } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
-    enter(State::MainMenu);
+    /* 返回上一级目录。parent() 在 SD 根目录返回 READER_ERR_INVALID_STATE，
+     * 只有那时（以及上一级打不开）才回主菜单 —— 否则进过子目录就再也退不出来。 */
+    if (browser_.parent() != READER_OK) enter(State::MainMenu);
   } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
     const browser::Entry* selected = browser_.selected_entry();
     if (selected != nullptr && selected->kind == browser::EntryKind::Directory) {

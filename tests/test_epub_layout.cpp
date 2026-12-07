@@ -192,6 +192,42 @@ int main() {
     assert(page.lines[0].glyphs[0].codepoint == 0x0c);
     assert(!page.forced_break);
   }
+  {
+    // REGRESSION: the renderer must lay a page out with the same marker mode the
+    // paginator used, or it silently drops the last lines of the page.
+    //
+    // The indexer paginates the EPUB cache with markers=true, so a page span may
+    // begin with invisible marker lines that cost no vertical space. The reader
+    // then re-lays out exactly that span to draw it. If it does so with
+    // markers=false, the marker bytes become visible glyphs, the page runs out
+    // of lines earlier, and whatever no longer fits is never drawn: the page is
+    // only ever asked for [offsets[N], offsets[N+1]) and nothing re-draws the
+    // overflow. That is the "characters missing between page N and N+1" bug.
+    //
+    // A full page of 5 lines, each exactly as wide as the page, preceded by a
+    // chapter marker.
+    std::string text = "\f第一章\n";
+    constexpr std::string_view kFullLine = "一丁七万三六\n";  // 6 glyphs = 60 px
+    for (int line = 0; line < 5; ++line) text += kFullLine;
+    check_modes(text);
+
+    const auto indexed = layout(text, false, true);
+    assert(indexed.line_count == 5);           // marker is invisible
+    assert(indexed.consumed_bytes == text.size());
+
+    const std::string_view span(text.data(), indexed.consumed_bytes);
+    // Same marker mode as the paginator: the whole span is consumed, so every
+    // byte of the page reaches the screen.
+    const auto drawn_ok = layout(span, true, true);
+    assert(drawn_ok.consumed_bytes == span.size());
+    assert(drawn_ok.line_count == 5);
+
+    // Wrong marker mode: the marker line eats one of the five lines, so the
+    // last full line of real text no longer fits and is silently dropped.
+    const auto drawn_bad = layout(span, true, false);
+    assert(drawn_bad.consumed_bytes == span.size() - kFullLine.size());
+    assert(drawn_bad.line_count == 5);
+  }
 
   std::printf("PASS epub layout markers\n");
   return 0;

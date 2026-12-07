@@ -400,14 +400,10 @@ void Reader::close() {
 
 bool Reader::index_needs_rebuild() {
   if (file_ == nullptr) return true;
-  const int64_t end_probe = pal_file_size(file_);
-  if (end_probe < 0) return true;
-  const uint64_t end_of_file = (uint64_t)end_probe;
-  (void)end_of_file;
-  const uint64_t end = (uint64_t)pal_file_size(file_);
-  if (end < 0) return true;
-  const auto metadata = metadata_for(path_, static_cast<uint64_t>(end), encoding_,
-                                     explicit_markers_);
+  const int64_t probe = pal_file_size(file_);
+  if (probe < 0) return true;
+  const uint64_t end = static_cast<uint64_t>(probe);
+  const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
   PageIndex check;
   return load_index(metadata, check) != READER_OK;
 }
@@ -619,13 +615,26 @@ void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
       t_oom_stage = "transcode_window";
       const int64_t tc_start = pal_now_us();
       const uint8_t* src = reinterpret_cast<const uint8_t*>(raw.data() + raw_cursor);
-      const size_t consumed_raw = codec::transcode_utf16_to_utf8_limit(
-          src, raw.size() - raw_cursor, is_le, page_offset == 0, window, utf8_buf);
+      // The window is transcoded from the page start, and `raw_cursor` must stay
+      // there: it is the raw offset of the page about to be laid out, and it is
+      // advanced below by exactly the raw bytes that page consumes. Advancing it
+      // here as well (by the whole window) made every page that starts right
+      // after a window look like it began a whole window further into the file,
+      // which produced page spans of 27-53 KB instead of ~1 KB. read_page()
+      // rejects anything over kPageReadLimit (16 KiB), so every page past the
+      // first window boundary failed to load and the book looked unsupported.
+      codec::transcode_utf16_to_utf8_limit(
+          src, raw.size() - raw_cursor, is_le,
+          // The BOM must stay in the buffer. Layout already skips a UTF-8 BOM at
+          // the beginning of the file, and dropping it here instead made the
+          // buffer no longer start at raw_cursor: page N's UTF-8 consumption was
+          // mapped back to raw bytes without those 2 BOM bytes, so every page
+          // from the second one on started one character too early. That page
+          // then opened with the previous page's trailing newline, which costs a
+          // line of its own, and the last line of real text was pushed off the
+          // bottom and never drawn -- characters vanishing at every page break.
+          false, window, utf8_buf);
       transcode_us += pal_now_us() - tc_start;
-      // The window covers exactly these raw bytes; pages re-derive their own
-      // offsets from utf8_cursor, and anything the window did not reach is
-      // transcoded again -- from this new start -- after the window is drained.
-      raw_cursor += consumed_raw;
       t_transcode_calls = t_transcode_calls + 1;
       t_transcode_bytes = t_transcode_bytes + utf8_buf.size();
       if (utf8_buf.empty()) {
@@ -1098,12 +1107,10 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
 
 reader_err_t Reader::build_index(PageIndex& index) {
   if (file_ == nullptr) return READER_ERR_INVALID_STATE;
-  const int64_t file_end = pal_file_size(file_);
-  if (file_end < 0) return READER_FAIL;
-  const uint64_t end = (uint64_t)pal_file_size(file_);
-  if (end < 0) return READER_FAIL;
-  const auto metadata = metadata_for(path_, static_cast<uint64_t>(end), encoding_,
-                                     explicit_markers_);
+  const int64_t probe = pal_file_size(file_);
+  if (probe < 0) return READER_FAIL;
+  const uint64_t end = static_cast<uint64_t>(probe);
+  const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
 
   const int64_t started_us = pal_now_us();
   reader_err_t result = load_index(metadata, index);
