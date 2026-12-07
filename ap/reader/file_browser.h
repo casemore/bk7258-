@@ -34,6 +34,13 @@ class Browser {
   const std::string& path() const { return path_; }
   size_t selected() const { return selected_; }
   size_t first() const { return first_; }
+  /* 直接把选中项设到第 index 项（越界则夹到末尾）。
+   * 触摸点某一行时用这个，而不是循环发 select_next()：后者每次都要完整
+   * 重绘一遍列表，点第 10 行要重绘 9 次，白白多花约 2 秒。 */
+  void set_selected(size_t index) {
+    if (entries_.empty()) { selected_ = 0; return; }
+    selected_ = index < entries_.size() ? index : entries_.size() - 1;
+  }
   const Entry* selected_entry() const;
 
  private:

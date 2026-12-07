@@ -1200,31 +1200,25 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
 
 void tap_main_menu(reader::ui::StateMachine& ui, int row) {
   if (row < 0 || row >= reader::touch::menu_rows()) return;
-  /* 先把选中项拨到点中的行，再发确认，复用状态机原有逻辑。 */
-  begin_present_batch();
-  while (static_cast<int>(ui.menu_item()) != row) {
-    const int current = static_cast<int>(ui.menu_item());
-    const int count = static_cast<int>(reader::ui::MenuItem::Count);
-    const int next = (current + 1) % count;
-    dispatch(ui, reader::input::Button::Down, reader::input::EventType::Release);
-    if (static_cast<int>(ui.menu_item()) != next) break;
-  }
-  end_present_batch();
+  /* 直接设定选中项，再发确认。
+   *
+   * 原来这里是循环发 Down 事件把选中项"拨"到目标行，每次 dispatch 都会
+   * 走完整的 render_current（clear 整帧 + 重画所有行）。点第 5 行就要
+   * 重绘 4 次，虽然 present_frame 被批处理压住不刷屏，但那 4 遍渲染纯属
+   * 浪费 —— 实测一次 480x800 全屏重绘约 220ms。 */
+  ui.set_menu_item(static_cast<reader::ui::MenuItem>(row));
   dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
 }
 
 void tap_list_row(reader::ui::StateMachine& ui, int index) {
   if (index < 0) return;
-  /* 文件浏览：选中该行后确认 */
-  begin_present_batch();
-  while (static_cast<int>(ui.browser().selected()) != index) {
-    const int current = static_cast<int>(ui.browser().selected());
-    const int next = (index > current) ? (current + 1) : (current - 1);
-    dispatch(ui, (index > current) ? reader::input::Button::Down : reader::input::Button::Up,
-             reader::input::EventType::Release);
-    if (static_cast<int>(ui.browser().selected()) != next) break;
-  }
-  end_present_batch();
+  /* 文件浏览：直接设定选中项后确认。
+   *
+   * 原来用循环发 Down/Up 逐行拨动，点第 10 行要重绘 9 次（每次约 220ms），
+   * 实测"点开第 10 行的书"端到端 2849ms，其中约 2 秒全耗在这 9 遍被丢弃
+   * 的渲染上。现在一次到位，只渲染最终那一帧。 */
+  ui.browser().set_selected(static_cast<size_t>(index));
+  ui.browser().ensure_selected_visible(reader::touch::list_rows());
   dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
 }
 
@@ -1236,15 +1230,8 @@ void tap_chapter_row(reader::ui::StateMachine& ui, int index) {
 
 void tap_settings_row(reader::ui::StateMachine& ui, int row) {
   if (row < 0) return;
-  begin_present_batch();
-  while (ui.settings_selected() != row) {
-    const int current = ui.settings_selected();
-    const int next = (row > current) ? (current + 1) : (current - 1);
-    dispatch(ui, (row > current) ? reader::input::Button::Down : reader::input::Button::Up,
-             reader::input::EventType::Release);
-    if (ui.settings_selected() != next) break;
-  }
-  end_present_batch();
+  /* 同 tap_main_menu / tap_list_row：直接设定，不逐项拨动。 */
+  ui.set_settings_selected(row);
   dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
 }
 

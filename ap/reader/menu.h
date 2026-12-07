@@ -20,6 +20,8 @@ class StateMachine {
   void on_input(const input::Event& event);
   State state() const { return state_; }
   MenuItem menu_item() const { return menu_item_; }
+  /* 触摸点某一行时直接设定，避免循环发 Down 事件逐项重绘。 */
+  void set_menu_item(MenuItem item) { menu_item_ = item; }
   browser::Browser& browser() { return browser_; }
   const browser::Entry* selected_file() const { return browser_.selected_entry(); }
   int reader_page_delta() const { return reader_page_delta_; }
@@ -36,6 +38,7 @@ class StateMachine {
   /** 取走跳转菜单确认的**章节下标**（不是页码）；没有待处理的确认时返回 -1。 */
   int take_jump_target_chapter() { const int value = jump_target_chapter_; jump_target_chapter_ = -1; return value; }
   int settings_selected() const { return settings_selected_; }
+  void set_settings_selected(int n) { settings_selected_ = n; }
   bool settings_changed() const { return settings_changed_; }
   bool take_settings_changed() { const bool value = settings_changed_; settings_changed_ = false; return value; }
 
