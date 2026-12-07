@@ -24,12 +24,11 @@ Point pt(int x, int y) {
   return p;
 }
 
-// 模拟一次完整点击：按下 -> 抬起，然后让双击窗口过期
+// 模拟一次完整点击：按下 -> 抬起。
+// 双击功能已取消，Tap 在 on_up() 里立即发出，不需要再 tick 等窗口。
 Gesture tap(Recognizer& r, Point at, uint32_t start_ms) {
   r.on_down(at, start_ms);
   r.on_up(at, start_ms + 50);
-  // 单击要等双击窗口过去才发出
-  r.tick(start_ms + 50 + 400);
   return r.poll();
 }
 
@@ -38,25 +37,33 @@ void test_single_tap() {
   Gesture g = tap(r, pt(100, 200), 1000);
   assert(g.type == GestureType::Tap);
   assert(g.at.x == 100 && g.at.y == 200);
+  /* event_ms 是抬起时刻（按下 1000 + 50），不是手势产生时刻。
+   * 端到端延迟测量依赖这个值。 */
+  assert(g.event_ms == 1050);
 
-  // 窗口过后不应再有事件
+  // 抬起即发出，之后不应再有事件
   assert(r.poll().type == GestureType::None);
   std::puts("PASS single tap");
 }
 
-void test_double_tap() {
+void test_double_tap_disabled() {
+  /* 双击功能已取消：Tap 抬起即发出，不再挂起等双击窗口。
+   * 两次快速点击应该产生两个独立的 Tap（而不是一个 DoubleTap），
+   * 这样每次点击都能立刻响应，省掉原来那 300ms 等待。 */
   Recognizer r;
   r.on_down(pt(100, 200), 1000);
   r.on_up(pt(100, 200), 1050);
-  // 在双击窗口内第二次按下/抬起
+  Gesture first = r.poll();
+  assert(first.type == GestureType::Tap);        // 第一次点击立即发出
+  assert(first.event_ms == 1050);                // 时间戳是抬起时刻
+
   r.on_down(pt(102, 201), 1150);
   r.on_up(pt(102, 201), 1200);
-
-  Gesture g = r.poll();
-  assert(g.type == GestureType::DoubleTap);
-  // 双击不应额外产生一次单击
+  Gesture second = r.poll();
+  assert(second.type == GestureType::Tap);       // 第二次也是 Tap
+  assert(second.event_ms == 1200);
   assert(r.poll().type == GestureType::None);
-  std::puts("PASS double tap");
+  std::puts("PASS double tap disabled: two immediate taps");
 }
 
 void test_long_press() {
@@ -68,9 +75,8 @@ void test_long_press() {
   assert(g.type == GestureType::LongPress);
   assert(g.at.x == 50 && g.at.y == 60);
 
-  // 抬起后不应再产生 tap
+  // 抬起后不应再产生 tap（Tap 现在立即发出，不需要等窗口）
   r.on_up(pt(50, 60), 2900);
-  r.tick(2900 + 400);
   assert(r.poll().type == GestureType::None);
   std::puts("PASS long press");
 }
@@ -120,7 +126,6 @@ void test_slow_drag_is_swipe_not_tap() {
   r.on_down(pt(100, 100), 0);
   r.on_move(pt(100, 400), 200);
   r.on_up(pt(100, 400), 500);   // 500ms <= TOUCH_SWIPE_MAX_MS(600)
-  r.tick(1500);
   Gesture g = r.poll();
   assert(g.type == GestureType::Swipe);
   assert(r.poll().type == GestureType::None);   // 不能再补发一次 tap
@@ -135,7 +140,6 @@ void test_overlong_drag_is_dropped() {
   r.on_up(pt(100, 400), 900);   // 900ms > 600，且 < 长按 700? 不，已超长按
   /* 900ms 已过长按阈值，但 tick 没被调用，所以没发长按；
    * 抬起时 long_sent_ 为 false，走位移判断分支 -> 被丢弃。 */
-  r.tick(2000);
   assert(r.poll().type == GestureType::None);
   std::puts("PASS overlong drag dropped");
 }
@@ -145,7 +149,6 @@ void test_hold_too_long_is_not_tap() {
   r.on_down(pt(100, 100), 0);
   // 500ms：超过 tap 上限(300) 但没到长按阈值(700)
   r.on_up(pt(100, 100), 500);
-  r.tick(1500);
   assert(r.poll().type == GestureType::None);
   std::puts("PASS medium hold rejected");
 }
@@ -164,7 +167,7 @@ void test_reset() {
 
 int main() {
   test_single_tap();
-  test_double_tap();
+  test_double_tap_disabled();
   test_long_press();
   test_swipe_up();
   test_swipe_directions();

@@ -22,7 +22,6 @@ bool elapsed_at_least(uint32_t now, uint32_t start, uint32_t span) {
 void Recognizer::reset() {
   pressed_ = false;
   long_sent_ = false;
-  tap_pending_ = false;
   pending_count_ = 0;
   max_move_ = 0;
 }
@@ -78,26 +77,22 @@ void Recognizer::on_up(Point at, uint32_t now_ms) {
       gesture.swipe = (dy > 0) ? SwipeDir::Down : SwipeDir::Up;
     }
     /* 滑动会打断双击配对：用户已经明确在做别的动作了。 */
-    tap_pending_ = false;
     push(gesture);
     return;
   }
 
   /* 2) 长按：按下期间 tick() 已经发过事件，抬起时不再产生 tap。 */
   if (long_sent_) {
-    tap_pending_ = false;
     return;
   }
 
   /* 3) 位移过大：既不是 tap 也不是 swipe（例如缓慢拖动），丢弃。 */
   if (max_move_ > TOUCH_TAP_MAX_MOVE_PX) {
-    tap_pending_ = false;
     return;
   }
 
   /* 4) 按住太久但还没到长按阈值：不算 tap。 */
   if (held > TOUCH_TAP_MAX_MS && held < TOUCH_LONGPRESS_MS) {
-    tap_pending_ = false;
     return;
   }
 
@@ -110,35 +105,26 @@ void Recognizer::emit_tap(Point at, uint32_t now_ms) {
    * 否则会被误判成 tap。 */
   if (max_move_ > TOUCH_TAP_MAX_MOVE_PX) return;
 
-  /* 与上一次 tap 足够近 && 足够快 => 双击 */
-  if (tap_pending_ && elapsed_at_least(now_ms, tap_ms_, 0) &&
-      (now_ms - tap_ms_) <= TOUCH_DOUBLE_TAP_MS) {
-    const int dx = abs_i(at.x - tap_at_.x);
-    const int dy = abs_i(at.y - tap_at_.y);
-    if (dx <= TOUCH_TAP_MAX_MOVE_PX * 2 && dy <= TOUCH_TAP_MAX_MOVE_PX * 2) {
-      Gesture gesture;
-      gesture.type = GestureType::DoubleTap;
-      gesture.at = at;
-      gesture.event_ms = now_ms;   /* 第二次抬起时刻 */
-      tap_pending_ = false;
-      push(gesture);
-      return;
-    }
-  }
-
-  /* 第一次 tap：不立刻发出，等双击窗口过去。
-   * 这样用户双击时不会先触发一次单击动作（例如先翻页再弹菜单）。
-   * 延迟由 tick() 负责兑现。 */
-  tap_pending_ = true;
-  tap_ms_ = now_ms;
-  tap_at_ = at;
+  /* ★ 立即发出，不再等双击窗口。
+   *
+   * 原来这里把第一次 tap 挂起（tap_pending_），等 TOUCH_DOUBLE_TAP_MS
+   * （300ms）过去才由 tick() 补发，为的是让双击不被误判成两次单击。
+   * 但双击在状态机里没有任何处理分支（menu.cpp 里不响应 DoubleClick），
+   * 这 300ms 纯粹是白等 —— 每一次点击都要多等 300ms 才看到反应。
+   *
+   * 现在直接发 Tap，用户点下去立刻响应。若将来要恢复双击，把双击窗口
+   * 的挂起逻辑加回来即可（GestureType::DoubleTap 仍然保留）。 */
+  Gesture gesture;
+  gesture.type = GestureType::Tap;
+  gesture.at = at;
+  gesture.event_ms = now_ms;   /* 抬起时刻 */
+  push(gesture);
 }
 
 void Recognizer::tick(uint32_t now_ms) {
   /* 长按：按住期间触发长按阈值 */
   if (pressed_ && !long_sent_ && elapsed_at_least(now_ms, down_ms_, TOUCH_LONGPRESS_MS)) {
     long_sent_ = true;
-    tap_pending_ = false;
     Gesture gesture;
     gesture.type = GestureType::LongPress;
     gesture.at = down_at_;
@@ -146,16 +132,6 @@ void Recognizer::tick(uint32_t now_ms) {
     push(gesture);
   }
 
-  /* 双击窗口到期：补发单击 */
-  if (tap_pending_ && !pressed_ && elapsed_at_least(now_ms, tap_ms_, TOUCH_DOUBLE_TAP_MS)) {
-    tap_pending_ = false;
-    Gesture gesture;
-    gesture.type = GestureType::Tap;
-    gesture.at = tap_at_;
-    /* 抬起时刻，不是这里补发的时刻 —— 两者相差一个双击窗口。 */
-    gesture.event_ms = tap_ms_;
-    push(gesture);
-  }
 }
 
 Gesture Recognizer::poll() {

@@ -67,7 +67,9 @@
 // Tap: 触摸时长上限与允许位移
 #define TOUCH_TAP_MAX_MS        300
 #define TOUCH_TAP_MAX_MOVE_PX   24
-// Double tap: 两次 tap 之间的最大间隔
+// Double tap: 两次 tap 之间的最大间隔。
+// ★ 双击功能已取消（状态机里没有任何 DoubleClick 处理分支），Tap 现在
+//   抬起即发出，不再等这个窗口。常量保留给将来恢复双击时使用。 */
 #define TOUCH_DOUBLE_TAP_MS     300
 // Long press: 按住多久算长按
 #define TOUCH_LONGPRESS_MS      700

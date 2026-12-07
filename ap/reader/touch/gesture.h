@@ -7,7 +7,7 @@
 //
 // 识别规则（阈值见 config.h）：
 //   Tap         按下->抬起，时长 <= TOUCH_TAP_MAX_MS，位移 <= TOUCH_TAP_MAX_MOVE_PX
-//   DoubleTap   两次 Tap，间隔 <= TOUCH_DOUBLE_TAP_MS
+//               ★ 抬起后立即发出，不等双击窗口（省 300ms）
 //   LongPress   按住 >= TOUCH_LONGPRESS_MS（在按住期间就发出，不必等抬起）
 //   Swipe       位移 >= TOUCH_SWIPE_MIN_PX 且时长 <= TOUCH_SWIPE_MAX_MS
 
@@ -32,14 +32,10 @@ enum class GestureType : uint8_t {
 
 struct Gesture {
   GestureType type = GestureType::None;
-  Point at;           // Tap/DoubleTap: 抬起点；LongPress: 按下点；Swipe: 起点
+  Point at;           // Tap: 抬起点；LongPress: 按下点；Swipe: 起点
   SwipeDir swipe = SwipeDir::None;
-  /* 触发这个手势的触摸事件时间戳（Tap/DoubleTap/Swipe 是抬起时刻，
-   * LongPress 是按下时刻）。用于端到端延迟测量。
-   *
-   * 注意不能用"手势产生时刻"：Tap 要等双击窗口（TOUCH_DOUBLE_TAP_MS=300ms）
-   * 过去才由 tick() 补发，用产生时刻会把这段等待漏掉，测出来的延迟偏小
-   * 整整 300ms。 */
+  /* 触发这个手势的触摸事件时间戳（Tap/Swipe 是抬起时刻，LongPress 是
+   * 按下时刻）。用于端到端延迟测量。 */
   uint32_t event_ms = 0;
 };
 
@@ -78,11 +74,6 @@ class Recognizer {
   Point last_at_;
   uint32_t down_ms_ = 0;
   bool long_sent_ = false;
-
-  // 待配对的第一次 tap
-  bool tap_pending_ = false;
-  uint32_t tap_ms_ = 0;
-  Point tap_at_;
 
   Gesture pending_[4];
   int pending_count_ = 0;
