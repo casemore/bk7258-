@@ -1387,12 +1387,8 @@ void touch_task(void* arg) {
     bool down = false;
     reader::touch::Point point;
     uint32_t ms = 0;
-    /* 本轮到过的最后一个触摸事件时间戳。手势是在 on_up 里产生的，
-     * 所以这个值就是"用户手指抬起、系统该开始干活"的时刻。 */
-    uint32_t last_event_ms = 0;
 
     while (reader::touch::driver_poll(&down, &point, &ms)) {
-      last_event_ms = ms;
       if (down) {
         if (!g_recognizer.pressed()) {
           g_recognizer.on_down(point, ms);
@@ -1409,9 +1405,13 @@ void touch_task(void* arg) {
 
     reader::touch::Gesture gesture = g_recognizer.poll();
     while (gesture.type != reader::touch::GestureType::None) {
-      /* 端到端计时的起点：手势产生的那个触摸事件的时间戳。
-       * 在 handle_gesture() 之前记下，present_*() 上屏后打印差值。 */
-      begin_input_timing(gesture_name(gesture.type), last_event_ms);
+      /* 端到端计时的起点：手势自带的 event_ms（手指抬起/按下那一刻）。
+       *
+       * 不能用"本轮 driver_poll 读到的最后一个时间戳"：Tap 要等双击窗口
+       * （300ms）过去才由 tick() 补发，那一轮循环通常已经没有新的触摸事件
+       * 了，读到的是 0，计时直接失效 —— 这正是之前"打开书时没有触摸日志"
+       * 的原因。 */
+      begin_input_timing(gesture_name(gesture.type), gesture.event_ms);
       handle_gesture(g_ui, gesture);
       gesture = g_recognizer.poll();
     }

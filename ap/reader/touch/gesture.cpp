@@ -71,6 +71,7 @@ void Recognizer::on_up(Point at, uint32_t now_ms) {
     Gesture gesture;
     gesture.type = GestureType::Swipe;
     gesture.at = down_at_;
+    gesture.event_ms = now_ms;   /* 抬起时刻 */
     if (adx > ady) {
       gesture.swipe = (dx > 0) ? SwipeDir::Right : SwipeDir::Left;
     } else {
@@ -118,6 +119,7 @@ void Recognizer::emit_tap(Point at, uint32_t now_ms) {
       Gesture gesture;
       gesture.type = GestureType::DoubleTap;
       gesture.at = at;
+      gesture.event_ms = now_ms;   /* 第二次抬起时刻 */
       tap_pending_ = false;
       push(gesture);
       return;
@@ -140,6 +142,7 @@ void Recognizer::tick(uint32_t now_ms) {
     Gesture gesture;
     gesture.type = GestureType::LongPress;
     gesture.at = down_at_;
+    gesture.event_ms = down_ms_;   /* 按下时刻 */
     push(gesture);
   }
 
@@ -149,6 +152,8 @@ void Recognizer::tick(uint32_t now_ms) {
     Gesture gesture;
     gesture.type = GestureType::Tap;
     gesture.at = tap_at_;
+    /* 抬起时刻，不是这里补发的时刻 —— 两者相差一个双击窗口。 */
+    gesture.event_ms = tap_ms_;
     push(gesture);
   }
 }

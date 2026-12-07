@@ -34,6 +34,13 @@ struct Gesture {
   GestureType type = GestureType::None;
   Point at;           // Tap/DoubleTap: 抬起点；LongPress: 按下点；Swipe: 起点
   SwipeDir swipe = SwipeDir::None;
+  /* 触发这个手势的触摸事件时间戳（Tap/DoubleTap/Swipe 是抬起时刻，
+   * LongPress 是按下时刻）。用于端到端延迟测量。
+   *
+   * 注意不能用"手势产生时刻"：Tap 要等双击窗口（TOUCH_DOUBLE_TAP_MS=300ms）
+   * 过去才由 tick() 补发，用产生时刻会把这段等待漏掉，测出来的延迟偏小
+   * 整整 300ms。 */
+  uint32_t event_ms = 0;
 };
 
 /**
