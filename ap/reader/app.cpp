@@ -257,9 +257,57 @@ void end_present_batch() {
   if (g_present_batch_depth > 0) --g_present_batch_depth;
 }
 
+/* ── 端到端延迟测量 ───────────────────────────────────────────────
+ *
+ * 只看 "state X -> Y" 或 "text aa refresh done: total=Nms" 都会低估：
+ *   - 前者从状态切换开始算，漏掉触摸识别和 dispatch 之前的一切；
+ *   - 后者从 epd_display_textaa() 内部开始算，漏掉排版和读页。
+ *
+ * 正确的起点是**触摸事件产生的那一刻**（RawEvent.ms，由 tp 驱动在回调里
+ * 打的时间戳），终点是**画面真正上屏之后**（present_* 返回）。
+ * 中间的差值才是用户感知到的延迟。
+ *
+ * 这里在触摸任务里记下起点，由 present_frame()/present_gray() 在成功
+ * 上屏后打印。一次输入只打一行，不刷屏。 */
+uint32_t g_input_ms = 0;        /* 触发本次渲染的触摸事件时间戳；0 = 无 */
+const char* g_input_action = nullptr;
+
+const char* gesture_name(reader::touch::GestureType type) {
+  switch (type) {
+    case reader::touch::GestureType::Tap: return "tap";
+    case reader::touch::GestureType::DoubleTap: return "double-tap";
+    case reader::touch::GestureType::LongPress: return "long-press";
+    case reader::touch::GestureType::Swipe: return "swipe";
+    case reader::touch::GestureType::None: break;
+  }
+  return "none";
+}
+
+void begin_input_timing(const char* action, uint32_t event_ms) {
+  g_input_ms = event_ms;
+  g_input_action = action;
+}
+
+/* 上屏成功后调用。把从触摸到画面出现的总时间打出来。 */
+void end_input_timing() {
+  if (g_input_ms == 0) return;
+  const uint32_t now = pal_now_ms();
+  /* 触摸时间戳来自 tp 驱动的 tick，与 pal_now_ms() 同源（都是系统 ms），
+   * 但驱动可能滞后，出现负数时按 0 处理而不是打印天文数字。 */
+  const uint32_t total = (now >= g_input_ms) ? (now - g_input_ms) : 0;
+  PAL_LOGI(TAG, "input->screen: %s total=%ums", g_input_action ? g_input_action : "?",
+           (unsigned)total);
+  g_input_ms = 0;
+  g_input_action = nullptr;
+}
+
 void present_frame() {
-  if (!epd_is_ready()) return;
+  /* 批处理期间只渲染不上屏。这里**不能**清掉计时起点：tap_list_row() 之类
+   * 的批量操作会先 begin_present_batch() 把中间几帧压住，然后
+   * end_present_batch() 再发最后一次 dispatch —— 那次才是真正上屏的。
+   * 清掉起点会让真正上屏的那一帧没有计时。直接返回即可。 */
   if (g_present_batch_depth > 0) return;
+  if (!epd_is_ready()) return;
 
   const uint32_t hash = frame_checksum();
   epd_refresh_mode_t mode = g_next_refresh;
@@ -271,6 +319,7 @@ void present_frame() {
    * 一次放电荷的机会，所以同样只在 PARTIAL 下跳过。 */
   if (g_presented && hash == g_presented_hash && mode == EPD_REFRESH_PARTIAL) {
     PAL_LOGI(TAG, "frame unchanged; skipping EPD refresh");
+    end_input_timing();   /* 没有实际刷屏，但这次输入到此结束 */
     return;
   }
 
@@ -287,12 +336,14 @@ void present_frame() {
   }
   if (ret != 0) {
     PAL_LOGE(TAG, "epd_display(mode=%d) failed: %d", static_cast<int>(mode), ret);
+    end_input_timing();
     return;
   }
 
   g_presented = true;
   g_presented_hash = hash;
   g_gray_presented = false;  /* 灰度帧已不在屏上 */
+  end_input_timing();
 }
 
 /* 阅读页上屏：TextAA 是唯一的文字抗锯齿路径（4 级灰度阅读路径已删除）。
@@ -307,6 +358,7 @@ void present_gray(bool cleanup) {
   const uint32_t hash = gray_frame_checksum();
   if (g_gray_presented && hash == g_gray_presented_hash) {
     PAL_LOGI(TAG, "gray frame unchanged; skipping EPD refresh");
+    end_input_timing();
     return;
   }
 
@@ -316,12 +368,14 @@ void present_gray(bool cleanup) {
     ret = epd_display(g_frame, EPD_REFRESH_FAST);
     if (ret != 0) {
       PAL_LOGE(TAG, "mono fallback failed: %d", ret);
+      end_input_timing();
       return;
     }
   }
   g_gray_presented = true;
   g_gray_presented_hash = hash;
   g_presented = false;  /* 单色基线已失效，下一次单色刷新由驱动升级为 FAST */
+  end_input_timing();
 }
 
 /* ── EPUB 缓存 / 插图 ─────────────────────────────────────────
@@ -1333,8 +1387,12 @@ void touch_task(void* arg) {
     bool down = false;
     reader::touch::Point point;
     uint32_t ms = 0;
+    /* 本轮到过的最后一个触摸事件时间戳。手势是在 on_up 里产生的，
+     * 所以这个值就是"用户手指抬起、系统该开始干活"的时刻。 */
+    uint32_t last_event_ms = 0;
 
     while (reader::touch::driver_poll(&down, &point, &ms)) {
+      last_event_ms = ms;
       if (down) {
         if (!g_recognizer.pressed()) {
           g_recognizer.on_down(point, ms);
@@ -1351,6 +1409,9 @@ void touch_task(void* arg) {
 
     reader::touch::Gesture gesture = g_recognizer.poll();
     while (gesture.type != reader::touch::GestureType::None) {
+      /* 端到端计时的起点：手势产生的那个触摸事件的时间戳。
+       * 在 handle_gesture() 之前记下，present_*() 上屏后打印差值。 */
+      begin_input_timing(gesture_name(gesture.type), last_event_ms);
       handle_gesture(g_ui, gesture);
       gesture = g_recognizer.poll();
     }
