@@ -50,6 +50,11 @@
 #define EPD_BUSY_TIMEOUT_MS     (10000)
 #define EPD_BUSY_POLL_MS        (2)
 
+/* TextAA 刷完不立刻下电，超过这么久没有新画面才真正下电（见
+ * epd_power_idle_tick）。翻页时面板一直带电，下一次刷新省掉升压等待；
+ * 用户停下来才把 138ms 的下电补上。 */
+#define EPD_IDLE_POWER_OFF_MS   (2000)
+
 #define EPD_LUT_BYTES           (112)
 #define EPD_LUT_REG_BYTES       (105)
 
@@ -173,6 +178,13 @@ static bool s_dma_fail_logged = false;
 static reader_mutex_t s_lock = NULL;
 static epd_partial_busy_hook_t s_partial_busy_hook = NULL;
 
+/* 面板是否还带着电。TextAA 用 0x22=0xCC 刷新，低两位是 00，不带
+ * ANALOG_OFF|CLOCK_OFF，所以刷完是带电的；单色通路的 0xC7/0xFF 自带下电。
+ * TextAA 刷完不再立刻下电（那要 138ms，而且画面已经显示完了），而是记下
+ * 时间戳，由 epd_power_idle_tick() 在空闲够久后补上。 */
+static bool s_power_on = false;
+static uint32_t s_last_paint_ms = 0;
+
 static void busy_probe(void);
 /* 定义在 TextAA 段；图片通路在它前面就要用。 */
 static void leave_textaa(bool need_old_plane);
@@ -277,11 +289,12 @@ static void Epaper_wait_busy(const char *step, uint32_t timeout_ms)
         pal_delay_ms(1);
     }
     if (level == 0) {
-        PAL_LOGI(TAG, "BUSY stayed low @ %s (idle / no response)", step);
+        /* 正常路径上很常见：0x32 写 LUT 不触发激活，BUSY 一直是低。 */
+        PAL_LOGD(TAG, "BUSY stayed low @ %s (idle / no response)", step);
         return;
     }
 
-    PAL_LOGI(TAG, "BUSY high @ %s, waiting...", step);
+    PAL_LOGD(TAG, "BUSY high @ %s, waiting...", step);
     waited = 0;
     while (bk_gpio_get_input(PIN_EPD_BUSY) != 0) {
         if (waited >= timeout_ms) {
@@ -293,7 +306,17 @@ static void Epaper_wait_busy(const char *step, uint32_t timeout_ms)
         pal_delay_ms(EPD_BUSY_POLL_MS);
         waited += EPD_BUSY_POLL_MS;
     }
-    PAL_LOGI(TAG, "BUSY released after %u ms @ %s", (unsigned)waited, step);
+    PAL_LOGD(TAG, "BUSY released after %u ms @ %s", (unsigned)waited, step);
+}
+
+/* 只在面板已经在忙时等它结束。Epaper_wait_busy() 开头那 20ms 是给
+ * "发完 0x20、屏还没把 BUSY 拉高"留的余量；确认"上一次激活是否已结束"
+ * 用不上它，BUSY 是低就立刻返回，省掉每次 20ms 的死等。 */
+static void Epaper_wait_if_busy(const char *step, uint32_t timeout_ms)
+{
+    if (bk_gpio_get_input(PIN_EPD_BUSY) == 0)
+        return;
+    Epaper_wait_busy(step, timeout_ms);
 }
 
 static void Epaper_READBUSY(const char *step)
@@ -570,7 +593,10 @@ void Write_LUT(const uint8_t *waveform)
 {
     EPD_W21_WriteCMD(0x32);
     EPD_W21_WriteDATAS(waveform, EPD_LUT_REG_BYTES);
-    Epaper_READBUSY("write_lut");
+    /* 写 LUT 不会触发激活，BUSY 一直是低。这里原来调 Epaper_READBUSY()，
+     * 每次都要等满开头那 20ms 才放行（日志里 "BUSY stayed low @ write_lut"），
+     * 一次 TextAA 刷新白等 20ms。改成"已经在忙才等"。 */
+    Epaper_wait_if_busy("write_lut", EPD_BUSY_TIMEOUT_MS);
     waveform += EPD_LUT_REG_BYTES;
 
     EPD_W21_WriteCMD(0x03);
@@ -878,6 +904,9 @@ static void prepare_custom_gray(void)
 {
     Epaper_wait_busy("gray/pre-reset", EPD_BUSY_TIMEOUT_MS);
     hardware_reset_pulse();
+    /* 硬复位之后面板电源轨状态不再可知；保守起见按"已下电"处理，
+     * 让下一次 TextAA 刷新照常走 0x22=0xC0 上电。 */
+    s_power_on = false;
 
     EPD_W21_WriteCMD(0x12);     /* SWRESET */
     Epaper_READBUSY("gray/swreset");
@@ -1406,6 +1435,34 @@ static bool s_textaa_ready = false;
  * 图像"。下一个靠 0x26 做差分的波形（局刷）必须先把它重建回来。 */
 static bool s_textaa_restore_owed = false;
 
+/* TextAA 的两个输入平面（控制器 RAM 顺序，各 48000 字节）。
+ * 原来每次刷新都 pal_psram_malloc 两个再 free，实测翻页里这一段要 60ms 上下
+ * （分配 + PSRAM 上逐像素写）。改成随 TextAA 一起常驻：开启时分配，关闭时释放。 */
+static uint8_t *s_textaa_bw = NULL;
+static uint8_t *s_textaa_mask = NULL;
+
+static void epd_power_off(void);
+
+/* 空闲下电：TextAA 刷新结束后面板继续带电，超过 EPD_IDLE_POWER_OFF_MS
+ * 没有新画面才真正下电。翻页时（间隔远小于这个值）一直保持带电，下一次
+ * 刷新的 0x22=0xC0 上电步骤几乎不花时间；用户停下来才把下电补上。
+ * 由应用主循环周期调用，本函数自己判断是否真的需要下电。 */
+void epd_power_idle_tick(void)
+{
+    if (!s_power_on || !s_ready || s_bus_stuck)
+        return;
+    if (pal_now_ms() - s_last_paint_ms < EPD_IDLE_POWER_OFF_MS)
+        return;
+    if (!lock())
+        return;
+    if (s_power_on) {
+        PAL_LOGD(TAG, "idle %ums; powering panel off",
+                 (unsigned)EPD_IDLE_POWER_OFF_MS);
+        epd_power_off();
+    }
+    unlock();
+}
+
 /* 离开 TextAA：任何非 TextAA 波形刷屏后，textaa 记下的 ink[]/charge[] 就
  * 过期了，必须在下次 TextAA 刷新前作废（否则它会按过期的"上一屏"决定
  * 哪些像素可以保持不驱动 —— 直接表现为残影）。
@@ -1449,6 +1506,7 @@ static void epd_power_off(void)
     EPD_W21_WriteCMD(0x20);
     pal_delay_ms(1);           /* 命令传播；下电完成由下面的 waitBusy 判断 */
     Epaper_wait_busy("power_off", EPD_BUSY_TIMEOUT_MS);
+    s_power_on = false;
 }
 
 static void leave_textaa(bool need_old_plane)
@@ -1482,6 +1540,8 @@ static void leave_textaa(bool need_old_plane)
 static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
 {
     int rc = 0;
+    const uint32_t t_start = pal_now_ms();
+    uint32_t t_poweron = 0;
 
     if (!s_textaa_ready) {
         PAL_LOGE(TAG, "text aa not allocated");
@@ -1507,14 +1567,22 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
 
     s_mono_baseline_valid = false;
 
-    /* 上电：前一次激活（FAST 的 0xC7）已下电。 */
-    EPD_W21_WriteCMD(0x22);
-    EPD_W21_WriteDATA(0xC0);   /* CLOCK_ON | ANALOG_ON */
-    EPD_W21_WriteCMD(0x20);
-    Epaper_wait_busy("textaa/poweron", EPD_BUSY_TIMEOUT_MS);
-    if (s_bus_stuck) {
-        textaa_invalidate(&s_textaa);
-        return -1;
+    /* 上电：上一次刷新可能已经下电（见 epd_power_idle_tick）。
+     *
+     * ★ 面板还带电时跳过这一步：0xC0 只是把模拟轨和时钟打开，已经开着的
+     *   时候再发一遍纯属多等一次 BUSY（实测 82ms）。翻页间隔远小于空闲
+     *   下电阈值，所以连续翻页时这一步基本不花时间。 */
+    if (!s_power_on) {
+        EPD_W21_WriteCMD(0x22);
+        EPD_W21_WriteDATA(0xC0);   /* CLOCK_ON | ANALOG_ON */
+        EPD_W21_WriteCMD(0x20);
+        Epaper_wait_busy("textaa/poweron", EPD_BUSY_TIMEOUT_MS);
+        if (s_bus_stuck) {
+            textaa_invalidate(&s_textaa);
+            return -1;
+        }
+        s_power_on = true;
+        t_poweron = pal_now_ms() - t_start;
     }
 
     /* high -> 0x24，low -> 0x26（照 Free-Ink 的写入顺序）。 */
@@ -1558,39 +1626,46 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
 
     if (s_bus_stuck) {
         textaa_invalidate(&s_textaa);
+        s_power_on = false;
         rc = -1;
     } else {
-        /* ★ 下电。0x22=0xCC 的低两位是 00，不带 ANALOG_OFF|CLOCK_OFF，
-         * 所以 TextAA 是唯一一条刷新后还带电的通路；单色通路的 0xC7/0xFF
-         * 每次都自带下电。这里补齐，让"TextAA -> 图片"变成冷启动。
+        /* ★ 不在这里下电。
+         *
+         * 0x22=0xCC 的低两位是 00，不带 ANALOG_OFF|CLOCK_OFF，所以 TextAA
+         * 刷完面板还带电；单色通路的 0xC7/0xFF 每次都自带下电。原来这里
+         * 立刻补一次 epd_power_off()，实测要 138ms，而且它是在画面已经
+         * 显示完之后发生的 —— 用户看到的翻页并没变快，只是下一次点击
+         * 要多等这 138ms。
+         *
+         * 现在改成"翻页期间保持带电，空闲 EPD_IDLE_POWER_OFF_MS 再下电"
+         * （epd_power_idle_tick）。好处有两个：
+         *   1. 连续翻页时下一次的 0x22=0xC0 上电几乎不花时间；
+         *   2. 下电不再占关键路径。
+         * 面板带电时的注意事项见 epd_power_off() 上方注释，主要是 FPC
+         * 扰动会推出脏色，所以空闲下电仍然保留，只是推迟。
          *
          * 控制器 RAM 保留（0x22=0x03 只关模拟轨，不是 0x10 深睡），
          * 局刷的 0x26 基线不受影响。TextAA 自己的 ink[]/charge[] 在
          * PSRAM 里，更与控制器 RAM 无关。 */
-        epd_power_off();
+        s_power_on = true;
+        s_last_paint_ms = pal_now_ms();
 
         /* 屏上现在是 TextAA 画面：0x26 里是 low 平面，局刷前必须重建。 */
         s_textaa_restore_owed = true;
-        PAL_LOGI(TAG, "text aa refresh done (median=%d)", s_textaa.median);
+        /* 一行汇总，替代原来每次刷新 4~5 行 BUSY 日志（串口 115200，
+         * 每行本身也要几毫秒）。poweron 为 0 表示面板还带电、跳过了升压。 */
+        PAL_LOGI(TAG, "text aa refresh done: total=%ums poweron=%ums median=%d",
+                 (unsigned)(pal_now_ms() - t_start), (unsigned)t_poweron,
+                 s_textaa.median);
     }
 
     return rc;
 }
 
-/* 分配两个输入平面（调用方已持锁）。成功返回 0，*bw / *mask 交给
- * textaa_display_locked()；调用方负责 pal_psram_free。 */
-static int textaa_alloc_inputs(uint8_t **bw, uint8_t **mask)
+/* 两个输入平面随 TextAA 常驻（调用方已持锁）。分配在 epd_textaa_enable()。 */
+static int textaa_inputs_ready(void)
 {
-    *bw = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-    *mask = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-    if (*bw == NULL || *mask == NULL) {
-        PAL_LOGE(TAG, "cannot allocate text aa inputs");
-        if (*bw != NULL) pal_psram_free(*bw);
-        if (*mask != NULL) pal_psram_free(*mask);
-        *bw = *mask = NULL;
-        return -1;
-    }
-    return 0;
+    return (s_textaa_bw != NULL && s_textaa_mask != NULL) ? 0 : -1;
 }
 
 /* ===============================================================
@@ -1616,9 +1691,24 @@ int epd_textaa_enable(bool enabled)
             unlock();
             return -1;
         }
+        /* 两个输入平面也一次分配好，之后每次刷新复用：翻页时不再 malloc/free
+         * 96KB（实测这一段占一次 TextAA 刷新的 60ms 左右）。 */
+        s_textaa_bw = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
+        s_textaa_mask = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
+        if (s_textaa_bw == NULL || s_textaa_mask == NULL) {
+            PAL_LOGE(TAG, "cannot allocate text aa inputs (%u bytes each)",
+                     (unsigned)EPD_ARRAY);
+            if (s_textaa_bw != NULL) pal_psram_free(s_textaa_bw);
+            if (s_textaa_mask != NULL) pal_psram_free(s_textaa_mask);
+            s_textaa_bw = s_textaa_mask = NULL;
+            pal_psram_free(storage);
+            unlock();
+            return -1;
+        }
         textaa_init(&s_textaa, storage, EPD_HEIGHT / 8, EPD_WIDTH);
         s_textaa_ready = true;
-        PAL_LOGI(TAG, "text aa enabled (%u bytes)", (unsigned)bytes);
+        PAL_LOGI(TAG, "text aa enabled (%u + 2x%u bytes)",
+                 (unsigned)bytes, (unsigned)EPD_ARRAY);
         unlock();
         return 0;
     }
@@ -1630,6 +1720,9 @@ int epd_textaa_enable(bool enabled)
         memset(&s_textaa, 0, sizeof(s_textaa));
         s_textaa_ready = false;
         s_textaa_restore_owed = false;
+        if (s_textaa_bw != NULL) pal_psram_free(s_textaa_bw);
+        if (s_textaa_mask != NULL) pal_psram_free(s_textaa_mask);
+        s_textaa_bw = s_textaa_mask = NULL;
         PAL_LOGI(TAG, "text aa disabled");
     }
     unlock();
@@ -1640,22 +1733,19 @@ int epd_textaa_enable(bool enabled)
  * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
 int epd_display_textaa(const uint8_t *frame2bpp)
 {
-    uint8_t *bw = NULL;
-    uint8_t *mask = NULL;
     int result;
 
     if (!s_ready || s_bus_stuck || frame2bpp == NULL)
         return -1;
     if (!lock())
         return -1;
-    if (textaa_alloc_inputs(&bw, &mask) != 0) {
+    if (textaa_inputs_ready() != 0) {
+        PAL_LOGE(TAG, "text aa inputs not allocated");
         unlock();
         return -1;
     }
-    textaa_build_inputs(frame2bpp, EPD_WIDTH, EPD_HEIGHT, bw, mask);
-    result = textaa_display_locked(bw, mask);
-    pal_psram_free(bw);
-    pal_psram_free(mask);
+    textaa_build_inputs(frame2bpp, EPD_WIDTH, EPD_HEIGHT, s_textaa_bw, s_textaa_mask);
+    result = textaa_display_locked(s_textaa_bw, s_textaa_mask);
     unlock();
     return result;
 }
@@ -1664,23 +1754,20 @@ int epd_display_textaa(const uint8_t *frame2bpp)
  * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
 int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp)
 {
-    uint8_t *bw = NULL;
-    uint8_t *mask = NULL;
     int result;
 
     if (!s_ready || s_bus_stuck || frame1bpp == NULL || gray2bpp == NULL)
         return -1;
     if (!lock())
         return -1;
-    if (textaa_alloc_inputs(&bw, &mask) != 0) {
+    if (textaa_inputs_ready() != 0) {
+        PAL_LOGE(TAG, "text aa inputs not allocated");
         unlock();
         return -1;
     }
     textaa_build_inputs_dual(frame1bpp, gray2bpp, EPD_WIDTH, EPD_HEIGHT,
-                             bw, mask);
-    result = textaa_display_locked(bw, mask);
-    pal_psram_free(bw);
-    pal_psram_free(mask);
+                             s_textaa_bw, s_textaa_mask);
+    result = textaa_display_locked(s_textaa_bw, s_textaa_mask);
     unlock();
     return result;
 }
@@ -1704,7 +1791,9 @@ int epd_init(void)
      * EPD_HW_Init_Fast()（它尾部 0x22=0x91 会额外触发一次刷屏）。 */
     s_bus_stuck = false;
     s_mono_baseline_valid = false;
-    /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废。 */
+    /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废。
+     * 电源轨也随复位回到未知，按"已下电"处理。 */
+    s_power_on = false;
     s_textaa_restore_owed = false;
     if (s_textaa_ready)
         textaa_invalidate(&s_textaa);
@@ -1774,8 +1863,13 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)
     }
 
     const bool failed = s_bus_stuck;
-    if (!failed && mode != EPD_REFRESH_PARTIAL)
-        s_mono_baseline_valid = true;
+    if (!failed) {
+        /* 0xC7 / 0xFF 都带 ANALOG_OFF|CLOCK_OFF，刷完是下电状态。 */
+        s_power_on = false;
+        s_last_paint_ms = pal_now_ms();
+        if (mode != EPD_REFRESH_PARTIAL)
+            s_mono_baseline_valid = true;
+    }
     unlock();
     return failed ? -1 : 0;
 }
@@ -1796,6 +1890,8 @@ int epd_clear(uint8_t value)
         EPD_WhiteScreen_Black();
     /* 清屏只写 0x24，0x26 还是旧内容，不能当单色局刷基线。 */
     s_mono_baseline_valid = false;
+    s_power_on = false;   /* 0xC7 自带 ANALOG_OFF|CLOCK_OFF */
+    s_last_paint_ms = pal_now_ms();
 
     unlock();
     return 0;
@@ -1811,6 +1907,7 @@ void epd_sleep(void)
     /* 深睡后控制器 RAM 内容不可信，TextAA 的屏上记录一并作废。 */
     leave_textaa(false);
     EPD_DeepSleep();
+    s_power_on = false;
     s_ready = false;
     unlock();
 }
@@ -1836,6 +1933,8 @@ void epd_selftest(void)
     PAL_LOGI(TAG, "selftest: white again");
     EPD_WhiteScreen_White();
     s_mono_baseline_valid = false;
+    s_power_on = false;
+    s_last_paint_ms = pal_now_ms();
 
     unlock();
 }

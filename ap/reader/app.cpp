@@ -937,8 +937,9 @@ void render_current(reader::ui::StateMachine& ui) {
     return;
   }
 
-  PAL_LOGI(TAG, "rendered %s, frame checksum=0x%08x", state_name(ui.state()),
-           (unsigned)frame_checksum());
+  /* 这里原来还打一行 frame checksum，等于每页把 48KB 再哈希一遍。
+   * present_frame() 内部已经算过同样的值，热路径上没必要重复。 */
+  PAL_LOGD(TAG, "rendered %s", state_name(ui.state()));
 
   present_frame();
   if (ui.state() == reader::ui::State::Reader) {
@@ -1296,6 +1297,10 @@ void touch_task(void* arg) {
         reader::wifi::poll_ui()) {
       render_current(g_ui);
     }
+
+    /* TextAA 刷完面板仍带电（省掉连续翻页时每次 82ms 的升压等待），
+     * 空闲够久再真正下电。放主循环里是因为它必须和 EPD 操作串行。 */
+    epd_power_idle_tick();
 
     pal_delay_ms(10);
   }
