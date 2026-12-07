@@ -258,6 +258,42 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 立刻读 BUSY 会读到低电平而提前返回。板厂是软 SPI、发完命令时 BUSY 已经起来了，
 所以他们的例程里没有这个等待。
 
+但这 20ms 只对"刚发完激活命令"有意义。写 LUT（`0x32`）不触发激活，BUSY 一直是低，
+所以 `Write_LUT()` 用的是 `Epaper_wait_if_busy()`：BUSY 已经是低就立刻返回，
+不再白等 20ms（一次 TextAA 刷新省 20ms）。
+
+### 2.1.1 TextAA 翻页耗时与空闲下电
+
+实测一次 TextAA 翻页（480x800，WS_TEXT_AA 28 帧）：
+
+| 段 | 耗时 | 说明 |
+| --- | --- | --- |
+| 排版 + 画字 | 12 ms | CPU，480 MHz 下很快 |
+| `textaa_build_inputs` + compose | ~45 ms | 逐像素从 2bpp 帧生成两个平面 |
+| 写 `0x24`/`0x26` | ~55 ms | 96 KB SPI + PSRAM 搬运 |
+| **波形 `textaa/refresh`** | **394 ms** | 28 帧 x 14 ms，占 78% |
+| 上电 `0x22=0xC0` | 0 / 82 ms | 见下方空闲下电 |
+
+**结论：瓶颈是波形，不是 CPU。** 想再快只能改 LUT 帧率（`0x33`）或电压
+（`VSH1`），但那会牵动对比度和残影，必须上机反复调，不建议轻易动。
+
+三项已落地的优化（详见 commit `850cadf`）：
+
+1. `Write_LUT()` 不再死等那 20ms（见上）；
+2. TextAA 的两个输入平面（各 48 KB）改成随 `epd_textaa_enable()` 常驻，
+   翻页时不再 malloc/free —— 这段原来约 64 ms。代价是开 AA 时多占 96 KB PSRAM；
+3. **空闲下电**：TextAA 用 `0x22=0xCC` 刷新，低两位不带 `ANALOG_OFF|CLOCK_OFF`，
+   所以刷完面板还带电。原来立刻补一次 `epd_power_off()`（138 ms），但那时画面
+   已经显示完了，用户看不到收益，只是下一次点击要多等。现在改成翻页期间保持
+   带电、`epd_power_idle_tick()` 在空闲 2 秒后才下电；面板带电时跳过 `0x22=0xC0`
+   上电步骤（省 82 ms）。所有自带下电或硬复位的通路都会清掉 `s_power_on`。
+
+实测：`816 ms -> 506 ms`（连续翻页）。日志里 `poweron=0` 表示面板还带电、
+跳过了升压；`poweron=98ms` 出现在间隔超过 2 秒的翻页，属于正常。
+
+> ⚠️ 如果连续翻十几页后出现脏色/残影，把 `EPD_IDLE_POWER_OFF_MS` 从 2000
+> 调到 300~500 可以立刻验证是不是"长期带电"引起的。
+
 ### 3. C++ 标准被 SDK 钉在 gnu++11
 
 `tools/build_tools/cmake/build.cmake:140` 全局追加 `-std=gnu++11`，且它排在后面
@@ -318,8 +354,17 @@ FT6336U 的板级接线为 SCL=GPIO42、SDA=GPIO43、INT=GPIO41、RST=GPIO40，
 - 不调用 `bk_pm_ap_sleep_mode_set(PM_MODE_DEEP_SLEEP)`；
 - 不做 light sleep / low-voltage sleep。
 
-功耗策略改为：墨水屏零功耗保持画面 + 空闲时 CPU 投票降到 120 MHz，
-阅读/索引/刷新时投到 480 MHz。
+功耗策略改为：墨水屏零功耗保持画面 + 启动时向 PM 一次性投票 480 MHz 并常驻，
+不做空闲降频。
+
+> **为什么不做空闲降频**：翻页慢的原因不是主频。实测一次 TextAA 翻页 506 ms，
+> 其中排版+画字只有 12 ms，BUSY 波形等待占 394 ms。降频省下的功耗换不来
+> 任何观感收益，反而会让索引构建和图片解码变慢，所以保持常驻 480 MHz。
+> AP 的两个核是 CPU1/CPU2（480 MHz），CPU0 是 CP（240 MHz），开机日志里
+> 会打印 `actual CPU freq: CPU0=... CPU1/CPU2=...`。
+>
+> 注意 `CONFIG_CPU_FREQ_HZ=120000000` 只是 FreeRTOS 的 tick 参考时钟，
+> 不是运行主频。
 
 **副作用**：直接拔电可能丢失最后一次翻页后的进度。
 保存策略保留：翻页后 10 秒防抖保存 + 每 20 页强制保存 + 退出阅读立即保存。
