@@ -54,21 +54,28 @@ reader_err_t load_locked(std::vector<std::string>& paths) {
 }
 
 reader_err_t write_all(const std::vector<std::string>& paths) {
+  /* 这里要写 count + 最多 kMaxEntries(10) 个键，共 11 次。
+   * 用立即落盘的 pal_kv_set_* 会让 EasyFlash 整区提交 11 次，几乎必然触发
+   * 全量 GC（日志里 recent.p00..p09 那串 "Moved the ENV"，一次 4 秒）。
+   * 改成全部写进内存缓冲后统一 commit 一次。 */
   reader_err_t result =
-      pal_kv_set_u8(kNamespace, kCountKey, static_cast<uint8_t>(paths.size()));
+      pal_kv_set_u8_deferred(kNamespace, kCountKey,
+                             static_cast<uint8_t>(paths.size()));
   for (size_t i = 0; result == READER_OK && i < kMaxEntries; ++i) {
     const char* key = nullptr;
     char keybuf[8]{};
     std::snprintf(keybuf, sizeof(keybuf), "p%02u", static_cast<unsigned>(i));
     key = keybuf;
     if (i < paths.size()) {
-      result = pal_kv_set_blob(kNamespace, key, paths[i].c_str(), paths[i].size() + 1);
+      result = pal_kv_set_blob_deferred(kNamespace, key, paths[i].c_str(),
+                                        paths[i].size() + 1);
     } else {
       /* 多余的槽位清掉，避免旧条目残留 */
-      (void)pal_kv_erase(kNamespace, key);
+      (void)pal_kv_erase_deferred(kNamespace, key);
     }
   }
-  return result;
+  if (result != READER_OK) return result;
+  return pal_kv_commit();
 }
 
 }  // namespace

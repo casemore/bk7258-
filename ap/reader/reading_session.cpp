@@ -35,8 +35,11 @@ reader_err_t Session::open(const std::string& path, text::OpenOptions options,
    * 移植时漏掉了这一步——Session 的文档写着"会尝试读取 .ridx；缺失或
    * 失效时按需重建"，但实现里没人调用 Reader::build_index()，index_ 一直
    * 是空的，于是书能打开、page_count() 却是 0，正文渲染成空白。
-   * 大书首次排版要几十秒（日志里能看到 index block / index progress）。 */
-  PAL_LOGI(TAG, "indexing %s (first open of a large book can take a while)", path.c_str());
+   *
+   * 这里不再打印 "indexing ..."：build_index() 内部已经有两句精确的日志
+   * （"loaded RIDX: ... in N ms" / "RIDX unavailable or stale; rebuilding"），
+   * 无条件打一句 "indexing (first open ... can take a while)" 会在缓存命中时
+   * 误导排查——看起来每次都重建，实际只花了 3ms。 */
   text::PageIndex index;
   const reader_err_t index_result = reader_.build_index(index);
   if (index_result != READER_OK || reader_.page_count() == 0) {

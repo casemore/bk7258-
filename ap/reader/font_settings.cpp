@@ -49,15 +49,24 @@ reader_err_t load(Face& face, uint8_t& size) {
 }
 
 reader_err_t save(Face face, uint8_t size) {
-  reader_err_t result = pal_kv_set_u8(kNamespace, kFaceKey, static_cast<uint8_t>(face));
+  /* face + size 是两个键，用 deferred 写进缓冲后统一提交一次，
+   * 避免两次 EasyFlash 整区重写。 */
+  reader_err_t result =
+      pal_kv_set_u8_deferred(kNamespace, kFaceKey, static_cast<uint8_t>(face));
   if (result != READER_OK) {
     PAL_LOGE(TAG, "save face failed: %s", reader_err_name(result));
     return result;
   }
 
-  result = pal_kv_set_u8(kNamespace, kSizeKey, size);
+  result = pal_kv_set_u8_deferred(kNamespace, kSizeKey, size);
   if (result != READER_OK) {
     PAL_LOGE(TAG, "save size failed: %s", reader_err_name(result));
+    return result;
+  }
+
+  result = pal_kv_commit();
+  if (result != READER_OK) {
+    PAL_LOGE(TAG, "commit font config failed: %s", reader_err_name(result));
     return result;
   }
 

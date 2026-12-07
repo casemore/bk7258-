@@ -377,7 +377,11 @@ reader_err_t Reader::open(const char* path, OpenOptions options) {
 }
 
 void Reader::close() {
-  if (file_ != nullptr) pal_file_close(file_);
+  /* 空操作保护。Session::open() 先 close() 一次，Reader::open() 开头又
+   * close() 一次；没有这道判断时 "reader closed" 会连打两行（日志里确实
+   * 出现过），而且把已经释放的容器再 swap 一遍纯属浪费。 */
+  if (file_ == nullptr) return;
+  pal_file_close(file_);
   file_ = nullptr;
 
   // Release the containers, not just their contents. `index_ = {}` and

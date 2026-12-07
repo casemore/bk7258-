@@ -55,8 +55,10 @@ bool read_record(size_t index, Record& record) {
          size == sizeof(record);
 }
 
+/* 只写缓冲；提交由 save() 统一做一次。 */
 reader_err_t write_record(size_t index, const Record& record) {
-  return pal_kv_set_blob(kNamespace, key_for(index).c_str(), &record, sizeof(record));
+  return pal_kv_set_blob_deferred(kNamespace, key_for(index).c_str(), &record,
+                                  sizeof(record));
 }
 
 }  // namespace
@@ -94,7 +96,9 @@ reader_err_t save(const std::string& path, uint64_t offset) {
     if (!read_record(i, record)) continue;
     if (record.path_hash == wanted) {
       record.offset = offset;
-      return write_record(i, record);
+      const reader_err_t wrote = write_record(i, record);
+      if (wrote != READER_OK) return wrote;
+      return pal_kv_commit();
     }
   }
 
@@ -103,14 +107,18 @@ reader_err_t save(const std::string& path, uint64_t offset) {
   if (slot >= PROGRESS_MAX_BOOKMARKS) {
     slot = PROGRESS_MAX_BOOKMARKS - 1;
   } else {
-    result = pal_kv_set_u8(kNamespace, kCountKey, static_cast<uint8_t>(count + 1));
+    result = pal_kv_set_u8_deferred(kNamespace, kCountKey,
+                                    static_cast<uint8_t>(count + 1));
     if (result != READER_OK) return result;
   }
 
   Record record;
   record.path_hash = wanted;
   record.offset = offset;
-  return write_record(slot, record);
+  const reader_err_t wrote = write_record(slot, record);
+  if (wrote != READER_OK) return wrote;
+  /* count 和 pNN 一起提交：原来这是两次整区提交。 */
+  return pal_kv_commit();
 }
 
 }  // namespace reader::progress

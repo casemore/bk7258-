@@ -14,6 +14,24 @@
 
 static bool s_kv_ready = false;
 
+/* ── 延迟提交 ──────────────────────────────────────────────────────
+ *
+ * bk_save_env() 是整区提交：把 ENV 区（2 x 4KB）里所有键搬到另一个扇区，
+ * 再擦掉旧的。EasyFlash 的 ENV 区只有 8KB，写几次就耗尽空扇区，触发一次
+ * 全量 GC —— 日志里那串 "Moved the ENV (xxx)" 就是它，34 个键逐个搬迁，
+ * 每个 100~130ms，合计 4 秒多。
+ *
+ * 而调用方常常是"一个逻辑动作写多个键"：
+ *   - recent_files::write_all() 写 count + p00..p09，共 11 次；
+ *   - progress::save() 在新建书目时写 count + pNN，共 2 次；
+ *   - font_settings::save() 写 face + size，共 2 次。
+ * 每次 set 都独立 save_env，等于把 11 次整区重写叠加起来。
+ *
+ * 改成：set_* 只把数据写进 EasyFlash 的内存缓冲，标记 dirty；由
+ * pal_kv_commit() 统一提交一次。pal_kv_set_*_deferred() 供"批量写完再提交"
+ * 的调用方使用，pal_kv_set_* 保持"立即落盘"语义（单个键的场景，行为不变）。 */
+static bool s_kv_dirty = false;
+
 static bool build_key(const char *ns, const char *key, char *out, size_t out_size)
 {
     if (ns == NULL || key == NULL || out == NULL) {
@@ -59,7 +77,8 @@ reader_err_t pal_kv_get_u8(const char *ns, const char *key, uint8_t *value)
     return READER_OK;
 }
 
-reader_err_t pal_kv_set_u8(const char *ns, const char *key, uint8_t value)
+/* 只写缓冲，不提交。成功时把 s_kv_dirty 置位。 */
+reader_err_t pal_kv_set_u8_deferred(const char *ns, const char *key, uint8_t value)
 {
     char full[PAL_KV_KEY_MAX];
     if (!build_key(ns, key, full, sizeof(full))) {
@@ -69,8 +88,15 @@ reader_err_t pal_kv_set_u8(const char *ns, const char *key, uint8_t value)
         PAL_LOGE(TAG, "set %s failed", full);
         return READER_FAIL;
     }
-    bk_save_env();
+    s_kv_dirty = true;
     return READER_OK;
+}
+
+reader_err_t pal_kv_set_u8(const char *ns, const char *key, uint8_t value)
+{
+    const reader_err_t result = pal_kv_set_u8_deferred(ns, key, value);
+    if (result != READER_OK) return result;
+    return pal_kv_commit();
 }
 
 reader_err_t pal_kv_get_blob(const char *ns, const char *key, void *out, size_t *size)
@@ -91,7 +117,9 @@ reader_err_t pal_kv_get_blob(const char *ns, const char *key, void *out, size_t 
     return READER_OK;
 }
 
-reader_err_t pal_kv_set_blob(const char *ns, const char *key, const void *data, size_t size)
+/* 只写缓冲，不提交。 */
+reader_err_t pal_kv_set_blob_deferred(const char *ns, const char *key,
+                                      const void *data, size_t size)
 {
     if (data == NULL || size == 0) {
         return READER_ERR_INVALID_ARG;
@@ -104,23 +132,44 @@ reader_err_t pal_kv_set_blob(const char *ns, const char *key, const void *data, 
         PAL_LOGE(TAG, "set blob %s (%u bytes) failed", full, (unsigned)size);
         return READER_FAIL;
     }
-    bk_save_env();
+    s_kv_dirty = true;
     return READER_OK;
 }
 
-reader_err_t pal_kv_erase(const char *ns, const char *key)
+reader_err_t pal_kv_set_blob(const char *ns, const char *key, const void *data, size_t size)
+{
+    const reader_err_t result = pal_kv_set_blob_deferred(ns, key, data, size);
+    if (result != READER_OK) return result;
+    return pal_kv_commit();
+}
+
+reader_err_t pal_kv_erase_deferred(const char *ns, const char *key)
 {
     char full[PAL_KV_KEY_MAX];
     if (!build_key(ns, key, full, sizeof(full))) {
         return READER_ERR_INVALID_ARG;
     }
     bk_set_env(full, "");
-    bk_save_env();
+    s_kv_dirty = true;
     return READER_OK;
 }
 
+reader_err_t pal_kv_erase(const char *ns, const char *key)
+{
+    const reader_err_t result = pal_kv_erase_deferred(ns, key);
+    if (result != READER_OK) return result;
+    return pal_kv_commit();
+}
+
+/* 把缓冲里累积的改动一次性提交。没有改动时是空操作，不碰 flash ——
+ * 这一点很重要：调用方可以放心地在每个逻辑保存结束时不加判断地调用。 */
 reader_err_t pal_kv_commit(void)
 {
-    bk_save_env();
+    if (!s_kv_dirty) return READER_OK;
+    if (bk_save_env() != 0) {
+        PAL_LOGE(TAG, "save env failed");
+        return READER_FAIL;
+    }
+    s_kv_dirty = false;
     return READER_OK;
 }
