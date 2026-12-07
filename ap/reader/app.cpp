@@ -483,19 +483,32 @@ void show_busy_dialog() {
   present_frame();
 }
 
-/* 判断这本书现在打开是否真的需要现场建索引。缓存命中就直接读 .ridx，
- * 那是毫秒级的，不该闪一下提示页。 */
+/* 判断这本书现在打开是否真的需要现场建索引。命中缓存时只是毫秒级的
+ * 读盘，不该闪一下提示页（FAST 整屏要 1.7s，白刷一次比卡顿更难受）。
+ *
+ * 两个分支都要真的去查，不能"宁可多显示一次"：
+ *   - EPUB：ensure_cache() 内部会做 inspect_cache()（stat + 采样哈希 +
+ *     逐个校验缓存文件），这里先跑一遍同样的判断。代价是开书时多一次
+ *     inspect，但它只是几次 stat 加读 meta.bin，比误刷一屏便宜得多。
+ *   - TXT：.ridx 存在就直接读，解析失败会在 build_index() 内部重建；
+ *     那种情况下提示页缺失属于极端情况（文件被换掉），可接受。 */
 bool book_needs_indexing(const reader::browser::Entry& entry) {
-  /* EPUB 走缓存正文，是否需要重建由 ensure_cache() 内部判断；首次解压
-   * 整本很慢，所以一律先显示提示页（缓存命中时它只闪一下，可接受）。 */
-  if (entry.kind == reader::browser::EntryKind::EpubFile) return true;
+  if (entry.kind == reader::browser::EntryKind::EpubFile) {
+    reader::epub::CachePaths paths;
+    if (reader::epub::cache_paths(entry.path, paths) != reader::epub::Status::Ok) {
+      return true;   /* 连缓存目录都算不出来，多半真要重建 */
+    }
+    bool fresh = false;
+    const reader::epub::Status status = reader::epub::inspect_cache(paths, fresh);
+    /* inspect 返回非 Ok 表示源文件/IO 有问题，交给 ensure_cache() 去报错；
+     * 这里按"需要处理"返回，让提示页盖住这段等待。 */
+    if (status != reader::epub::Status::Ok) return true;
+    return !fresh;
+  }
 
-  /* TXT：看 .ridx 是否存在且不比正文旧。这里只做一次 stat，不做解析。 */
+  /* TXT：看 .ridx 是否存在。这里只做一次 stat，不解析内容。 */
   const std::string index_path = std::string(entry.path) + IDX_EXT;
-  pal_file_t* idx = pal_file_open_read(index_path.c_str());
-  if (idx == nullptr) return true;
-  pal_file_close(idx);
-  return false;
+  return !pal_file_exists(index_path.c_str());
 }
 
 /* 打开文件浏览里选中的 TXT / EPUB。失败返回 false，调用方画错误页。 */
