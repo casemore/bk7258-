@@ -46,7 +46,6 @@ void StateMachine::on_input(const input::Event& event) {
     case State::JumpMenu: handle_jump_menu(event); break;
     case State::ImageViewer: handle_image_viewer(event); break;
     case State::WiFiFileMgr: handle_wifi_file_mgr(event); break;
-    case State::BleImageRx: handle_ble_receiver(event); break;
     case State::Settings: handle_settings(event); break;
     case State::About: handle_about(event); break;
     default: break;
@@ -74,7 +73,6 @@ void StateMachine::handle_main_menu(const input::Event& event) {
       enter(State::FileBrowser);
     }
     else if (menu_item_ == MenuItem::WiFiFileTransfer) enter(State::WiFiFileMgr);
-    else if (menu_item_ == MenuItem::BleFileTransfer) enter(State::BleImageRx);
     else if (menu_item_ == MenuItem::Settings) enter(State::Settings);
     else if (menu_item_ == MenuItem::About) enter(State::About);
   }
@@ -315,13 +313,6 @@ void StateMachine::handle_about(const input::Event& event) {
 void StateMachine::handle_wifi_file_mgr(const input::Event& event) {
   if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
     PAL_LOGI(TAG, "exiting wifi file manager");
-    enter(State::MainMenu);
-  }
-}
-
-void StateMachine::handle_ble_receiver(const input::Event& event) {
-  if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
-    PAL_LOGI(TAG, "exiting ble receiver");
     enter(State::MainMenu);
   }
 }

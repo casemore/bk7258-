@@ -62,7 +62,7 @@ int menu_row_step() {
   return std::max(kMenuRowMin, std::min(fitted, kMenuRowMax));
 }
 
-int menu_rows() { return 5; }  // 文件浏览器/WiFi/BLE/设置/关于（无休眠）
+int menu_rows() { return 4; }  // 文件浏览器/WiFi/设置/关于（无休眠）
 
 int menu_row_center_y(int row) {
   return menu_first_row_y() + row * menu_row_step() + menu_row_step() / 2;

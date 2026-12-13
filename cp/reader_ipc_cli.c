@@ -24,6 +24,8 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>    /* snprintf */
+#include <stdlib.h>   /* strtol */
 #include <string.h>
 
 #include <common/bk_err.h>
@@ -122,6 +124,43 @@ static void reader_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, c
     reader_send_action(argv[1]);
 }
 
+/* `reader bat` / `reader batcal <mV>` / `reader batcal reset`
+ *
+ * 标定要带一个数字参数，而上面的通道只发固定动作名。这里把参数拼进
+ * 同一个字符串（"batcal:4120"），AP 侧按前缀解析 —— 不新增通道、
+ * 不改 payload 长度（16 字节足够 "batcal:reset" 和 "batcal:4120"）。
+ *
+ * 这样现场标定不需要重新烧固件：量完电池电压，直接在串口敲
+ *   reader batcal 4120
+ * 就完成了。 */
+static void reader_bat_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
+{
+    (void)pcWriteBuffer;
+    (void)xWriteBufferLen;
+
+    if (argc < 2) {
+        reader_send_action("bat");
+        return;
+    }
+
+    char action[READER_IPC_PAYLOAD_LEN];
+    if (strcmp(argv[1], "reset") == 0) {
+        snprintf(action, sizeof(action), "batcal:reset");
+    } else {
+        /* 只接受纯数字，避免把垃圾串送过去。 */
+        char *end = NULL;
+        long mv = strtol(argv[1], &end, 10);
+        if (end == argv[1] || (end != NULL && *end != '\0') ||
+            mv < 2000 || mv > 5000) {
+            BK_LOGE(TAG, "usage: reader batcal <2000..5000 mV> | reset\r\n");
+            return;
+        }
+        snprintf(action, sizeof(action), "batcal:%ld", mv);
+    }
+
+    reader_send_action(action);
+}
+
 /* 单字符命令共用这个处理函数；命令名就是 argv[0]。 */
 static void reader_short_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
 {
@@ -149,6 +188,8 @@ static void reader_short_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc,
 static const struct cli_command s_reader_commands[] = {
     {"reader", "reader up|down|ok|back|double|state|dir (forwarded to AP over IPC)",
      reader_cli_cmd},
+    {"reader_bat", "reader_bat [<mV>|reset] : battery voltage / field calibration",
+     reader_bat_cmd},
     {"n", "reader: next page/item", reader_short_cmd},
     {"p", "reader: previous page/item", reader_short_cmd},
     {"o", "reader: confirm", reader_short_cmd},

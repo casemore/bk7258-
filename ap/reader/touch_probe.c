@@ -165,30 +165,36 @@ static void i2c_bus_recover(void)
     pal_delay_ms(I2C_TXN_GAP_MS);
 }
 
-void reader_touch_probe(void)
+/* do_reset == false：跳过硬复位和那 300ms 等待，只做通信与 ID 自检。
+ *
+ * 为什么可以省：bk_tp_driver_init() 里 bk_tp_gpio_init() 本来就会复位面板
+ * （RST 低 50ms → 高 → 等 100ms，随后 300ms 启动等待）。自检在它之前跑，
+ * 如果再复位一次，同一块面板要被复位两遍、白等 350ms。面板从整机上电起
+ * 就一直有电，此时读寄存器不需要我们再复位。
+ *
+ * 只有 driver_init 失败时才回头用 do_reset == true 跑一次完整诊断 ——
+ * 那时候"IC 到底在不在总线上"才是要回答的问题，多花 350ms 值得。 */
+static void probe_impl(bool do_reset)
 {
-    if (PIN_TP_RST < 0 || PIN_TP_INT < 0) {
-        PAL_LOGW(TAG, "TP pins unset (RST=%d INT=%d); skipping probe",
-                 PIN_TP_RST, PIN_TP_INT);
-        return;
+    PAL_LOGI(TAG, "probe: I2C%d SCL=%d SDA=%d RST=%d INT=%d%s",
+             (int)READER_TP_I2C_ID, PIN_TP_I2C_SCL, PIN_TP_I2C_SDA, PIN_TP_RST, PIN_TP_INT,
+             do_reset ? "" : " (no reset)");
+
+    if (do_reset) {
+        // 硬复位，复位释放后进入 Active 模式（规格书 §2.3）。
+        if (gpio_out_level(PIN_TP_RST, 0) != BK_OK) {
+            PAL_LOGE(TAG, "probe: cannot drive RST low");
+            return;
+        }
+        pal_delay_ms(FT6336_RST_LOW_MS);
+        if (gpio_out_level(PIN_TP_RST, 1) != BK_OK) {
+            PAL_LOGE(TAG, "probe: cannot drive RST high");
+            return;
+        }
+        pal_delay_ms(FT6336_RST_SETTLE_MS);
     }
 
-    PAL_LOGI(TAG, "probe: I2C%d SCL=%d SDA=%d RST=%d INT=%d",
-             (int)READER_TP_I2C_ID, PIN_TP_I2C_SCL, PIN_TP_I2C_SDA, PIN_TP_RST, PIN_TP_INT);
-
-    // 1) 硬复位，复位释放后进入 Active 模式（规格书 §2.3）。
-    if (gpio_out_level(PIN_TP_RST, 0) != BK_OK) {
-        PAL_LOGE(TAG, "probe: cannot drive RST low");
-        return;
-    }
-    pal_delay_ms(FT6336_RST_LOW_MS);
-    if (gpio_out_level(PIN_TP_RST, 1) != BK_OK) {
-        PAL_LOGE(TAG, "probe: cannot drive RST high");
-        return;
-    }
-    pal_delay_ms(FT6336_RST_SETTLE_MS);
-
-    // 2) 自己起 I2C（SDK 的 tp 驱动稍后还会再 init 一次，这里必须干净释放）
+    // 自己起 I2C（SDK 的 tp 驱动稍后还会再 init 一次，这里必须干净释放）
     i2c_config_t i2c_cfg = {0};
     i2c_cfg.baud_rate = I2C_BAUD_RATE_100KHZ;
     i2c_cfg.addr_mode = I2C_ADDR_MODE_7BIT;
@@ -283,3 +289,29 @@ void reader_touch_probe(void)
 
     bk_i2c_deinit(READER_TP_I2C_ID);
 }
+
+/* 开机路径：不复位，省掉 350ms。通信正常时由 SDK 驱动完成唯一一次复位；
+ * 探测本身失败（或 driver_init 之后仍失败）时再由调用方走完整诊断。 */
+void reader_touch_probe(void)
+{
+    if (PIN_TP_RST < 0 || PIN_TP_INT < 0) {
+        PAL_LOGW(TAG, "TP pins unset (RST=%d INT=%d); skipping probe",
+                 PIN_TP_RST, PIN_TP_INT);
+        return;
+    }
+
+    probe_impl(false);
+}
+
+/* 完整诊断：先硬复位再读 ID。只在快速自检/驱动初始化失败后调用。 */
+void reader_touch_probe_full(void)
+{
+    if (PIN_TP_RST < 0 || PIN_TP_INT < 0) {
+        PAL_LOGW(TAG, "TP pins unset (RST=%d INT=%d); skipping probe",
+                 PIN_TP_RST, PIN_TP_INT);
+        return;
+    }
+
+    probe_impl(true);
+}
+

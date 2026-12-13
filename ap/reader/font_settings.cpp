@@ -27,11 +27,22 @@ reader_err_t load(Face& face, uint8_t& size) {
   face = default_face();
   size = default_size();
 
+  /* A key that was never written costs a full ENV scan on every boot: the RAM
+   * index only accelerates keys that exist in flash. Using the built-in font
+   * (the default) never writes face/size, so those two were the slowest lookups
+   * of the whole boot. Seed them once; later boots hit the index. */
+  bool seed_dirty = false;
+
   uint8_t value = 0;
   reader_err_t result = pal_kv_get_u8(kNamespace, kFaceKey, &value);
   if (result == READER_OK) {
     face = static_cast<Face>(value);
-  } else if (result != READER_ERR_NOT_FOUND) {
+  } else if (result == READER_ERR_NOT_FOUND) {
+    result = pal_kv_set_u8_deferred(kNamespace, kFaceKey,
+                                    static_cast<uint8_t>(face));
+    if (result != READER_OK) return result;
+    seed_dirty = true;
+  } else {
     PAL_LOGW(TAG, "read face failed: %s", reader_err_name(result));
   }
 
@@ -39,8 +50,21 @@ reader_err_t load(Face& face, uint8_t& size) {
   result = pal_kv_get_u8(kNamespace, kSizeKey, &value);
   if (result == READER_OK) {
     size = value;
-  } else if (result != READER_ERR_NOT_FOUND) {
+  } else if (result == READER_ERR_NOT_FOUND) {
+    result = pal_kv_set_u8_deferred(kNamespace, kSizeKey, size);
+    if (result != READER_OK) return result;
+    seed_dirty = true;
+  } else {
     PAL_LOGW(TAG, "read size failed: %s", reader_err_name(result));
+  }
+
+  if (seed_dirty) {
+    const reader_err_t committed = pal_kv_commit();
+    if (committed == READER_OK) {
+      PAL_LOGI(TAG, "seeded missing font config to flash");
+    } else {
+      PAL_LOGW(TAG, "cannot seed font config: %s", reader_err_name(committed));
+    }
   }
 
   PAL_LOGI(TAG, "loaded font config: face=%d size=%d",

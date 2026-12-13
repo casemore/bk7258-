@@ -484,17 +484,19 @@ void draw_text(Frame frame, int x, int y, std::string_view text, bool inverted) 
 //
 // 行高由 menu_row_step() 按可用高度反算（铺满屏幕），所以卡片内边距、
 // 图标尺寸都跟着 row_step 走，而不是写死——否则行变高后图标会显得很小。
-reader_err_t render_main_menu(Frame frame, int selected_item) {
+reader_err_t render_main_menu(Frame frame, int selected_item, std::string_view battery_label) {
   (void)selected_item;
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& font = font::body_font();
   clear(frame, true);
 
   // 无休眠：本设备只有物理断电开关，菜单项与 MenuItem 枚举一一对应。
-  constexpr std::string_view items[] = {"文件浏览器", "WiFi 文件管理", "蓝牙文件接收", "设置", "关于"};
-  const uint8_t* icons[] = {icons::kBook, icons::kWifi, icons::kBluetooth,
+  // 三处定义必须同步：这里的 items[]、menu.h 的 MenuItem、touch::menu_rows()。
+  // 触摸"点第 N 行"直接把行号 cast 成 MenuItem，错位就会点错入口。
+  constexpr std::string_view items[] = {"文件浏览器", "WiFi 文件管理", "设置", "关于"};
+  const uint8_t* icons[] = {icons::kBook, icons::kWifi,
                             icons::kSettings, icons::kAbout};
-  constexpr int kItems = 5;
+  constexpr int kItems = 4;
   static_assert(sizeof(items) / sizeof(items[0]) == kItems, "menu item count");
   static_assert(sizeof(icons) / sizeof(icons[0]) == kItems, "icon count");
 
@@ -503,6 +505,19 @@ reader_err_t render_main_menu(Frame frame, int selected_item) {
   constexpr int kSideMargin = 24;  // 与标题左对齐
   const int title_baseline = touch::kMenuTitleBaseTop + font.ascender;
   draw_utf8(frame, kSideMargin, title_baseline, font, "Rikka-READER");
+
+  // 标题行右侧：电池电压。与标题共用同一基线，右边缘对齐 kSideMargin。
+  //
+  // 用全尺寸数字（不是半尺寸）：480 宽屏上 "4.05V" 约 75px、标题约 200px，
+  // 两者之间余量充足，不需要缩字。可用宽度限到半屏，超长时 fit_utf8 会截断，
+  // 保证永远压不到标题。
+  if (!battery_label.empty()) {
+    const std::string text =
+        fit_utf8(font, battery_label, frame.width / 2 - kSideMargin);
+    draw_utf8(frame, frame.width - kSideMargin - utf8_width(font, text),
+              title_baseline, font, text);
+  }
+
   const int rule_y = title_baseline + static_cast<int>(font.descender) + touch::kMenuRuleGap;
 
   const bool gfx_ok = gfx_init();
@@ -566,52 +581,6 @@ reader_err_t render_main_menu(Frame frame, int selected_item) {
     draw_utf8(frame, text_x, baseline, font, items[i]);
   }
 
-  return READER_OK;
-}
-
-// ── BLE receiver screen ───────────────────────────────────────────
-
-reader_err_t render_ble_receiver(Frame frame, std::string_view device_name, bool client_connected) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  clear(frame, true);
-
-  constexpr int kSideMargin = 24;
-  draw_back_label(frame, font);
-  draw_utf8(frame, kSideMargin, 56, font, "蓝牙文件接收");
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) gfx_clear();
-
-  // 状态卡：把"设备/协议/状态"三行放进一张圆角卡里，读作一组而不是散行。
-  // 与设置页一致的行高规则，卡片高度随行数算。
-  constexpr int kRowStep = 60;
-  constexpr int kCardPad = 18;
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  const int rows = 3;
-  const int card_y = 96;
-  const int card_h = rows * kRowStep + 2 * kCardPad;
-  const int radius = 12;
-
-  if (gfx_ok) {
-    gfx_rframe(card_x, card_y, card_w, card_h, radius);
-    gfx_flush_to(frame);
-  }
-
-  const int text_left = card_x + kCardPad;
-  const int text_right = card_x + card_w - kCardPad;
-  for (int i = 0; i < rows; ++i) {
-    const int baseline =
-        card_y + kCardPad + i * kRowStep + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2;
-    switch (i) {
-      case 0: draw_label_value_row(frame, font, baseline, text_left, text_right, "设备", device_name); break;
-      case 1: draw_label_value_row(frame, font, baseline, text_left, text_right, "协议", "RIKKA-INK BLE"); break;
-      default: draw_label_value_row(frame, font, baseline, text_left, text_right, "状态", client_connected ? "已连接" : "等待连接..."); break;
-    }
-  }
-
-  draw_utf8_half(frame, kSideMargin, card_y + card_h + 40, font, "传输: 图片 / 任意文件");
   return READER_OK;
 }
 

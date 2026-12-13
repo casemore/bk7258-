@@ -26,10 +26,12 @@ struct GrayFrame {
 
 void clear(Frame frame, bool white = true);
 void draw_text(Frame frame, int x, int y, std::string_view text, bool inverted = false);
-reader_err_t render_main_menu(Frame frame, int selected_item);
+// battery_label：标题行右侧的电压串（例如 "4.05V"）。传空则右侧留白，
+// 便于宿主机测试以及"电池模块不可用"的情况。
+reader_err_t render_main_menu(Frame frame, int selected_item,
+                              std::string_view battery_label = {});
 reader_err_t render_indexing_dialog(Frame frame);
 reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::string_view password, std::string_view ip, bool client_connected, std::string_view status = {});
-reader_err_t render_ble_receiver(Frame frame, std::string_view device_name, bool client_connected);
 reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view>& names, int first_item);
 // `epub_markers` must be true for a page read out of an EPUB text cache: such a
 // page starts with invisible structural marker lines (0x0C chapter / 0x0E image)

@@ -12,10 +12,16 @@
 extern "C" {
 #endif
 
-/* 硬复位 TP（RST 低 50ms → 高 → 等待至少 300ms），校验寄存器读写并读取 ID。
+/* 开机自检：只起 I2C 读寄存器，**不复位面板**，不阻塞启动。
+ * 面板复位由随后调用它的 bk_tp_driver_init() 完成（唯一一次）。
  * 失败时扫描常见地址，输出通信结果供实板排查。
  * 驱动初始化是否成功仍由 driver_init 决定。 */
 void reader_touch_probe(void);
+
+/* 完整诊断：硬复位 TP（RST 低 50ms → 高 → 等待至少 300ms），校验寄存器读写
+ * 并读取 ID。比 reader_touch_probe() 多约 350ms，只在开机自检或驱动初始化
+ * 失败后调用 —— 那时才需要回答"IC 到底在不在总线上"。 */
+void reader_touch_probe_full(void);
 
 #ifdef __cplusplus
 }

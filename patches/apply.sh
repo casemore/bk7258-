@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# apply.sh — 把 READER 的 6 处 SDK 补丁打到 Beken Armino AVDK SMP v3.0.1 上
+# apply.sh — 把 READER 的 7 处 SDK 补丁打到 Beken Armino AVDK SMP v3.0.1 上
 #
 # 用法：
 #   ./patches/apply.sh /path/to/bk_avdk_smp-release-v3.0.1
@@ -11,7 +11,7 @@
 #
 # 为什么要打补丁：本项目不公开整个 SDK（其中 ap/components/bk_trustengine/ 含
 # Arm Technology 专有声明代码，不在 Apache-2.0 范围内），因此只发布 projects/reader/，
-# SDK 由使用者自行获取，本脚本负责把本项目对 SDK 的 6 处修改还原上去。
+# SDK 由使用者自行获取，本脚本负责把本项目对 SDK 的 7 处修改还原上去。
 
 set -euo pipefail
 
@@ -43,6 +43,7 @@ PATCHES=(
   0004-sd_card_driver.patch
   0005-sdio_host_driver.patch
   0006-bk7258_ap_bsp_ld.patch
+  0007-ef_env_index.patch
 )
 
 # 这些文件被本项目修改过；已打过补丁的副本不应重复应用
@@ -53,6 +54,7 @@ GUARD_FILES=(
   ap/middleware/driver/sd_card/sd_card_driver.c
   ap/middleware/driver/sdio_host/sdio_host_driver.c
   ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld
+  ap/components/easy_flash/easy_flash_V4.X/src/ef_env.c
 )
 
 for f in "${GUARD_FILES[@]}"; do

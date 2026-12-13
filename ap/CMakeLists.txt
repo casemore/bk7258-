@@ -53,6 +53,8 @@ set(srcs
     reader/image_scale.cpp
     reader/image_frame16.cpp
     reader/bmp_decoder.cpp
+    reader/battery.cpp
+    reader/battery_math.cpp
     reader/menu.cpp
     reader/touch/gesture.cpp
     reader/touch/hit_test.cpp

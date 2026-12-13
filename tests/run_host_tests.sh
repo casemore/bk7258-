@@ -79,6 +79,45 @@ run_test test_text_aa \
 run_test test_dirty_rect \
     "$HERE/test_dirty_rect.cpp" "$CORE/dirty_rect.cpp"
 
+# 电池电压的换算逻辑：分压比、标定偏移、合法性区间、格式化。
+# 纯整数实现，不依赖 SDK 浮点格式化。
+run_test test_battery_math \
+    "$HERE/test_battery_math.cpp" "$CORE/battery_math.cpp"
+
+# 电池标定的持久化往返。同时验证 host_pal_kv 的 get_blob 语义与真实现
+# 一致（容量不足必须失败）—— 现场"标定后重启失效"就是被不一致的 stub
+# 掩盖掉的。
+run_test test_battery_calibration_kv \
+    "$HERE/test_battery_calibration_kv.cpp" "$HERE/host_pal_kv.cpp" \
+    "$AP/pal/pal_err.c"
+
+# EasyFlash ENV 的 RAM 索引（SDK 补丁 0007）。直接编译 SDK 里的 ef_env.c，
+# 用 RAM 冒充 flash，测的就是固件里跑的那份代码。三种 EF_ENV_INDEX_SIZE：
+#   0   —— 打补丁前的纯扫描实现，当基准
+#   192 —— 固件默认值
+#   4   —— 极端溢出，逼索引整体降级为全量扫描
+# 三者必须给出完全相同的读写结果。
+EF_SRC="$(cd "$ROOT/../.." && pwd)/ap/components/easy_flash/easy_flash_V4.X"
+if [[ -d "$EF_SRC/src" ]]; then
+    EF_UTILS="$OUT/ef_utils.o"
+    "$CC" -std=c11 -O2 -c "$EF_SRC/src/ef_utils.c" -o "$EF_UTILS" \
+        -I"$HERE/host_ef" -I"$EF_SRC/inc"
+    for size in 0 192 4; do
+        EF_ENV="$OUT/ef_env_$size.o"
+        if ! "$CC" -std=c11 -O2 -w -DEF_ENV_INDEX_SIZE=$size -c "$EF_SRC/src/ef_env.c" \
+                -o "$EF_ENV" -I"$HERE/host_ef" -I"$EF_SRC/inc" -I"$EF_SRC/port"; then
+            printf "== %-28s FAIL (ef_env.c did not compile)\n" "test_ef_env_index[$size]"
+            fail=$((fail + 1))
+            continue
+        fi
+        run_test "test_ef_env_index_$size" \
+            "-DEF_ENV_INDEX_SIZE=$size" "-I$HERE/host_ef" "-I$EF_SRC/inc" \
+            "$HERE/test_ef_env_index.cpp" "$EF_ENV" "$EF_UTILS"
+    done
+else
+    echo "== test_ef_env_index skipped (SDK easy_flash not found at $EF_SRC)"
+fi
+
 run_test test_text_layout \
     "$HERE/test_text_layout.cpp" "$CORE/text_layout.cpp" "$CORE/chapter_detector.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp"
@@ -139,7 +178,7 @@ run_test test_gesture \
 # tile 缓冲放 PSRAM，不占内部 SRAM），KV 走内存版 host_pal_kv。
 run_test test_ui_gfx \
     "$HERE/test_ui_gfx.cpp" "$CORE/ui_gfx.cpp" "$CORE/display_settings.cpp" \
-    "$HERE/host_pal_kv.cpp" "$HOST_PAL" -I"$U8G2" "${U8G2_OBJS[@]}"
+    "$HERE/host_pal_kv.cpp" "$HOST_PAL" "$AP/pal/pal_err.c" -I"$U8G2" "${U8G2_OBJS[@]}"
 
 # 图片通路：cover 几何 / YUYV 行缩放 / 16 级抖动 / 灰阶桶位平面 / 控制器顺序打包。
 # 纯计算，不需要屏和 SDK。

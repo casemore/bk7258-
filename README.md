@@ -19,6 +19,7 @@
 | 输入 | **电容触摸屏（无按键）** |
 | 休眠 | **无**（无唤醒源，只有物理断电开关，见下文） |
 | 键值存储 | EasyFlash V4 / FlashDB KV |
+| 电池检测 | BAT_ADC=GPIO1(ADC13)，BAT_CTL=GPIO23，R14/R15 1/2 分压（P-MOS 控制，空闲零漏电） |
 | 墨水屏驱动 | bk_spi（大帧必须走 DMA，见下） |
 
 ## 目录结构
@@ -93,7 +94,114 @@ python3 projects/reader/tools/flash_table.py
 
 ## 串口
 
-`CONFIG_UART_PRINT_PORT=1` → **UART1，115200 8N1**，引脚 TXD=GPIO0 / RXD=GPIO1。
+`CONFIG_UART_PRINT_PORT=1` → **UART1，115200 8N1**，引脚 **TXD=GPIO0**。
+
+> **RXD(GPIO1) 本板不使用**：GPIO1 已分配给 `BAT_ADC`（ADC13，见下）。
+> AP 侧日志实际走 mailbox 转发到 CP 的 UART0 控制台，UART1 只用于输出。
+
+## 电池电压检测
+
+电路：`BAT` → R2(100k) 上拉到 Q1(AO3401A, P-MOS) 栅极；`BAT_CTL`(GPIO23) 拉低
+即导通，`BAT` 经 R14/R15(各 100k) **1/2 分压**后送 `BAT_ADC`(GPIO1 / ADC13)。
+
+- **空闲零漏电**：`BAT_CTL` 置高阻，R2 把栅极拉回 BAT，Vgs=0，Q1 截止。
+  （不能输出高电平 —— 满电时 Vgs 只有 −0.9V，正好卡在 AO3401A 的阈值上。）
+- **采样周期 30s**，每次导通约 10ms，平均电流 ≈ 21µA × 0.03% ≈ 可忽略。
+- **显示**：主菜单标题行右侧，例如 `4.05V`；无有效读数时显示 `--`。
+- **串口**：每次采样打印 `reader.bat: raw=.. pin=..mV bat=..mV`；
+  `reader s`（状态）也会带上 `bat=<n>mV`。
+
+### 标定（已实测收敛）
+
+> [!TIP]
+> **不用手算系数，也不用改代码。** 量完电池实际电压，直接在串口敲：
+>
+> ```text
+> reader_bat 4120        # 当前实际 4.12V（单位 mV）
+> reader_bat             # 看当前读数与生效的标定值
+> reader_bat reset       # 恢复出厂默认（1/2 分压、无偏移）
+> ```
+>
+> 固件会按 `新比例 = 旧比例 × 实际 / 显示` 反算并写入 EasyFlash，立即生效。
+
+只做一个数据点时无法区分增益误差与偏移误差，所以固件按**比例**修正
+（分压电阻误差和 ADC 增益误差本来就都是比例误差）。若以后要做两点标定，
+`battery/offset_mv` 已经预留好了。
+
+#### 本板的实测值
+
+| 项目 | 数值 |
+| --- | --- |
+| 标定前读数 | 实测 4.12V → 显示 **3.99V**（偏低 3.26%） |
+| 标定后系数 | `scale_permille` = **2065**（×2.065），`offset_mv` = 0 |
+| 标定后偏差 | 全量程 **±3mV 以内** |
+| 引脚电压 | 4.12V 电池 → 2.06V（1/2 分压） |
+
+> [!NOTE]
+> 系数 2065 已写入本板的 EasyFlash，**新板子需要各自标定一次** ——
+> 分压电阻（1%）和 ADC 增益都是板级/芯片级误差，不能跨板复制。
+> 出厂默认仍是 2000，未标定的板子读出来会偏低约 3%。
+
+| 键 | 含义 | 默认 |
+| --- | --- | --- |
+| `battery/scale_permille` | 分压比 × 1000（2000 = ×2.000） | 2000 |
+| `battery/offset_mv` | 固定偏移（mV），加在换算结果上 | 0 |
+
+#### 关于 ADC 量程
+
+**引脚输入上限约 2V**。依据是 SDK 的两点标定表
+`cp/.../adc_driver.c:77` 的 `saradc_val = {0x55, 0x354}`：
+1V → 0x55、2V → 0x354，斜率 **767 counts/V**，且 ADC 为 12 位
+（`ADC_ACURACY_12_BIT=1`）。表只标到 2V，2V 以上是外推区。
+
+本板 1/2 分压后满电 4.2V 对应引脚 **2.1V**，正好压在这条边界上 ——
+这正是标定前偏差 3.26% 的原因。引脚读数超过 2V 时日志会打
+`pin ... near ADC full scale`，提醒该做标定了。
+
+### 实现时踩到的五个坑
+
+1. **`pal_kv_get_blob()` 的 `size` 是输入输出参数，不能传 0。**
+   它把 `*size` 当**缓冲区容量**传给 `bk_get_env_enhance()`，返回后再写回
+   实际长度。传 0 进去等于"读 0 字节"，返回 0 被判成 `NOT_FOUND` ——
+   表现是**标定值明明写进 flash 了，重启却回到默认**。
+   正确写法：`size_t size = sizeof(value);`
+   宿主机 stub 原来"容量不足也返回 OK"，把这个问题掩盖了；现在
+   `tests/host_pal_kv.cpp` 与真实现语义一致（容量不足返回
+   `READER_ERR_INVALID_SIZE`），并有 `test_battery_calibration_kv` 守着。
+
+2. **`bk_adc_read()` 不能连续调用两次。**
+   CP 侧 `adc_isr()` 采满 32 个样本后先 `set_semaphore`，紧接着就
+   `bk_adc_stop()`（`cp/.../adc_driver.c:766-769`），而 `bk_adc_stop()`
+   会把 `s_adc_buf.sample_cnt` 清零并关中断。所以"丢掉第一笔再读第二笔"
+   的写法只会等满 1s 超时、读到清零的缓冲 —— **读数偏低**。
+   建立时间用 `kSettleMs` 保证就够了。
+
+3. **`bk_adc_data_calculate()` 返回毫伏，不是伏特。**
+   CP 的 `saradc_data_calculate_handler()`（`cp/.../saradc_server.c:272`）
+   已经乘过 1000。SDK 自带 `ap/components/bk_cli/cli_adc.c:86-87`
+   又乘一次 —— 那是它的 bug。
+
+4. **`gpio_driver.h` 没有 `extern "C"` 包裹。**
+   `.c` 文件（如 `epd_driver.c`）include 它没事；`.cpp` 文件 include 后
+   拿到的是 C++ 修饰名，链接期 `undefined reference to gpio_dev_unmap(...)`。
+   在 C++ 侧要自己声明：`extern "C" bk_err_t gpio_dev_unmap(gpio_id_t);`
+
+5. **`bk_gpio_set_config()` 遇到第二功能位就整条丢弃。**
+   GPIO23 开机表里原本是 `LCD_R3` + `GPIO_SECOND_FUNC_ENABLE`，不先
+   `gpio_dev_unmap()` 的话，连 `io_mode` 都不会被设置。已把开机表改成
+   `GPIO_SECOND_FUNC_DISABLE`，驱动里仍然先 unmap 再配置（双保险）。
+
+> [!TIP]
+> **排查标定是否真的落盘**：开机日志里有
+> `reader.bat: calibration loaded: scale=.. offset=..`。
+> 如果打的是 `no calibration stored (factory default)`，说明读回来是默认值
+> —— 要么没标定过，要么读取路径有问题。
+> `reader_bat 4120` 成功时会打 `... (persisted)`，并回读校验一次。
+
+> [!NOTE]
+> `sys_hal_set_ana_pwd_gadc_buf()` 和 `sys_hal_set_ana_vref_sel()` 在
+> BK7258 上都是**空函数**（寄存器写入被注释掉了），所以 SDK CLI 示例里
+> 那两行调用没有实际作用，不必照抄。
 
 ## 宿主单元测试
 
@@ -101,11 +209,13 @@ python3 projects/reader/tools/flash_table.py
 ./projects/reader/tests/run_host_tests.sh
 ```
 
-当前 **22 项全绿**（`run_host_tests.sh` 的 `passed: 22`）：
+当前 **32 项全绿**（`run_host_tests.sh` 的 `passed: 32`）：
 
 - 基础内核：text_codec / chapter_detector / dirty_rect / text_layout /
   reader_index / index_pipeline / gesture / image_pipeline / wifi_http /
-  **file_browser** / **ui_gfx**（u8g2 图形适配层）；
+  **file_browser** / **ui_gfx**（u8g2 图形适配层）/ **battery_math**
+  （分压换算、现场标定收敛、格式化）/ **battery_calibration_kv**
+  （标定持久化往返，并校验 KV stub 与真实现语义一致）；
 - EPUB 提取：epub_xml / epub_marker / epub_zip / epub_meta / epub_html /
   epub_layout / epub_cache / epub_fixtures / **epub_image**；
 - pytest（Python 原型）。
@@ -272,8 +382,8 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 | `textaa_build_inputs` + compose | ~45 ms | 逐像素从 2bpp 帧生成两个平面 |
 | 写 `0x24`/`0x26` | ~55 ms | 96 KB SPI + PSRAM 搬运 |
 | **波形 `textaa/refresh`** | **394 ms** | 28 帧 x 14 ms，占 70% |
-| 上电 `0x22=0xC0` | 0 / 85 ms | 阅读期间保持上电时为 0 |
-| 下电 `0x22=0x03` | 0 / 138 ms | 只在离开阅读界面时补一次 |
+| 上电 `0x22=0xC0` | 0 / 85 ms | 保持上电时为 0（仅图片通路之后才需要） |
+| 下电 `0x22=0x03` | 0 ms | TextAA 不再下电；只在图片通路里发生 |
 
 **结论：瓶颈是波形，不是 CPU。** 想再快只能改 LUT 帧率（`0x33`）或电压
 （`VSH1`），但那会牵动对比度和残影，必须上机反复调，不建议轻易动。
@@ -283,17 +393,23 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 1. `Write_LUT()` 不再死等那 20ms（见上）；
 2. TextAA 的两个输入平面（各 48 KB）改成随 `epd_textaa_enable()` 常驻，
    翻页时不再 malloc/free —— 这段原来约 64 ms。代价是开 AA 时多占 96 KB PSRAM；
-3. **阅读期间保持上电**（`epd_set_hold_power(true)`）。TextAA 用 `0x22=0xCC`
-   刷新，低两位不带 `ANALOG_OFF|CLOCK_OFF`，本身不会下电。阅读界面里刷完
-   故意不下电，下一次翻页就跳过 `0x22=0xC0` 的 85 ms 升压；离开阅读界面
-   （回菜单/列表/设置/图片）时关闭该策略并补一次下电，保证静态显示时电源轨是关的。
+3. **TextAA 一律保持上电，只有图片通路才下电**。TextAA 用 `0x22=0xCC` 刷新，
+   低两位不带 `ANALOG_OFF|CLOCK_OFF`，本身就不会下电。之前是刷完显式补一次
+   下电（`0x22=0x03`，138 ms），下一次刷新再花 85 ms 升压 —— 而 UI 交互是
+   连续的（翻菜单、改设置、翻页），这两笔开销每次都付。现在刷完只把
+   `s_power_on` 置 true，后续刷新直接跳过升压。
 
-> 正常阅读一页约 40~70 秒（830 页 / 300~500 字每分），每次翻页都重新升压
-> 纯属浪费，所以"阅读期间常开、阅读之外每次刷完下电"才是正确策略。
+   唯一的下电点是图片通路：`epd_display_image_gray4()` / `epd_display_gray16()`
+   内部 `prepare_custom_gray()` 会**先下电再硬件复位**，因为灰度矩阵每一级都
+   靠绝对剂量算灰阶，而带电状态下的 RST 是"热复位"，拉不回 OTP 校准值。图片
+   波形自己用的 `0xC7` 也带 `ANALOG_OFF|CLOCK_OFF`，刷完自然是下电状态。
+
 > 实测面板长时间带电不影响 TextAA 的电荷追踪：`median` 稳定、无残影。
 >
 > 早先试过按"空闲 2 秒"下电，但 2 秒远小于实际阅读间隔，等于每页都要重新
-> 升压 —— 省不到任何时间，已撤回（见 commit `c5c0aeb`）。
+> 升压 —— 省不到任何时间，已撤回（见 commit `c5c0aeb`）。也试过"阅读期间常开、
+> 其余每次刷完下电"，但那让每次点菜单都要多付 223 ms（下电 138 + 升压 85），
+> 现在是"只在打开图片时下电"。
 
 ### 3. C++ 标准被 SDK 钉在 gnu++11
 
@@ -427,7 +543,7 @@ Apache-2.0 覆盖范围内，该目录下也没有任何许可文件。
 
 ```bash
 # 1. 从 Beken 官方下载 bk_avdk_smp-release-v3.0.1 并解压
-# 2. 一条命令：打 6 处补丁 + 安装本项目
+# 2. 一条命令：打 7 处补丁 + 安装本项目
 ./patches/apply.sh /path/to/bk_avdk_smp-release-v3.0.1
 
 # 3. 编译
@@ -446,7 +562,7 @@ make bk7258 PROJECT=reader
 
 ### 对 SDK 的修改
 
-全部 6 处，均已在文件内标注 `MODIFIED BY READER PROJECT`，补丁见 `patches/`：
+全部 7 处，均已在文件内标注 `MODIFIED BY READER PROJECT`，补丁见 `patches/`：
 
 | 补丁 | 文件 | 修改 |
 | --- | --- | --- |
@@ -456,6 +572,20 @@ make bk7258 PROJECT=reader
 | `0004` | `ap/middleware/driver/sd_card/sd_card_driver.c` | CMD12 失败后复位 SDIO 状态机（原来丢弃返回值导致响应错位） |
 | `0005` | `ap/middleware/driver/sdio_host/sdio_host_driver.c` | CRC 失败日志限流（前 4 次全打，之后每 32 次） |
 | `0006` | `ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld` | `.init_array` 改为无条件 `KEEP()`（原来只在 `CONFIG_GCOV` 下保留，导致 C++ 全局构造函数从不执行） |
+| `0007` | `ap/components/easy_flash/easy_flash_V4.X/{inc/ef_cfg.h, src/ef_env.c}` | `ENV_AREA_SIZE` 8K→64K（与 `easyflash_ap` 分区一致）；再加一张 RAM 索引，把每次 ENV 查找从"全扫 64K"降到 O(1) |
+
+`0007` 的索引只是"提示"而不是真相来源：每次命中都要经 `read_env()` 校验
+magic / CRC32 / `ENV_WRITE` / 键名，校验失败就丢掉该条目并退回原来的全量扫描
+（扫描顺带把索引修好）；表写满时整体降级为全量扫描，绝不悄悄丢键。因此漏更新
+最多是多花时间，不可能返回错值。
+
+索引还记录"**已知不存在**"（`ENV_INDEX_ABSENT`）：`set_env()` 在创建节点前会先
+查一次，没有这条负缓存的话，首次写入一个不存在的键要再全扫一遍 —— 而"种入默认值"
+正好就是这个场景。创建路径一定会覆盖这条标记，所以它永远不会挡住后续写入。
+
+编译时加 `-DEF_ENV_INDEX_SIZE=0` 可回到纯扫描实现。宿主机测试
+`tests/test_ef_env_index.cpp` 会把 0 / 192 / 4 三种规模各跑一遍，要求读写结果
+完全一致。
 
 ### 内置字库
 
@@ -539,6 +669,18 @@ r  重新扫描 SD 目录
 ```
 
 旧写法 `reader up|down|ok|back|double|state|dir` 仍可用（脚本兼容）。
+
+### 电池调试 / 标定命令
+
+```text
+reader_bat              查看当前电压、生效的 scale/offset
+reader_bat 4120         现场标定：当前实际 4.12V（单位 mV）
+reader_bat reset        恢复出厂默认（1/2 分压、无偏移）
+```
+
+`reader_bat 4120` 会立刻采样一次、按 `新比例 = 旧比例 × 实际 / 显示`
+反算并写入 EasyFlash，随即刷新主菜单上的电压显示。
+
 ## 资源占用（A6a / A6b / A6c 完成时实测）
 
 `make bk7258 PROJECT=reader` 成功后 `build_summary.txt`：

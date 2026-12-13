@@ -109,8 +109,47 @@ extern "C" {
 #endif
 
 /* ============================================================
+ * 电池电压检测
+ *
+ * 电路（BAT 为电池正极）：
+ *
+ *        BAT ──┬────────── R2(100k) ──┬── Q1 栅极
+ *              │                      │
+ *              └──── Q1 源极      Q1(AO3401A, P 沟道)
+ *                       │             │
+ *                       └──── 漏极 ── R14(100k) ──┬── BAT_ADC ── GPIO1 (ADC13)
+ *                                                 │
+ *                                            R15(100k)
+ *                                                 │
+ *                                                GND
+ *
+ * BAT_CTL = Q1 栅极 = GPIO23
+ *
+ * ★ BAT_CTL 低电平导通，但**关断必须用高阻，不能输出高电平**：
+ *   AO3401A 的 Vgs(th) 是 -0.5V ~ -1.0V。输出 3.3V 时 Vgs = 3.3 - Vbat，
+ *   满电 4.2V 只有 -0.9V，正好卡在阈值上，Q1 可能半开、分压器持续漏电。
+ *   高阻时 R2 把栅极拉回 BAT，Vgs = 0，Q1 可靠截止（空闲零漏电）。
+ *   见 battery.cpp 的 ctl_high_z() / ctl_enable()。
+ *
+ * ★ 分压比 1/2：4.2V 电池在引脚上是 2.1V，接近 ADC 线性区上限（约 2V）。
+ *   软件带两点标定（KV 键 battery/scale_permille、battery/offset_mv）。
+ *
+ * ★ GPIO1 ⇔ ADC13 是硬件写死的，见 soc/adc_map.h 的 ADC_DEV_MAP：
+ *       {ADC_13, GPIO_1, GPIO_DEV_ADC13}
+ *   通道号不能随便换。GPIO1 原本记作 UART1 RXD，本板 UART 不使用它
+ *   （CONFIG_UART_PRINT_PORT=1 实际只用到 TXD=GPIO0），整块让给 ADC13。
+ * ============================================================ */
+#ifndef PIN_BAT_ADC
+#define PIN_BAT_ADC         (1)     /* -> ADC13（ADC_DEV_MAP 固定映射） */
+#endif
+#ifndef PIN_BAT_CTL
+#define PIN_BAT_CTL         (23)    /* 栅极：低=导通测量，高阻=关断 */
+#endif
+
+/* ============================================================
  * 串口（日志/CLI）——由 SDK 决定，这里只做记录
- * CONFIG_UART_PRINT_PORT=1 => UART1: TXD=GPIO0, RXD=GPIO1
+ * CONFIG_UART_PRINT_PORT=1 => UART1: TXD=GPIO0
+ * ★ RXD(GPIO1) 本板未使用：GPIO1 已分配给 BAT_ADC（ADC13）。
  * ============================================================ */
 
 #ifdef __cplusplus

@@ -28,6 +28,7 @@
 #include "pal/pal_time.h"
 
 #include "bmp_decoder.h"
+#include "battery.h"
 #include "config.h"
 #include "display_settings.h"
 #include "epub/epub_cache.h"
@@ -495,7 +496,6 @@ const char* state_name(reader::ui::State state) {
     case reader::ui::State::JumpMenu:    return "jump-menu";
     case reader::ui::State::ImageViewer: return "image-viewer";
     case reader::ui::State::WiFiFileMgr: return "wifi";
-    case reader::ui::State::BleImageRx:  return "ble";
     case reader::ui::State::Settings:    return "settings";
     case reader::ui::State::About:       return "about";
     case reader::ui::State::Error:       return "error";
@@ -888,7 +888,8 @@ void render_current(reader::ui::StateMachine& ui) {
 
   switch (ui.state()) {
     case reader::ui::State::MainMenu:
-      result = reader::ui::render_main_menu(frame, static_cast<int>(ui.menu_item()));
+      result = reader::ui::render_main_menu(frame, static_cast<int>(ui.menu_item()),
+                                            reader::battery::label());
       break;
 
     case reader::ui::State::FileBrowser: {
@@ -1046,7 +1047,7 @@ void render_current(reader::ui::StateMachine& ui) {
     }
 
     default:
-      /* 没有渲染器的界面（BLE 占位页）保持上一帧，不要刷成空白。 */
+      /* 没有渲染器的界面保持上一帧，不要刷成空白。 */
       PAL_LOGI(TAG, "state %s has no renderer yet", state_name(ui.state()));
       return;
   }
@@ -1185,21 +1186,11 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
     }
   }
 
-  /* 阅读期间保持面板上电：TextAA 刷完不下电，翻页就能跳过 0x22=0xC0
-   * 的 82ms 升压。正常阅读一页 40~70 秒，每次翻页都重新升压纯属浪费。
-   *
-   * 进入阅读界面必须在渲染**之前**打开，首屏就能保持上电；离开时放在
-   * 渲染**之后**，让新界面自己的 0xC7/0xFF 顺带下电，不必再补一次 138ms
-   * 的显式下电。JumpMenu 是阅读页弹出的章节列表，仍然用 TextAA，算在
-   * 阅读期间内。 */
-  const bool in_reader = ui.state() == reader::ui::State::Reader ||
-                         ui.state() == reader::ui::State::JumpMenu;
-  if (in_reader) epd_set_hold_power(true);
-
+  /* 面板电源由驱动自己管，这里不再按界面切换策略：TextAA 刷完保持上电，
+   * 只有图片通路（epd_display_image_gray4 / epd_display_gray16）会先下电
+   * 再复位。见 epd_driver.h 的 epd_power_down() 注释。 */
   apply_pending_actions(ui);
   render_current(ui);
-
-  if (!in_reader) epd_set_hold_power(false);
 }
 
 
@@ -1424,6 +1415,14 @@ void touch_task(void* arg) {
       render_current(g_ui);
     }
 
+    /* 电池采样任务只置标志，真正的重绘在这里做 —— 理由与上面 WiFi 相同：
+     * render_current() 必须只在触摸任务里发生，否则两路同时写帧缓冲
+     * 和 EPD 会互相踩。只在主菜单重绘（电压显示在那里）。 */
+    if (g_ui_ready && reader::battery::take_redraw_request() &&
+        g_ui.state() == reader::ui::State::MainMenu) {
+      render_current(g_ui);
+    }
+
     pal_delay_ms(10);
   }
 }
@@ -1456,11 +1455,14 @@ extern "C" void reader_ui_inject(reader_ui_action_t action) {
 }
 
 extern "C" void reader_ui_dump_state(void) {
-  PAL_LOGI(TAG, "state=%s menu_item=%d browser_entries=%d selected=%d",
+  uint16_t bat_mv = 0;
+  const bool has_bat = reader::battery::last_mv(&bat_mv);
+  PAL_LOGI(TAG, "state=%s menu_item=%d browser_entries=%d selected=%d bat=%umV%s",
            state_name(g_ui.state()),
            static_cast<int>(g_ui.menu_item()),
            static_cast<int>(g_ui.browser().entries().size()),
-           static_cast<int>(g_ui.browser().selected()));
+           static_cast<int>(g_ui.browser().selected()),
+           static_cast<unsigned>(bat_mv), has_bat ? "" : " (invalid)");
 }
 
 extern "C" void reader_ui_rescan(void) {
@@ -1483,6 +1485,38 @@ extern "C" int reader_app_aa(void) {
 
 extern "C" int reader_app_set_aa(int enabled) {
   return apply_aa_setting(enabled != 0) ? 0 : -1;
+}
+
+/* ── 电池现场标定（给 C 侧 CLI / IPC 用）────────────────────────────
+ *
+ * 用法：先用万用表量电池实际电压，再把这个数告诉固件。
+ *   reader batcal 4120     -> 当前实际 4.12V，由固件反算增益
+ *   reader batcal reset    -> 恢复默认 1/2 分压、无偏移
+ *
+ * 只做一个数据点时无法区分增益误差与偏移误差，所以按比例修正
+ * （见 battery.cpp 的 calibrate_to）。 */
+extern "C" int reader_app_battery_calibrate(int actual_mv) {
+  return reader::battery::calibrate_to(static_cast<uint16_t>(actual_mv)) == READER_OK
+             ? 0 : -1;
+}
+
+extern "C" int reader_app_battery_reset_calibration(void) {
+  return reader::battery::reset_calibration() == READER_OK ? 0 : -1;
+}
+
+/* 打印当前电压与标定值，供 `reader bat` 使用。 */
+extern "C" void reader_app_battery_report(void) {
+  int32_t scale = 0;
+  int32_t offset = 0;
+  uint16_t mv = 0;
+
+  reader::battery::get_calibration(&scale, &offset);
+  const bool valid = reader::battery::last_mv(&mv);
+
+  PAL_LOGI(TAG, "battery: %s (%umV), scale=%d/1000 offset=%dmV",
+           valid ? reader::battery::label().data() : "--",
+           static_cast<unsigned>(mv), static_cast<int>(scale),
+           static_cast<int>(offset));
 }
 
 }  // namespace
@@ -1549,13 +1583,31 @@ extern "C" int reader_app_start(void) {
     return -1;
   }
 
+  /* 电池：init() 只做引脚映射与 KV 读取，首屏渲染前同步采一次，
+   * 这样主菜单第一次画出来就有电压（一次性几十 ms）。之后交给
+   * 后台任务每 30s 采一次。失败不影响其它功能，UI 显示 "--"。 */
+  if (reader::battery::init() == READER_OK) {
+    if (reader::battery::sample_now() != READER_OK) {
+      PAL_LOGW(TAG, "first battery sample failed; UI will show --");
+    }
+    if (reader::battery::start_task() != READER_OK) {
+      PAL_LOGW(TAG, "cannot start battery sampling task");
+    }
+  } else {
+    PAL_LOGW(TAG, "battery module unavailable");
+  }
+
   PAL_LOGI(TAG, "font=%s", reader::font::current_font_name());
 
   /* 触摸是唯一输入方式；驱动起不来时保持 CLI 调试入口可用。
    *
-   * 先跑一次裸 I2C 探测：bk_tp_driver_init() 失败时只打一行
+   * 这里先跑一次裸 I2C 自检：bk_tp_driver_init() 失败时只打一行
    * "no tp sensor found!"，无法区分「引脚没配好」「I2C 没通」「IC 型号不对」。
-   * probe 自己起 I2C，读完立刻 deinit，把总线干净地交回给 SDK 驱动。 */
+   * 自检自己起 I2C，读完立刻 deinit，把总线干净地交回给 SDK 驱动。
+   *
+   * 自检刻意**不复位面板**：SDK 驱动初始化时会复位一次（RST 低 50ms → 高 →
+   * 100ms + 300ms），再复位一遍等于白等 350ms。只有驱动初始化失败时，才回头
+   * 跑完整诊断（含复位）—— 那时"IC 在不在总线上"才是真问题。 */
   reader_touch_probe();
   if (reader::touch::driver_init(EPD_WIDTH, EPD_HEIGHT) == READER_OK) {
     PAL_LOGI(TAG, "touch input active (panel %s)", reader::touch::driver_panel_name());
@@ -1564,6 +1616,7 @@ extern "C" int reader_app_start(void) {
     }
   } else {
     PAL_LOGW(TAG, "touch unavailable; falling back to `reader` CLI");
+    reader_touch_probe_full();
   }
 
   render_current(g_ui);

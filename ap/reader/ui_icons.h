@@ -22,9 +22,6 @@ extern const uint8_t kBook[kIconSize * kIconStride];
 // WiFi 文件管理：信号弧线。
 extern const uint8_t kWifi[kIconSize * kIconStride];
 
-// 蓝牙文件接收：蓝牙符号。
-extern const uint8_t kBluetooth[kIconSize * kIconStride];
-
 // 设置：齿轮。
 extern const uint8_t kSettings[kIconSize * kIconStride];
 

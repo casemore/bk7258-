@@ -1,0 +1,458 @@
+Subject: [PATCH 7/7] easyflash: 64K ENV area + a RAM index so lookups stop scanning it
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target files:
+  ap/components/easy_flash/easy_flash_V4.X/inc/ef_cfg.h   (ENV_AREA_SIZE 8K -> 64K)
+  ap/components/easy_flash/easy_flash_V4.X/src/ef_env.c   (RAM index)
+
+MODIFIED BY READER PROJECT (2026-12) — Apache-2.0 section 4(b) notice.
+Original: Beken Armino AVDK SMP v3.0.1,
+          ap/components/easy_flash/easy_flash_V4.X/inc/ef_cfg.h
+          ap/components/easy_flash/easy_flash_V4.X/src/ef_env.c
+
+Why
+---
+ENV_AREA_SIZE was still the SDK default of 8K while the easyflash_ap partition
+is 64K, so 56K went unused. 8K is only 2 sectors, one of which must stay empty
+for GC, leaving 4K of usable space for 64 reading positions + 10 recent paths +
+display/font settings. Filling that triggers a full GC (the run of
+"Moved the ENV (...)" lines in the log), several seconds of copying.
+
+Raising it to 64K fixes the GC storm but makes every lookup worse, because
+find_env() walks every sector and reads flash through the CP mailbox in 32-byte
+transactions: a 64K area costs ~2000 mailbox round trips, ~110 ms per lookup on
+this board. The application performs 21 lookups while booting (font + display
+settings and the recent-file list), which came to ~2.4 s of a 9.5 s boot.
+
+What
+----
+A small open-addressing table (EF_ENV_INDEX_SIZE entries, default 192) maps a
+key-name CRC32 to the ENV node address. Nothing in the on-flash format changes,
+so existing devices keep their data.
+
+Correctness
+-----------
+The index is only a hint, never a source of truth:
+  * every hit is re-verified through read_env() — magic, header length, CRC32,
+    ENV_WRITE status and the key name — before it is returned;
+  * a failed verification drops the entry and falls back to the original full
+    scan, which also repairs the index;
+  * entries are refreshed on create / move / delete and dropped per sector when
+    a sector is erased (GC, format, or a sector-header repair);
+  * a failed lookup is remembered too ("known absent"), because set_env() looks
+    the key up before creating it -- without that marker, the first write of a
+    new key would scan the whole area a second time. The create path always
+    overwrites the marker, so it can never block a later write;
+  * if the table ever runs out of slots, env_index_ready goes false and every
+    lookup scans, i.e. the original behaviour — it never silently drops a key;
+  * the index is built inside the recovery walk that ef_load_env() already
+    performs, so startup pays no extra flash traffic.
+
+A missed update can therefore cost time, but can never return wrong data.
+
+Also fixed here: the EF_ENV_USING_CACHE hit path in find_env() called
+read_env() and returned true without checking the result, so a node whose CRC
+had gone bad was handed out as if valid. It now validates and evicts the entry.
+
+Build with -DEF_ENV_INDEX_SIZE=0 to get the original scan-only implementation.
+
+--- a/ap/components/easy_flash/easy_flash_V4.X/inc/ef_cfg.h
++++ b/ap/components/easy_flash/easy_flash_V4.X/inc/ef_cfg.h
+@@ -85,8 +85,24 @@
+ /* backup area start address */
+ #define EF_START_ADDR     (g_ef_start_addr)
+ 
+-/* ENV area size. It's at least one empty sector for GC. So it's definition must more then or equal 2 flash sector size. */
+-#define ENV_AREA_SIZE     (2 * EF_ERASE_MIN_SIZE)      /* 8K */
++/* ENV area size. It's at least one empty sector for GC. So it's definition must more then or equal 2 flash sector size.
++ *
++ * MODIFIED BY READER PROJECT (2026-12) — Apache-2.0 section 4(b) notice.
++ * Original: Beken Armino AVDK SMP v3.0.1,
++ *           ap/components/easy_flash/easy_flash_V4.X/inc/ef_cfg.h
++ *
++ * ★ READER 改：分区 easyflash_ap 已经是 64K（见
++ *   projects/reader/partitions/bk7258/auto_partitions.csv），但这里原来是
++ *   SDK 默认的 8K，等于 56K 完全没用上。
++ *
++ *   8K = 2 个扇区，其中 1 个必须留空给 GC，实际可用只有 1 个扇区（4K）。
++ *   而本工程要存 64 本书的进度（p00..p63，每条 ~20 字节 = 1.3K）+ 最近
++ *   文件 10 条（路径可能上百字节）+ 显示/字体设置，很容易写满。
++ *   一写满就触发全量 GC：把 34 个键逐个搬到空扇区，每个 100~130ms，
++ *   合计 4 秒多 —— 就是日志里那串 "Moved the ENV"。
++ *
++ *   扩到 64K 后 16 个扇区，15 个可用，GC 频率降到原来的 1/15 左右。 */
++#define ENV_AREA_SIZE     (16 * EF_ERASE_MIN_SIZE)     /* 64K，与分区一致 */
+ 
+ /* saved log area size */
+ #define LOG_AREA_SIZE             (254 * EF_ERASE_MIN_SIZE)      /* 1016K */
+
+--- a/ap/components/easy_flash/easy_flash_V4.X/src/ef_env.c
++++ b/ap/components/easy_flash/easy_flash_V4.X/src/ef_env.c
+@@ -219,6 +219,175 @@
+ struct sector_cache_node sector_cache_table[EF_SECTOR_CACHE_TABLE_SIZE] = { 0 };
+ #endif /* EF_ENV_USING_CACHE */
+ 
++/*
++ * MODIFIED BY READER PROJECT (2026-12) — modification notice.
++ * Original: Beken Armino AVDK SMP v3.0.1,
++ *           ap/components/easy_flash/easy_flash_V4.X/src/ef_env.c
++ *
++ * Change: added a RAM index (key name -> ENV node address) in front of
++ *   find_env(). Nothing else in the on-flash format changed.
++ *
++ * Why: find_env() walks every sector and reads flash through the CP mailbox in
++ *   32-byte transactions, so one lookup costs ~2000 mailbox round trips once
++ *   ENV_AREA_SIZE was raised to 64K. On the reader board that measured ~110 ms
++ *   per lookup, and the application performs 21 of them while booting (font and
++ *   display settings + recent-file list), i.e. ~2.4 s of a 9.5 s boot.
++ *
++ * The index is only a *hint*: every hit is re-verified by read_env() (magic,
++ * CRC32, ENV_WRITE status, name) and a failed verification falls back to the
++ * original full scan and repairs the entry. A missed update can therefore cost
++ * time but can never return wrong data. Entries are refreshed on
++ * create/move/delete and dropped per sector on erase (GC / format).
++ *
++ * Set EF_ENV_INDEX_SIZE to 0 to compile the original scan-only behaviour.
++ */
++#ifndef EF_ENV_INDEX_SIZE
++#define EF_ENV_INDEX_SIZE                        192
++#endif
++
++struct env_index_node {
++    uint32_t addr;                               /**< ENV node start address, see the sentinels below */
++    uint32_t name_crc;                           /**< CRC32 of the key name (full width, see below) */
++};
++
++/* The index has to remember three states per key, not two:
++ *   FAILED_ADDR      slot free, nothing known about this key
++ *   ENV_INDEX_ABSENT the key is known *not* to exist in flash
++ *   anything else    the ENV node address
++ *
++ * The middle state matters for writes: set_env() calls find_env() before it
++ * creates the node, so seeding a missing key would scan the whole area a second
++ * time. Marking "known absent" makes that follow-up lookup O(1). Flash address
++ * 0 is never an ENV node (the ENV area starts at a partition offset), so it is
++ * a safe sentinel. */
++#define ENV_INDEX_ABSENT                         0u
++
++#if (EF_ENV_INDEX_SIZE > 0)
++static struct env_index_node env_index_table[EF_ENV_INDEX_SIZE];
++/* false: index unusable (table full), every lookup scans the whole ENV area */
++static bool env_index_ready = false;
++
++/* The full 32-bit CRC is kept rather than the 16-bit one used by the sector
++ * cache above: a collision here would make the two keys evict each other's
++ * entry on every lookup (correct, but back to a full scan each time). */
++static uint32_t env_index_crc(const char *name, size_t name_len)
++{
++    return ef_calc_crc32(0, name, name_len);
++}
++
++static void env_index_reset(void)
++{
++    size_t i;
++
++    for (i = 0; i < EF_ENV_INDEX_SIZE; i++) {
++        env_index_table[i].addr = FAILED_ADDR;
++        env_index_table[i].name_crc = 0;
++    }
++    env_index_ready = true;
++}
++
++/* Linear probing. A deleted entry leaves its slot free, so the probe has to keep
++ * walking past free slots: the key may sit further down the chain behind one.
++ * Returns the slot holding name, else the first free slot, else NULL (full). */
++static struct env_index_node *env_index_slot(const char *name, size_t name_len)
++{
++    uint32_t crc = env_index_crc(name, name_len);
++    size_t i = crc % EF_ENV_INDEX_SIZE, probe;
++    struct env_index_node *first_free = NULL;
++
++    for (probe = 0; probe < EF_ENV_INDEX_SIZE; probe++) {
++        struct env_index_node *node = &env_index_table[(i + probe) % EF_ENV_INDEX_SIZE];
++
++        if (node->addr == FAILED_ADDR) {
++            if (first_free == NULL) {
++                first_free = node;
++            }
++        } else if (node->name_crc == crc) {
++            return node;
++        }
++    }
++
++    return first_free;
++}
++
++/* overwrite == false is used by the boot-time build pass: it keeps the first
++ * ENV_WRITE node for a key, which is exactly what the scan-based find_env()
++ * returns when a crash left two live copies of the same key behind. */
++static void env_index_set(const char *name, size_t name_len, uint32_t addr, bool overwrite)
++{
++    struct env_index_node *node;
++
++    if (!env_index_ready) {
++        return;
++    }
++    node = env_index_slot(name, name_len);
++    if (node == NULL) {
++        /* out of slots: stop trusting the index rather than silently dropping keys */
++        env_index_ready = false;
++        return;
++    }
++    if (node->addr != FAILED_ADDR && !overwrite) {
++        return;
++    }
++    node->name_crc = env_index_crc(name, name_len);
++    node->addr = addr;
++}
++
++/* Remember that a key is not in flash. set_env() calls find_env() before it
++ * creates a node, so without this the first write of a missing key would scan
++ * the whole area a second time. */
++static void env_index_mark_absent(const char *name, size_t name_len)
++{
++    env_index_set(name, name_len, ENV_INDEX_ABSENT, true);
++}
++
++/* remove the entry only while it still points at addr */
++static void env_index_del(const char *name, size_t name_len, uint32_t addr)
++{
++    struct env_index_node *node;
++
++    if (!env_index_ready) {
++        return;
++    }
++    node = env_index_slot(name, name_len);
++    if (node != NULL && node->addr == addr) {
++        node->addr = FAILED_ADDR;
++    }
++}
++
++/* the boot-time walk was cut short: an incomplete index must not be trusted */
++static void env_index_incomplete(void)
++{
++    env_index_ready = false;
++}
++
++/* a sector was erased: forget every ENV that lived in it */
++static void env_index_drop_sector(uint32_t sec_addr)
++{
++    size_t i;
++
++    if (!env_index_ready) {
++        return;
++    }
++    for (i = 0; i < EF_ENV_INDEX_SIZE; i++) {
++        uint32_t addr = env_index_table[i].addr;
++
++        /* ENV_INDEX_ABSENT is not a flash address: leave it alone */
++        if (addr != FAILED_ADDR && addr != ENV_INDEX_ABSENT &&
++                EF_ALIGN_DOWN(addr, SECTOR_SIZE) == sec_addr) {
++            env_index_table[i].addr = FAILED_ADDR;
++        }
++    }
++}
++#else
++#define env_index_reset()                        do { } while (0)
++#define env_index_set(n, l, a, o)                do { } while (0)
++#define env_index_mark_absent(n, l)              do { } while (0)
++#define env_index_del(n, l, a)                   do { } while (0)
++#define env_index_drop_sector(a)                 do { } while (0)
++#define env_index_incomplete()                   do { } while (0)
++#endif /* (EF_ENV_INDEX_SIZE > 0) */
++
+ static size_t set_status(uint8_t status_table[], size_t status_num, size_t status_index)
+ {
+     size_t byte_index = ~0UL;
+@@ -733,21 +902,84 @@
+     return find_ok;
+ }
+ 
++#if (EF_ENV_INDEX_SIZE > 0)
++/* env_index_plausible() reads the header into a struct env_hdr_data and compares
++ * it against ENV_HDR_DATA_SIZE-based offsets, so the two must agree. */
++typedef char env_hdr_size_check[(sizeof(struct env_hdr_data) == ENV_HDR_DATA_SIZE) ? 1 : -1];
++
++/* Cheap sanity check before read_env(): read_env() writes an ENV_ERR_HDR
++ * status back to flash when the header length looks wrong, and a stale index
++ * entry may point at an erased sector (all 0xFF, len == 0xFFFFFFFF). */
++static bool env_index_plausible(uint32_t addr)
++{
++    struct env_hdr_data hdr;
++
++    ef_port_read(addr, (uint32_t *) &hdr, sizeof(hdr));
++
++    return hdr.magic == ENV_MAGIC_WORD &&
++           hdr.len >= ENV_NAME_LEN_OFFSET &&
++           hdr.len <= SECTOR_SIZE - SECTOR_HDR_DATA_SIZE;
++}
++#endif /* (EF_ENV_INDEX_SIZE > 0) */
++
+ static bool find_env(const char *key, env_node_obj_t env)
+ {
+     bool find_ok = false;
++    size_t key_len = strlen(key);
++
++#if (EF_ENV_INDEX_SIZE > 0)
++    if (env_index_ready) {
++        struct env_index_node *node = env_index_slot(key, key_len);
++
++        if (node != NULL && node->addr == ENV_INDEX_ABSENT) {
++            /* Known not to exist. Only trust this while the index is intact;
++             * any create path calls env_index_set() and overwrites the marker. */
++            return false;
++        }
++        if (node != NULL && node->addr != FAILED_ADDR) {
++            /* The index is only a hint. Verify against the flash node before
++             * returning, so a missed update can cost time but never return
++             * wrong data. */
++            env->addr.start = node->addr;
++            if (env_index_plausible(node->addr) &&
++                    read_env(env) == EF_NO_ERR && env->crc_is_ok &&
++                    env->status == ENV_WRITE && env->name_len == key_len &&
++                    !strncmp(env->name, key, key_len)) {
++                return true;
++            }
++            /* stale entry: drop it and fall back to the full scan */
++            node->addr = FAILED_ADDR;
++        }
++    }
++#endif /* (EF_ENV_INDEX_SIZE > 0) */
+ 
+ #ifdef EF_ENV_USING_CACHE
+-    size_t key_len = strlen(key);
+ 
++    /* A cache hit is also only a hint: the cached address may point at a node
++     * whose value was corrupted or half-written. read_env() verifies magic and
++     * CRC32, so check its result instead of returning unconditionally --
++     * otherwise a damaged node would be handed out as if it were valid. */
+     if (get_env_from_cache(key, key_len, &env->addr.start)) {
+-        read_env(env);
+-        return true;
++        if (read_env(env) == EF_NO_ERR && env->crc_is_ok && env->status == ENV_WRITE) {
++            return true;
++        }
++        update_env_cache(key, key_len, FAILED_ADDR);
+     }
+ #endif /* EF_ENV_USING_CACHE */
+ 
+     find_ok = find_env_no_cache(key, env);
+ 
++#if (EF_ENV_INDEX_SIZE > 0)
++    /* Remember the outcome, including "not found": the write path looks the key
++     * up before creating it, and that second lookup would otherwise scan the
++     * whole area again. */
++    if (find_ok) {
++        env_index_set(key, key_len, env->addr.start, true);
++    } else {
++        env_index_mark_absent(key, key_len);
++    }
++#endif /* (EF_ENV_INDEX_SIZE > 0) */
++
+ #ifdef EF_ENV_USING_CACHE
+     if (find_ok) {
+         update_env_cache(key, key_len, env->addr.start);
+@@ -954,6 +1186,8 @@
+         /* delete the sector cache */
+         update_sector_cache(addr, addr + SECTOR_SIZE);
+ #endif /* EF_ENV_USING_CACHE */
++        /* every ENV in this sector is gone now (GC / format) */
++        env_index_drop_sector(addr);
+     }
+ 
+     return result;
+@@ -1094,6 +1328,12 @@
+         result = write_status(old_env->addr.start, status_table, ENV_STATUS_NUM, ENV_DELETED);
+ 
+         if (!last_is_complete_del && result == EF_NO_ERR) {
++            /* the node is deleted for good: forget the indexed address */
++            if (key != NULL) {
++                env_index_del(key, strlen(key), old_env->addr.start);
++            } else if (old_env != NULL) {
++                env_index_del(old_env->name, old_env->name_len, old_env->addr.start);
++            }
+ #ifdef EF_ENV_USING_CACHE
+             /* delete the ENV in flash and cache */
+             if (key != NULL) {
+@@ -1175,6 +1415,8 @@
+                 env_addr + ENV_HDR_DATA_SIZE + EF_WG_ALIGN(env->name_len) + EF_WG_ALIGN(env->value_len));
+         update_env_cache(env->name, env->name_len, env_addr);
+ #endif /* EF_ENV_USING_CACHE */
++        /* the node lives at a new address now */
++        env_index_set(env->name, env->name_len, env_addr, true);
+     }
+ 
+     EF_DEBUG("Moved the ENV (%.*s) from 0x%08X to 0x%08X.\n", env->name_len, env->name, env->addr.start, env_addr);
+@@ -1363,6 +1605,10 @@
+         if (result == EF_NO_ERR) {
+             result = write_status(env_addr, env_hdr.status_table, ENV_STATUS_NUM, ENV_WRITE);
+         }
++        /* index it only once the node is complete and marked ENV_WRITE */
++        if (result == EF_NO_ERR) {
++            env_index_set(key, env_hdr.name_len, env_addr, true);
++        }
+         /* trigger GC collect when current sector is full */
+         if (result == EF_NO_ERR && is_full) {
+             EF_DEBUG("Trigger a GC check after created ENV.\n");
+@@ -1719,6 +1965,8 @@
+             EF_DEBUG("Recovery the ENV successful.\n");
+         } else {
+             EF_DEBUG("Warning: Moved an ENV (size %d) failed when recovery. Now will GC then retry.\n", env->len);
++            /* aborted walk: the index is incomplete */
++            env_index_incomplete();
+             return true;
+         }
+     } else if (env->status == ENV_PRE_WRITE) {
+@@ -1726,9 +1974,20 @@
+         /* the ENV has not write finish, change the status to error */
+         //TODO �����쳣������״̬װ��ͼ
+         write_status(env->addr.start, status_table, ENV_STATUS_NUM, ENV_ERR_HDR);
++        /* returning true aborts the walk, so the index stops here: mark it
++         * incomplete and let find_env() fall back to the full scan. */
++        env_index_incomplete();
+         return true;
+     }
+ 
++    /* Build the RAM index as we walk past the nodes: this recovery pass already
++     * reads every ENV header, so indexing here costs no extra flash traffic.
++     * overwrite == false keeps the first live copy of a duplicated key, which is
++     * what the scan-based find_env() would return. */
++    if (env->crc_is_ok && env->status == ENV_WRITE) {
++        env_index_set(env->name, env->name_len, env->addr.start, false);
++    }
++
+     return false;
+ }
+ 
+@@ -1759,7 +2018,9 @@
+     sector_iterator(&sector, SECTOR_STORE_UNUSED, NULL, NULL, check_and_recovery_gc_cb, false);
+ 
+ __retry:
+-    /* check all ENV for recovery */
++    /* a GC retry re-reads every node, so the index is rebuilt from scratch */
++    env_index_reset();
++    /* check all ENV for recovery (also fills the RAM index) */
+     env_iterator(&env, NULL, NULL, check_and_recovery_env_cb);
+     if (gc_request) {
+         gc_collect();
+@@ -1768,6 +2029,20 @@
+ 
+     in_recovery_check = false;
+ 
++#if (EF_ENV_INDEX_SIZE > 0)
++    {
++        size_t i, used = 0;
++
++        for (i = 0; i < EF_ENV_INDEX_SIZE; i++) {
++            if (env_index_table[i].addr != FAILED_ADDR) {
++                used++;
++            }
++        }
++        EF_DEBUG("ENV index: %u keys in %u slots%s\n", (unsigned) used,
++                 (unsigned) EF_ENV_INDEX_SIZE, env_index_ready ? "" : " (full, scans used)");
++    }
++#endif /* (EF_ENV_INDEX_SIZE > 0) */
++
+     /* unlock the ENV cache */
+     ef_port_env_unlock();
+ 

@@ -19,6 +19,7 @@
 // 保留它用于以后 AP shell 可用时调试；这里的 IPC 路径是实际可用入口。
 
 #include <stdint.h>
+#include <stdlib.h>   /* strtol */
 #include <string.h>
 
 #include <os/os.h>
@@ -45,8 +46,15 @@ typedef enum {
     READER_IPC_DIR,
     READER_IPC_AA_ON,
     READER_IPC_AA_OFF,
+    READER_IPC_BAT_REPORT,
+    READER_IPC_BAT_RESET,
+    READER_IPC_BAT_CALIBRATE,   /* 参数放在 s_calib_mv */
     READER_IPC_COUNT,
 } reader_ipc_cmd_t;
+
+/* READER_IPC_BAT_CALIBRATE 的数值参数。单生产者/单消费者，用 volatile
+ * 够用：命令入队后才写这里，消费时才读。 */
+static volatile uint16_t s_calib_mv;
 
 /* 单生产者（IPC 线程）/单消费者（reader cmd 任务）环形队列。 */
 static volatile uint8_t s_queue[READER_IPC_QUEUE_LEN];
@@ -61,6 +69,11 @@ static beken_thread_t s_task;
  * 回调线程里做。 */
 int reader_app_set_aa(int enabled);
 
+/* 电池（app.cpp 里的 C 接口）。 */
+int reader_app_battery_calibrate(int actual_mv);
+int reader_app_battery_reset_calibration(void);
+void reader_app_battery_report(void);
+
 static void reader_ipc_execute(reader_ipc_cmd_t cmd)
 {
     switch (cmd) {
@@ -71,6 +84,23 @@ static void reader_ipc_execute(reader_ipc_cmd_t cmd)
     case READER_IPC_DOUBLE: reader_ui_inject(READER_UI_DOUBLE); break;
     case READER_IPC_STATE:  reader_ui_dump_state(); break;
     case READER_IPC_DIR:    reader_ui_rescan(); break;
+    case READER_IPC_BAT_REPORT:
+        reader_app_battery_report();
+        break;
+    case READER_IPC_BAT_RESET:
+        if (reader_app_battery_reset_calibration() == 0) {
+            BK_LOGI(TAG, "battery calibration reset\r\n");
+        } else {
+            BK_LOGE(TAG, "battery calibration reset failed\r\n");
+        }
+        break;
+    case READER_IPC_BAT_CALIBRATE:
+        if (reader_app_battery_calibrate((int)s_calib_mv) == 0) {
+            BK_LOGI(TAG, "battery calibrated to %umV\r\n", (unsigned)s_calib_mv);
+        } else {
+            BK_LOGE(TAG, "battery calibration failed\r\n");
+        }
+        break;
     case READER_IPC_AA_ON:
         if (reader_app_set_aa(1) == 0) {
             BK_LOGI(TAG, "aa on\r\n");
@@ -151,6 +181,20 @@ static uint32_t reader_ipc_rx_cb(uint8_t *data, uint32_t size, void *param,
         reader_ipc_post(READER_IPC_AA_ON);
     } else if (strcmp(cmd, "aa_off") == 0) {
         reader_ipc_post(READER_IPC_AA_OFF);
+    } else if (strcmp(cmd, "bat") == 0) {
+        reader_ipc_post(READER_IPC_BAT_REPORT);
+    } else if (strcmp(cmd, "batcal:reset") == 0) {
+        reader_ipc_post(READER_IPC_BAT_RESET);
+    } else if (strncmp(cmd, "batcal:", 7) == 0) {
+        /* CP 侧已经校验过是 2000..5000 的十进制数字。 */
+        const long mv = strtol(cmd + 7, NULL, 10);
+        if (mv >= 2000 && mv <= 5000) {
+            s_calib_mv = (uint16_t)mv;
+            reader_ipc_post(READER_IPC_BAT_CALIBRATE);
+        } else {
+            BK_LOGW(TAG, "batcal out of range: %ld\r\n", mv);
+            return BK_FAIL;
+        }
     } else {
         BK_LOGW(TAG, "unknown cmd: %s\r\n", cmd);
         return BK_FAIL;

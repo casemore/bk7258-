@@ -10,9 +10,11 @@
 namespace reader::ui {
 
 // no sleep: device has only a physical power switch and no wake source
-enum class State : uint8_t { MainMenu, FileBrowser, Reader, JumpMenu, ImageViewer, WiFiFileMgr, BleImageRx, Settings, About, Error };
+enum class State : uint8_t { MainMenu, FileBrowser, Reader, JumpMenu, ImageViewer, WiFiFileMgr, Settings, About, Error };
 
-enum class MenuItem : uint8_t { TxtReading, WiFiFileTransfer, BleFileTransfer, Settings, About, Count };
+// 顺序必须与 render_main_menu() 的 items[] 和 touch::menu_rows() 一致：
+// 触摸"点第 N 行"直接把行号 cast 成 MenuItem。
+enum class MenuItem : uint8_t { TxtReading, WiFiFileTransfer, Settings, About, Count };
 
 class StateMachine {
  public:
@@ -50,7 +52,6 @@ class StateMachine {
   void handle_jump_menu(const input::Event& event);
   void handle_image_viewer(const input::Event& event);
   void handle_wifi_file_mgr(const input::Event& event);
-  void handle_ble_receiver(const input::Event& event);
   void handle_settings(const input::Event& event);
   void handle_about(const input::Event& event);
 

@@ -66,16 +66,20 @@ int epd_display(const uint8_t *frame, epd_refresh_mode_t mode);
 typedef void (*epd_partial_busy_hook_t)(void);
 void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
 
-/* 阅读期间保持面板上电。
+/* 显式给面板下电（0x22=0x03 关 ANALOG+CLOCK，约 138ms）。
  *
- * TextAA 用 0x22=0xCC 刷新，低两位不带 ANALOG_OFF|CLOCK_OFF，本身不会下电。
- * hold=true 时刷完不下电，下一次翻页跳过 0x22=0xC0 升压（省约 82ms）。
- * 正常阅读一页 40~70 秒，每次翻页都重新升压纯属浪费；实测长时间带电不影响
- * TextAA 的电荷追踪（median 稳定、无残影）。
+ * ── 下电策略（2026-12 改）──────────────────────────────────────────
+ * TextAA 刷完**不再**下电：0x22=0xCC 本身不带 ANALOG_OFF|CLOCK_OFF，保持
+ * 带电可以让下一次刷新跳过 82ms 的 0x22=0xC0 升压。UI 交互是连续的（翻菜单、
+ * 改设置、翻页），这个开销每次都要付，所以一律保持上电。
  *
- * hold=false 时如果面板还带电，会立刻补一次下电（约 138ms），保证离开阅读
- * 界面后电源轨是关的。所以只在进/出阅读界面时调用，不要放进翻页路径。 */
-void epd_set_hold_power(bool hold);
+ * 唯一的自动下电点是图片通路：epd_display_image_gray4 / epd_display_gray16
+ * 内部的 prepare_custom_gray() 会先下电再做硬件复位（灰度矩阵需要冷启动，
+ * 热复位拉不回 OTP 校准值），图片波形本身用的 0xC7 也带 ANALOG_OFF|CLOCK_OFF。
+ * 也就是说"打开图片之后才自动下电"。
+ *
+ * 本函数保留给调试和未来休眠使用；面板没带电时是空操作。 */
+int epd_power_down(void);
 
 /* ── 图片灰度（4 / 16 级）──────────────────────────────────────
  *

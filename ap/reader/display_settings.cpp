@@ -31,15 +31,25 @@ bool image_gray16_ = false;
 bool image_floyd_dither_ = false;
 float image_gamma_ = 1.0f;
 
-// Loads a single u8 preference into out. Missing key keeps the default.
-reader_err_t load_u8(const char* key, bool* out) {
+// Loads a single u8 preference into out. A missing key keeps the default and is
+// reported through found, so init() can persist it (see seed_default()).
+reader_err_t load_u8(const char* key, bool* out, bool* found) {
   uint8_t value = 0;
+  *found = false;
   const reader_err_t result = pal_kv_get_u8(kNamespace, key, &value);
   if (result == READER_ERR_NOT_FOUND) return READER_OK;
   if (result != READER_OK) return result;
   if (value > 1) return READER_ERR_INVALID_STATE;
   *out = value != 0;
+  *found = true;
   return READER_OK;
+}
+
+// Queues the default value for a key that was never written. See init().
+reader_err_t seed_default(const char* key, uint8_t value, bool* dirty) {
+  const reader_err_t result = pal_kv_set_u8_deferred(kNamespace, key, value);
+  if (result == READER_OK) *dirty = true;
+  return result;
 }
 
 reader_err_t save_u8(const char* key, bool enabled) {
@@ -66,28 +76,68 @@ reader_err_t init() {
   image_floyd_dither_ = false;
   image_gamma_ = 1.0f;
 
-  reader_err_t result = load_u8(kGrayAaKey, &reader_gray_antialias_);
+  /* Keys that were never written cost a full ENV scan on every boot: the RAM
+   * index only speeds up keys that actually exist in flash. Values left at
+   * their default were never saved, so they were the slow ones (inverted and
+   * separator here, face/size in font_settings). Seeding them once turns every
+   * later boot into an index hit. Written through deferred + one commit, and
+   * only for keys that are really absent. */
+  bool seed_dirty = false;
+  bool found = false;
+
+  reader_err_t result = load_u8(kGrayAaKey, &reader_gray_antialias_, &found);
   if (result != READER_OK) return result;
-  result = load_u8(kInvertedKey, &inverted_);
+  if (!found) result = seed_default(kGrayAaKey, 0, &seed_dirty);
   if (result != READER_OK) return result;
-  result = load_u8(kProgressBarKey, &show_progress_bar_);
+
+  result = load_u8(kInvertedKey, &inverted_, &found);
   if (result != READER_OK) return result;
-  result = load_u8(kSeparatorKey, &show_separator_);
+  if (!found) result = seed_default(kInvertedKey, 0, &seed_dirty);
   if (result != READER_OK) return result;
-  result = load_u8(kImageGray16Key, &image_gray16_);
+
+  result = load_u8(kProgressBarKey, &show_progress_bar_, &found);
   if (result != READER_OK) return result;
-  result = load_u8(kImageFloydKey, &image_floyd_dither_);
+  if (!found) result = seed_default(kProgressBarKey, 1, &seed_dirty);
+  if (result != READER_OK) return result;
+
+  result = load_u8(kSeparatorKey, &show_separator_, &found);
+  if (result != READER_OK) return result;
+  if (!found) result = seed_default(kSeparatorKey, 0, &seed_dirty);
+  if (result != READER_OK) return result;
+
+  result = load_u8(kImageGray16Key, &image_gray16_, &found);
+  if (result != READER_OK) return result;
+  if (!found) result = seed_default(kImageGray16Key, 0, &seed_dirty);
+  if (result != READER_OK) return result;
+
+  result = load_u8(kImageFloydKey, &image_floyd_dither_, &found);
+  if (result != READER_OK) return result;
+  if (!found) result = seed_default(kImageFloydKey, 0, &seed_dirty);
   if (result != READER_OK) return result;
 
   uint8_t gamma_tenths = kGammaMinTenths;
   result = load_u8_raw(kImageGammaKey, &gamma_tenths);
-  if (result == READER_ERR_NOT_FOUND) result = READER_OK;
+  if (result == READER_ERR_NOT_FOUND) {
+    gamma_tenths = kGammaMinTenths;
+    result = seed_default(kImageGammaKey, gamma_tenths, &seed_dirty);
+  }
   if (result != READER_OK) return result;
   if (gamma_tenths < kGammaMinTenths || gamma_tenths > kGammaMaxTenths ||
       gamma_tenths % kGammaStepTenths != 0) {
     gamma_tenths = kGammaMinTenths;
   }
   image_gamma_ = static_cast<float>(gamma_tenths) / 10.0f;
+
+  if (seed_dirty) {
+    /* One commit for all seeded keys. Failure here is not fatal: the settings
+     * are already correct in RAM, the next boot just pays the scan again. */
+    const reader_err_t committed = pal_kv_commit();
+    if (committed == READER_OK) {
+      PAL_LOGI(TAG, "seeded missing display defaults to flash");
+    } else {
+      PAL_LOGW(TAG, "cannot seed display defaults: %s", reader_err_name(committed));
+    }
+  }
 
   PAL_LOGI(TAG, "loaded gray_aa=%d inverted=%d progress_bar=%d separator=%d image16=%d floyd=%d gamma=%.1f",
            reader_gray_antialias_, inverted_, show_progress_bar_,
@@ -131,6 +181,13 @@ reader_err_t cycle_image_gamma() {
 bool reader_gray_antialias() { return reader_gray_antialias_; }
 
 reader_err_t set_reader_gray_antialias(bool enabled) {
+  /* reader_app_start() calls apply_aa_setting() with the value it just read
+   * from flash, so this setter runs at every boot with an unchanged value.
+   * Writing it again costs a full EasyFlash commit (~180 ms here) and burns a
+   * flash erase cycle for nothing. The RAM value always mirrors flash, so an
+   * equal request means there is nothing to persist. */
+  if (reader_gray_antialias_ == enabled) return READER_OK;
+
   const reader_err_t result = save_u8(kGrayAaKey, enabled);
   if (result == READER_OK) {
     reader_gray_antialias_ = enabled;
