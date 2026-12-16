@@ -1,10 +1,13 @@
 #include <cassert>
 #include <string>
+#include <string_view>
 
 #include "chapter_detector.h"
 
 int main() {
   using reader::text::is_chapter_title;
+  using reader::text::is_duplicate_title;
+  using reader::text::trim_chapter_title;
 
   assert(is_chapter_title("第一卷 第五话 天使与扫除大作战"));
   assert(is_chapter_title("第五话 天使与扫除大作战"));
@@ -36,5 +39,27 @@ int main() {
   assert(!is_chapter_title("第5章 迷路　　“有人吗？”他喊了一声。"));
   // 分类词后面跟着正文实词（不是空格也不是结束）的，也不是标题。
   assert(!is_chapter_title("第3章的内容他还没看。"));
+
+  // 目录里显示的标题不能带缩进：网文常写 `　　第10章 生命倒计时`。
+  {
+    const std::string_view trimmed = trim_chapter_title("　　第三回 夜谈　\t");
+    assert(trimmed == "第三回 夜谈");
+    assert(trim_chapter_title("   ").empty());
+    assert(trim_chapter_title("").empty());
+  }
+
+  // 单独一行标题，紧接着的正文段落又以同一标题开头（第 10 章那张空白页）：
+  // 后一行是正文，认成标题会让目录多一章并且多一张只有标题的页。
+  {
+    const std::string_view prev = "第10章 生命倒计时";
+    assert(is_duplicate_title(prev, "　　第10章 生命倒计时　　“都手牵手，跟着我，别走散”"));
+    assert(is_duplicate_title(prev, "第10章 生命倒计时"));
+    assert(is_duplicate_title(prev, "第10章 生命倒计时。"));
+    assert(is_duplicate_title(prev, "第10章 生命倒计时“都手牵手…”"));
+    // 只是共用前缀的更长标题不算重复，正文提到上一章也不算。
+    assert(!is_duplicate_title(prev, "第10章 生命倒计时之后的故事"));
+    assert(!is_duplicate_title(prev, "第11章 下一个"));
+    assert(!is_duplicate_title("第9章 鬼域", "第10章 生命倒计时"));
+  }
   return 0;
 }

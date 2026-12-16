@@ -212,6 +212,22 @@ bool has_glued_body(std::string_view line) {
 
 }  // namespace
 
+std::string_view trim_chapter_title(std::string_view line) {
+  while (!line.empty()) {
+    size_t offset = 0;
+    uint32_t codepoint = 0;
+    if (!next_utf8(line, offset, codepoint) || !is_space(codepoint)) break;
+    line.remove_prefix(offset);
+  }
+  size_t offset = 0;
+  size_t end = 0;
+  uint32_t codepoint = 0;
+  while (next_utf8(line, offset, codepoint)) {
+    if (!is_space(codepoint)) end = offset;
+  }
+  return line.substr(0, end);
+}
+
 // Every rule below only accepts a line whose first character is one of these.
 // Checking that first lets the scanner reject the overwhelming majority of
 // body lines after a single codepoint, instead of decoding the whole line three
@@ -238,13 +254,7 @@ bool can_start_chapter_title(uint32_t cp) {
 }
 
 bool is_chapter_title(std::string_view line) {
-  while (!line.empty()) {
-    size_t offset = 0;
-    uint32_t codepoint = 0;
-    next_utf8(line, offset, codepoint);
-    if (!is_space(codepoint)) break;
-    line.remove_prefix(offset);
-  }
+  line = trim_chapter_title(line);
   if (line.empty()) return false;
   {
     // Cheap pre-filter: a title must start with one of the known prefixes, so
@@ -255,24 +265,14 @@ bool is_chapter_title(std::string_view line) {
     if (!can_start_chapter_title(first)) return false;
   }
 
+  // 计数与"最后一个可见字符"一起做：行尾空白已经由 trim_chapter_title() 去掉。
   size_t character_count = 0;
   size_t offset = 0;
-  size_t last_character_offset = 0;
   uint32_t codepoint = 0;
   uint32_t last_codepoint = 0;
   while (next_utf8(line, offset, codepoint)) {
-    if (!is_space(codepoint)) {
-      last_character_offset = offset;
-      last_codepoint = codepoint;
-    }
-  }
-  line = line.substr(0, last_character_offset);
-  if (line.empty()) return false;
-
-  character_count = 0;
-  offset = 0;
-  while (next_utf8(line, offset, codepoint)) {
     if (++character_count > kMaxTitleCharacters) return false;
+    last_codepoint = codepoint;
   }
 
   // 标题以句末标点结尾非常常见：`第1章 论坛里的故事。`、`第25章 你哪来的爸？`
@@ -294,6 +294,48 @@ bool is_chapter_title(std::string_view line) {
   }
 
   return is_chinese_chapter(line) || is_fixed_title(line) || is_english_chapter(line);
+}
+
+bool is_duplicate_title(std::string_view previous_title, std::string_view line) {
+  previous_title = trim_chapter_title(previous_title);
+  line = trim_chapter_title(line);
+  if (previous_title.empty() || line.empty()) return false;
+  if (line.size() <= previous_title.size()) return line == previous_title;
+  if (line.compare(0, previous_title.size(), previous_title) != 0) return false;
+
+  // 前缀对上之后，后面必须真的是"标题与正文的分界"，否则只是另一个更长
+  // 的标题（`第1章 开始` 与 `第1章 开始之后`）——那种要保留。
+  std::string_view rest = line.substr(previous_title.size());
+  size_t offset = 0;
+  size_t spaces = 0;
+  uint32_t codepoint = 0;
+  while (next_utf8(rest, offset, codepoint)) {
+    if (is_space(codepoint)) {
+      ++spaces;
+      rest.remove_prefix(offset);
+      offset = 0;
+      continue;
+    }
+    if (is_sentence_ending(codepoint)) {
+      rest.remove_prefix(offset);
+      offset = 0;
+      continue;
+    }
+    break;
+  }
+  if (rest.empty()) return true;  // 只差句末标点/空白：同一个标题
+  if (spaces >= 2) return true;   // 标题 + 两个以上空白 + 正文
+  // 标题后面直接跟对白（正文段落常这么起头）：`第10章 X “……”`。
+  switch (codepoint) {
+    case 0x201c:  // “
+    case 0x201d:  // ”
+    case 0x300c:  // 「
+    case 0x300e:  // 『
+    case '"':
+      return true;
+    default:
+      return false;
+  }
 }
 
 }  // namespace reader::text

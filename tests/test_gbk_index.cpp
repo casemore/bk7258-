@@ -15,7 +15,8 @@
 //   4. pages in the middle of the book are full (a transcode-window edge must
 //      never end a page);
 //   5. chapter titles are found by the GBK scanner, and their offsets are page
-//      starts;
+//      starts -- 并且"下一段又以同样标题开头"的正文段不会被当成新章节
+//      （目录里凭空多一章，标题页后面再跟一张几乎空白的页）；
 //   6. a second open reuses the saved .ridx instead of rebuilding.
 //
 // Build: see run_host_tests.sh (test_gbk_index).
@@ -52,6 +53,9 @@ const char* const kBodyChars[] = {
 };
 constexpr char kComma[] = "\xa3\xac";
 constexpr char kPeriod[] = "\xa1\xa3";
+constexpr char kFullSpace[] = "\xa1\xa1";   // U+3000
+constexpr char kLeftQuote[] = "\xa1\xb0";   // “
+constexpr char kRightQuote[] = "\xa1\xb1";  // ”
 
 // A GBK book: chapter titles + many short paragraphs, so pagination produces
 // hundreds of pages and several transcode windows (the window starts at 4 KiB
@@ -70,6 +74,32 @@ std::string make_book(size_t chapters, size_t paragraphs_per_chapter) {
     out += kBodyChars[2];
     out += kBodyChars[3];
     out += "\r\n";
+
+    // 版式复刻（《神秘复苏》第 10 章）：下一段又以同样的标题开头再加对白。
+    // 这一行是正文；只按单行规则判会被当成标题 —— 目录多一章，并且在标题
+    // 那一页排完一行就"新章节换页"，留下一张几乎是空白的页。
+    out += kFullSpace;
+    out += kFullSpace;
+    out += kDi;
+    out += std::to_string(c + 1);
+    out += kZhang;
+    out += ' ';
+    out += kBodyChars[0];
+    out += kBodyChars[1];
+    out += kBodyChars[2];
+    out += kBodyChars[3];
+    out += kFullSpace;
+    out += kFullSpace;
+    out += kLeftQuote;
+    out += kBodyChars[4];
+    out += kBodyChars[5];
+    out += kComma;
+    out += kBodyChars[5];
+    out += kBodyChars[4];
+    out += kPeriod;
+    out += kRightQuote;
+    out += "\r\n";
+
     for (size_t p = 0; p < paragraphs_per_chapter; ++p) {
       // 长度有变化，行/页边界才会落在不同偏移上。
       const size_t chars = 14 + (c * 7 + p * 5) % 19;
@@ -236,12 +266,33 @@ int main(int argc, char** argv) {
   assert(reader.page_count() > 100);
 
   // Chapter titles found by scan_chapters_gbk(), and each one starts a page.
+  // 数量必须正好是 kChapters：每章那行"标题 + 对白"的正文段不能被算成章节。
   assert(reader.chapters().size() == kChapters);
   for (const auto& chapter : reader.chapters()) {
     assert(!chapter.title.empty());
     // 标题必须是 "第N章 ..."（已经是 UTF-8）
     assert(chapter.title.compare(0, 3, "第") == 0);
-    assert(reader.page_offset(chapter.page) == chapter.offset);
+    // 目录里显示的标题不能带缩进/尾随空白。
+    assert(chapter.title == std::string(reader::text::trim_chapter_title(chapter.title)));
+    // 页边界可以落在标题前的空行上（那一页刚好排满），所以是"不晚于"。
+    assert(reader.page_offset(chapter.page) <= chapter.offset);
+
+    // 章节页：第一行可见内容就是标题，并且后面还有正文 —— 只剩标题一行就是
+    // "第10章那张几乎空白的页"。
+    std::string page;
+    assert(reader.read_page(chapter.page, page) == READER_OK);
+    size_t begin = 0;
+    while (begin + 1 < page.size() && page[begin] == '\r' && page[begin + 1] == '\n') begin += 2;
+    assert(page.compare(begin, chapter.title.size(), chapter.title) == 0);
+    size_t lines = 0;  // 行尾都是 CRLF
+    for (size_t i = 0; i < page.size(); ++i) {
+      if (page[i] == '\n') ++lines;
+    }
+    if (lines < 3) {
+      std::printf("chapter page %u holds only %zu lines: %.60s\n", chapter.page, lines,
+                  page.c_str());
+      assert(false);
+    }
   }
 
   // Invariant the window walk can break: page spans must stay inside the read

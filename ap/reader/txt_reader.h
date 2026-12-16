@@ -93,6 +93,9 @@ class Reader {
   void scan_chapters(const uint8_t* data, size_t size, uint64_t base_offset);
   void scan_chapters_utf16(const uint8_t* data, size_t size, uint64_t base_offset, bool is_le);
   void scan_chapters_gbk(const uint8_t* data, size_t size, uint64_t base_offset);
+  // 三种扫描器共用的入库口：去掉标题首尾空白，并丢掉"上一章标题的正文复述"
+  // （单独一行标题后面那段又以同样标题开头的正文）。
+  void record_chapter(uint64_t offset, std::string_view utf8_line);
   void map_chapters_to_pages(const index_format::OffsetVector& offsets);
   std::string index_path() const;
 

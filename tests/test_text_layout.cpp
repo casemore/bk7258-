@@ -102,6 +102,32 @@ int main() {
     assert(page.consumed_bytes > 0);
   }
   {
+    // 同一章把标题又抄一遍当正文段落开头（《神秘复苏》第 10 章就是这样）：
+    //   第二章 一二
+    //   　　第二章 一二　　“三四五。”
+    // 第二行是正文。以前它也是"章节标题"，于是第一页排完标题就换页，留下
+    // 一张几乎空白的页。现在这一行与原标题相同时按正文继续排。
+    constexpr std::string_view text =
+        "第二章 一二\n"
+        "　　第二章 一二　　“三四五。”\n";
+    auto cfg = config(200, 36);
+    cfg.break_before_chapter = true;
+    const auto page = reader::layout::layout_page(text, font, cfg);
+    assert(page.lines.size() == 2);
+    assert(!page.ended_at_chapter_break);
+    assert(page.consumed_bytes == text.size());
+
+    // 真正的新章节仍然整页换页，不受上面那条影响。
+    constexpr std::string_view chapters =
+        "第二章 一二\n"
+        "三四五。\n"
+        "第三章 一二\n";
+    const auto first = reader::layout::layout_page(chapters, font, cfg);
+    assert(first.lines.size() == 2);
+    assert(first.ended_at_chapter_break);
+    assert(first.consumed_bytes == std::string_view("第二章 一二\n三四五。\n").size());
+  }
+  {
     // Without the flag (how the renderer lays out an already indexed page) the
     // title is placed wherever it falls, so rendering never drops content.
     constexpr std::string_view text = "A\nB\n第二章 一\nC\n";

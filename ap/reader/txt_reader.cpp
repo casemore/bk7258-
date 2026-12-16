@@ -284,6 +284,16 @@ codec::Encoding detect_sample_encoding(pal_file_t* file) {
   return guess;
 }
 
+void Reader::record_chapter(uint64_t offset, std::string_view utf8_line) {
+  // 网文里"单独一行标题 + 下一段又以同一标题开头"极常见（第 10 章就是：
+  // `第10章 生命倒计时` 的下一行是 `　　第10章 生命倒计时　　“都手牵手…”`）。
+  // 后一行是正文，认成标题会让目录多出一章，并且标题页后紧跟一张几乎空白的页。
+  if (!chapters_.empty() && is_duplicate_title(chapters_.back().title, utf8_line)) {
+    return;
+  }
+  chapters_.push_back({offset, 0, std::string(trim_chapter_title(utf8_line))});
+}
+
 void Reader::scan_chapters(const uint8_t* data, size_t size, uint64_t base_offset) {
   size_t pos = 0;
   // Chapter titles are only ever line starts, and a block begins at an
@@ -314,7 +324,7 @@ void Reader::scan_chapters(const uint8_t* data, size_t size, uint64_t base_offse
 
     const std::string_view line(reinterpret_cast<const char*>(data + line_start), line_end - line_start);
     if (is_chapter_title(line)) {
-      chapters_.push_back({base_offset + line_start, 0, std::string(line)});
+      record_chapter(base_offset + line_start, line);
     }
   }
 }
@@ -376,7 +386,7 @@ void Reader::scan_chapters_utf16(const uint8_t* data, size_t size, uint64_t base
       codec::transcode_utf16_to_utf8(data + line_start, line_raw_size,
                                       is_le, false, utf8_line);
       if (is_chapter_title(utf8_line)) {
-        chapters_.push_back({base_offset + line_start, 0, utf8_line});
+        record_chapter(base_offset + line_start, utf8_line);
       }
     }
   }
@@ -428,7 +438,7 @@ void Reader::scan_chapters_gbk(const uint8_t* data, size_t size,
     utf8_line.clear();
     codec::transcode_gbk_to_utf8(data + line_start, line_end - line_start, utf8_line);
     if (is_chapter_title(utf8_line)) {
-      chapters_.push_back({base_offset + line_start, 0, utf8_line});
+      record_chapter(base_offset + line_start, utf8_line);
     }
   }
 }

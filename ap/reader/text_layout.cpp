@@ -159,6 +159,9 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
   // spaces (a blank line between paragraphs) does not count: see the chapter
   // title check below.
   bool has_visible_text = false;
+  // 上一行如果是章节标题，记下它在 utf8 里的起点。用来识别"同一章把标题又
+  // 抄一遍当正文段落开头"的那一行（见下面的 is_duplicate_title 检查）。
+  size_t previous_title_start = std::string_view::npos;
   while (cursor < utf8.size() && lines < max_lines) {
     // EPUB cache markers. They are only recognised at a line start; the cache
     // writer always puts them there, and mid-line control bytes stay text.
@@ -217,12 +220,32 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
     // drew as a blank page -- one before every chapter that followed a blank
     // line. Breaking is only worthwhile when the page would otherwise keep
     // text the reader can see.
-    if (!config.markers && config.break_before_chapter && has_visible_text &&
-        is_chapter_title_line(utf8, cursor)) {
-      // This page is finished, not truncated: the caller must advance to the
-      // title instead of buffering more input and retrying the same page.
-      page.ended_at_chapter_break = true;
-      break;
+    // Whether this line starts a chapter. Computed even on the first line of a
+    // page (where no break is needed) because the NEXT line has to know whether
+    // it merely repeats this title as body text.
+    const bool starts_chapter_title =
+        !config.markers && config.break_before_chapter && is_chapter_title_line(utf8, cursor);
+    // 有的书在同一章里把标题又抄一遍当作正文段落的开头：
+    //   第10章 生命倒计时
+    //   　　第10章 生命倒计时　　“都手牵手，跟着我，别走散……”
+    // 第二行是正文。把它当成新章节，标题那一页就只剩一行字，读起来是一张几乎
+    // 空白的页（实测《神秘复苏》第 10 章）。
+    bool repeats_previous_title = false;
+    if (starts_chapter_title && has_visible_text) {
+      const std::string_view previous_title =
+          previous_title_start == std::string_view::npos
+              ? std::string_view()
+              : utf8.substr(previous_title_start,
+                            title_line_end(utf8, previous_title_start) - previous_title_start);
+      const std::string_view this_line =
+          utf8.substr(cursor, title_line_end(utf8, cursor) - cursor);
+      repeats_previous_title = text::is_duplicate_title(previous_title, this_line);
+      if (!repeats_previous_title) {
+        // This page is finished, not truncated: the caller must advance to the
+        // title instead of buffering more input and retrying the same page.
+        page.ended_at_chapter_break = true;
+        break;
+      }
     }
 
     // Take a line from the previous page instead of constructing a fresh one,
@@ -335,6 +358,8 @@ void layout_page_into(Page& page, std::string_view utf8, const font::Font& font,
     ++lines;
     at_line_start = ended_with_newline;
     if (line_has_visible) has_visible_text = true;
+    previous_title_start =
+        starts_chapter_title && !repeats_previous_title ? line_start : std::string_view::npos;
   }
 
   // A page that held only invisible chapter markers (an empty chapter, or a
