@@ -48,6 +48,31 @@ void pal_net_close(pal_net_fd_t fd);
 /** 唤醒阻塞在 recv 上的对端（用于停止服务）。 */
 void pal_net_shutdown(pal_net_fd_t fd);
 
+/*
+ * 网络侧诊断快照。
+ *
+ * WiFi 传书慢的时候，"是我们读写慢"和"空口/对端慢"必须分得开：写盘耗时
+ * 上层自己就能统计，接收侧只有这里能看到 pbuf 分配失败的累计次数 ——
+ * lwIP 一旦分配失败就直接丢包，对端只能等 RTO 重传，拥塞窗口随即塌掉，
+ * 表现就是"每次只收到几 KB、几十上百毫秒才来一批"。
+ *
+ * 注意：API 里 `bk_wifi_ap_get_sta_list()` 只声明未实现（预编译的 WiFi 库
+ * 里没有该符号），所以这里取不到 RSSI，空口质量只能靠外部手段判断。
+ */
+typedef struct {
+    uint32_t mem_err;   /**< lwIP 累计分配失败次数（三种原因之和） */
+    uint32_t rx_err;    /**< 其中 RX 额度（MEM_MAX_RX_SIZE）拒绝的次数 */
+    uint32_t tx_err;    /**< 其中 TX 额度（MEM_MAX_TX_SIZE）拒绝的次数 */
+    uint32_t used;      /**< 当前 lwIP 已记账字节数（上限 MEM_SIZE） */
+    uint32_t rx_used;   /**< 其中 RX 部分 */
+    uint32_t tx_used;   /**< 其中 TX 部分 */
+    uint32_t heap_free; /**< os_malloc 堆剩余 */
+    uint32_t psram_free;/**< PSRAM 堆剩余 */
+} pal_net_diag_t;
+
+/** 取一份诊断快照；失败时清零。 */
+void pal_net_get_diag(pal_net_diag_t *out);
+
 #ifdef __cplusplus
 }
 #endif

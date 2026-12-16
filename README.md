@@ -562,7 +562,7 @@ make bk7258 PROJECT=reader
 
 ### 对 SDK 的修改
 
-全部 7 处，均已在文件内标注 `MODIFIED BY READER PROJECT`，补丁见 `patches/`：
+全部 8 处，均已在文件内标注 `MODIFIED BY READER PROJECT`，补丁见 `patches/`：
 
 | 补丁 | 文件 | 修改 |
 | --- | --- | --- |
@@ -573,6 +573,7 @@ make bk7258 PROJECT=reader
 | `0005` | `ap/middleware/driver/sdio_host/sdio_host_driver.c` | CRC 失败日志限流（前 4 次全打，之后每 32 次） |
 | `0006` | `ap/middleware/soc/bk7258_ap/bk7258_ap_bsp.ld` | `.init_array` 改为无条件 `KEEP()`（原来只在 `CONFIG_GCOV` 下保留，导致 C++ 全局构造函数从不执行） |
 | `0007` | `ap/components/easy_flash/easy_flash_V4.X/{inc/ef_cfg.h, src/ef_env.c}` | `ENV_AREA_SIZE` 8K→64K（与 `easyflash_ap` 分区一致）；再加一张 RAM 索引，把每次 ENV 查找从"全扫 64K"降到 O(1) |
+| `0008` | `ap/middleware/driver/sd_card/sd_card_driver.c` | "连续读写"标记提到文件作用域并在 deinit / 传输失败后复位。原来它是函数内 static，一次写失败后仍停在 WRITING，下一次写会跳过 CMD25 把数据白推进 FIFO，于是这个文件后续每次写都失败 —— 也就是"WiFi 传书传到一半就报错" |
 
 `0007` 的索引只是"提示"而不是真相来源：每次命中都要经 `read_env()` 校验
 magic / CRC32 / `ENV_WRITE` / 键名，校验失败就丢掉该条目并退回原来的全量扫描

@@ -34,17 +34,38 @@ CONFIG_WIFI_SOFTAP=y
 CONFIG_BK_NETIF=y
 CONFIG_NETIF_LWIP=y
 
-# lwIP 窗口调大：实测手机上传时，默认 21.9 KB 的接收窗口在约 17 ms 往返下
-# 把速率压到 1.2 MB/s，而且"收"和"写 SD"完全串行（写盘时手机干等）。
-# 49 KB 窗口可以让手机在 64 KB 落盘（约 24 ms）期间继续灌数据，
-# 目标是把带宽×延迟积和卡写速（2.7 MB/s）对齐。
-# RWND 相关内存跟着放大，否则 MEM_MAX_RX_SIZE 会先把窗口掐住。
-CONFIG_LWIP_TCP_WND=49152
-CONFIG_LWIP_TCP_SND_BUF=32768
-# lwIP 的 sanity check 要求 SND_QUEUELEN >= 2*SND_BUF/MSS = 2*32768/1400 ≈ 47
+# ── 接收窗口 32768：这个数由**内部 SRAM**决定，不是由带宽×延迟决定 ──
+#
+# 实测（12.9 MB 文件）：窗口 32768 → 1472 KB/s 稳定传完；
+# 窗口 65535 → 吞吐在 900 KB/s 与 0 之间来回跳，最后卡住 30 s 报
+# “网络中断或超时”。原因在内存，而且是两套互相独立的堆，很容易看错：
+#
+#   1) lwIP 自己的记账预算：MEM_LIBC_MALLOC=1 时 mem.c 里有
+#      `if (lwip_stats.mem.used + size > MEM_SIZE) return NULL;`
+#      这是纯记账（MEM_SIZE 不占 BSS，抬高它零成本），但它**不是**瓶颈；
+#   2) pbuf 的真正来源：os_malloc → FreeRTOS **内部 SRAM** 堆
+#      (xPortGetFreeHeapSize)，和 psram_malloc 用的 PSRAM 堆
+#      (xPortGetPsramFreeHeapSize) 是两个独立堆。全机 SRAM 只有 344 KB
+#      区域，静态数据已占 204 KB。
+#
+# 接收一个 N 字节窗口需要 N/1400 个 pbuf（每个约 1.6 KB）：
+#   65535 → ≈47 个 ≈75 KB SRAM，装不下 → pbuf_alloc 返回 NULL →
+#           lwIP 直接丢包 → 对端等 RTO 重传 → 拥塞窗口塌掉；
+#   32768 → ≈23 个 ≈37 KB，放得下。
+# 日志里的判据很直观：err 计数持续上涨、`heap` 掉到 10 K 上下就是这种情况。
+#
+# 要把窗口再往上抬，得先把 pbuf 挪到 PSRAM（覆写 mem_clib_malloc →
+# psram_malloc），前提是确认 WiFi 发送路径不直接 DMA pbuf 内存。
+CONFIG_LWIP_TCP_WND=32768
+# 本机只发小响应（JSON / 状态码），发送缓冲不需要大；让出内存给接收侧。
+CONFIG_LWIP_TCP_SND_BUF=16384
+# lwIP 的 sanity check 要求 SND_QUEUELEN >= 2*SND_BUF/MSS = 2*16384/1400 ≈ 24
 CONFIG_LWIP_TCP_SND_QUEUELEN=64
-CONFIG_LWIP_MEM_SIZE=81920
-CONFIG_LWIP_MEM_MAX_RX_SIZE=65536
+
+# MEM_SIZE 是 lwIP 记账预算（见上），不是静态数组；抬到 Kconfig 上限
+# 让它不要先于真正的 SRAM 耗尽而报错。RX/TX 分项限额同理。
+CONFIG_LWIP_MEM_SIZE=150000
+CONFIG_LWIP_MEM_MAX_RX_SIZE=120000
 CONFIG_LWIP_MEM_MAX_TX_SIZE=49152
 
 # ---------- PSRAM ----------

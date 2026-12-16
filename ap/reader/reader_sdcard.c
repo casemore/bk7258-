@@ -22,6 +22,10 @@
 #define TAG "reader.sd"
 
 static bool s_mounted = false;
+/* bk_sd_card_get_card_size() 每次调用都会把整张 CSD 重新解一遍，而且
+ * SDSC 卡（read_bl_len>9）还会打一条 W 级日志。容量在挂载后不会变，
+ * 缓存住即可 —— 以前每次 /api/status 都要解一次，串口上全是这行警告。 */
+static uint64_t s_capacity_bytes = 0;
 
 int reader_sdcard_mount(void)
 {
@@ -43,9 +47,10 @@ int reader_sdcard_mount(void)
     }
 
     uint32_t sectors = bk_sd_card_get_card_size();
+    s_capacity_bytes = (uint64_t)sectors * 512ull;
     BK_LOGI(TAG, "SD card ready: %u sectors (%u MB) at %s" CRLF,
             sectors,
-            (uint32_t)((uint64_t)sectors * 512u / (1024u * 1024u)),
+            (uint32_t)(s_capacity_bytes / (1024u * 1024u)),
             READER_SD_MOUNT_POINT);
 
     /* 40MHz 是实测读写都通过的档位；53M 只能读不能写。 */
@@ -67,6 +72,7 @@ int reader_sdcard_unmount(void)
         return -1;
     }
     s_mounted = false;
+    s_capacity_bytes = 0;
     return 0;
 }
 
@@ -80,7 +86,10 @@ uint64_t reader_sdcard_capacity_bytes(void)
     if (!s_mounted) {
         return 0;
     }
-    return (uint64_t)bk_sd_card_get_card_size() * 512ull;
+    if (s_capacity_bytes == 0) {
+        s_capacity_bytes = (uint64_t)bk_sd_card_get_card_size() * 512ull;
+    }
+    return s_capacity_bytes;
 }
 
 uint64_t reader_sdcard_free_bytes(void)

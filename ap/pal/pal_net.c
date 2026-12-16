@@ -13,8 +13,10 @@
 
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
+#include <lwip/stats.h>
 
 #include "pal_log.h"
+#include "pal_mem.h"
 
 #define TAG "pal.net"
 
@@ -148,4 +150,28 @@ void pal_net_shutdown(pal_net_fd_t fd)
     if (fd >= 0) {
         (void)shutdown(fd, SHUT_RDWR);
     }
+}
+
+void pal_net_get_diag(pal_net_diag_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->heap_free = (uint32_t)pal_internal_free_size();
+    out->psram_free = (uint32_t)pal_psram_free_size();
+
+#if LWIP_STATS && MEM_STATS
+    /* err 是三个来源之和：全局预算（MEM_SIZE）、RX 额度、TX 额度，以及
+     * 真正的 os_malloc 失败。只看总数分不清是哪一种，所以把 rx_err /
+     * tx_err / used / rx_used / tx_used 一起拿出来。 */
+    out->mem_err = (uint32_t)lwip_stats.mem.err;
+#if MEM_TRX_DYNAMIC_EN
+    out->rx_err = (uint32_t)lwip_stats.mem.rx_err;
+    out->tx_err = (uint32_t)lwip_stats.mem.tx_err;
+    out->used = (uint32_t)lwip_stats.mem.used;
+    out->rx_used = (uint32_t)lwip_stats.mem.rx_used;
+    out->tx_used = (uint32_t)lwip_stats.mem.tx_used;
+#endif
+#endif
 }

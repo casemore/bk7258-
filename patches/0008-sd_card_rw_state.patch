@@ -1,0 +1,105 @@
+Subject: [PATCH 8/8] sd_card: invalidate continuous-RW state on failure
+
+READER project patch for Beken Armino AVDK SMP v3.0.1.
+Target file: ap/middleware/driver/sd_card/sd_card_driver.c
+Applied after 0004-sd_card_driver.patch.
+
+Why: sd_card_check_continious_rw() keeps two function-local statics
+(s_baked_state / s_baked_addr) recording "the last transfer ended here".
+When the next request starts exactly at that address the driver skips
+CMD25/CMD18 and just pushes the payload into the SDIO FIFO.
+
+They were only ever updated inside that function, and nothing reset them.
+So after ONE failed write the state still says WRITING while s_baked_addr has
+already advanced as if the transfer had succeeded. The next write is judged
+"continuous", CMD25 is skipped, the card is not in write mode, the data is
+dropped, and every following write fails too. disk_write retries 3 times (each
+with a full bk_sd_card_deinit()/init()), then f_write returns a short count and
+the upload reports 507 "SD card write failed / out of space". One glitch thus
+destroys the rest of the file -- the "dies halfway through" report.
+
+Fix: move both states to file scope, add sd_card_reset_rw_state(), and call it
+from bk_sd_card_deinit(), after a failed write_fifo and after a failed
+read_blks_fifo. Each failure path also sends the CMD12 that was skipped.
+
+--- a/ap/middleware/driver/sd_card/sd_card_driver.c
++++ b/ap/middleware/driver/sd_card/sd_card_driver.c
+@@ -63,6 +63,29 @@
+ }sdcard_rw_state_t;
+ 
+ static sdcard_rw_state_t sd_card_check_continious_rw(sdcard_rw_ops_t ops, uint32_t addr, uint32_t blk_cnt);
++
++/* READER 改动（2026-12）：把"连续读写"标记从函数内 static 提到文件作用域。
++ *
++ * SDIO 驱动为省掉 CMD12，会记住上一次传输的结束地址；地址接得上就不再发
++ * CMD25/CMD18，直接把数据推进 FIFO。问题是这两个状态原先只在本函数里更新，
++ * 出错或 deinit 时没有任何地方能复位它们：
++ *
++ *   一次写失败 -> s_baked_state 仍停在 WRITING、s_baked_addr 已按"成功"
++ *   前进 -> 下一次写被判为"连续"，跳过 CMD25 -> 卡没进写状态，整段数据
++ *   推给 FIFO 被丢弃 -> 之后每一次写都失败 -> disk_write 重试 3 次后
++ *   f_write 短写 -> 上传报 507「SD 卡写入失败或空间不足」。
++ *
++ * 也就是说一次抖动会毁掉这个文件剩下的全部内容，正是"传到一半就报错"。
++ * 现在由 sd_card_reset_rw_state() 在初始化、反初始化、以及任何一次传输
++ * 失败后统一作废。 */
++static sdcard_rw_state_t s_baked_state = SDCARD_RW_STATE_INITIALIZED;
++static uint32_t s_baked_addr = 0xffffffff;
++
++static void sd_card_reset_rw_state(void)
++{
++	s_baked_state = SDCARD_RW_STATE_INITIALIZED;
++	s_baked_addr = 0xffffffff;
++}
+ #endif
+ 
+ #define SD_CARD_MAX_VOLT_TRIAL_COUNT    0xff
+@@ -1169,6 +1192,12 @@
+ 
+ 	BK_RETURN_ON_ERR(bk_sdio_host_deinit());
+ 	os_memset(&s_sd_card_obj, 0, sizeof(s_sd_card_obj));
++	/* 卡的内部状态已经重置，连续读写标记也必须作废：否则重新 init 之后
++	 * 第一次写会被误判成"接上一次的地址"，跳过 CMD25。 */
++#if CONFIG_SDIO_V2P0
++	sd_card_reset_rw_state();
++#endif
++#if CONFIG_SDCARD_OPS_TRACE_EN
+ 	s_sdcard_sw_status.init = 0;
+ 	s_sdcard_sw_status.deinit = 2;
+ #endif
+@@ -1311,8 +1340,7 @@
+ {
+ 	uint32_t int_level = 0;
+ 	sdcard_rw_state_t current_state = SDCARD_RW_STATE_INITIALIZED;
+-	static sdcard_rw_state_t s_baked_state = SDCARD_RW_STATE_INITIALIZED;	//baked the state of "complete current operation"
+-	static uint32_t s_baked_addr = 0xffffffff;	//invalid last address
++	/* 状态本身在文件作用域，见文件头 sd_card_reset_rw_state() 的说明。 */
+ 
+ #if 0	//just debug
+ 	static uint32_t s_continious_cnt = 0;
+@@ -1528,6 +1556,13 @@
+ 	bk_sdio_host_config_data(&data_config);
+ 
+ 	error_state = bk_sdio_host_write_fifo(data, data_config.data_len);
++	if (error_state != BK_OK) {
++		/* 传输失败：卡可能还停在接收数据的状态、CMD12 也没发过。连续写
++		 * 标记必须作废，否则下一次写会跳过 CMD25，把整段数据白推进 FIFO，
++		 * 从此这个文件的每一次写都失败（见 sd_card_reset_rw_state 的说明）。 */
++		(void)sd_card_cmd_stop_transmission();
++		sd_card_reset_rw_state();
++	}
+ 
+ #if CONFIG_SDCARD_OPS_TRACE_EN
+ 	s_sdcard_sw_status.write = 4;
+@@ -1633,6 +1668,11 @@
+ 
+ 	//read data from SDIO to buffer
+ 	error_state = bk_sdio_host_read_blks_fifo(data, block_num);
++	if (error_state != BK_OK) {
++		/* 同写入路径：失败后连续读标记作废，下一次读必须重新发 CMD18。 */
++		(void)sd_card_cmd_stop_transmission();
++		sd_card_reset_rw_state();
++	}
+ 
+ #if CONFIG_SDCARD_OPS_TRACE_EN
+ 	s_sdcard_sw_status.read = 4;

@@ -51,11 +51,16 @@ constexpr size_t kMaxHeaderBytes = 8 * 1024;
 constexpr size_t kMaxLineBytes = 1024;
 constexpr size_t kMaxUploadBytes = 256u * 1024u * 1024u;
 constexpr uint64_t kReserveBytes = 256u * 1024u;
-constexpr uint32_t kClientIdleTimeoutMs = 15000;
+constexpr uint32_t kClientIdleTimeoutMs = 30000;
 constexpr uint32_t kClientConnectedGraceMs = 30000;
 /* 状态上报粒度：每 512KB 重绘一次墨水屏。128KB 时传 6MB 会触发 52 次
- * 整屏局刷（每次 BUSY 约 550ms），白白占掉半分钟。 */
+ * 整屏局刷（每次 BUSY 约 550ms），白白占掉半分钟。
+ *
+ * 光有字节阈值还不够：这块卡写盘慢的时候，512KB 可能不到 1s 就走完了，
+ * 于是又变成每秒钟刷一次屏。再加一个最小时间间隔 —— 墨水屏一行进度不值得
+ * 几百毫秒的刷新，更不值得和 SDIO/PSRAM 抢带宽。 */
 constexpr uint32_t kProgressReportBytes = 512u * 1024u;
+constexpr uint32_t kProgressMinIntervalMs = 2000;
 constexpr size_t kFileWriteChunk = 32u * 1024u;  // FatFS 单次写入上限
 constexpr size_t kMaxJsonBodyBytes = 4u * 1024u;  // mkdir/rename/delete 的 JSON 上限
 constexpr size_t kMaxListEntries = 200;           // 单目录列表上限
@@ -189,6 +194,17 @@ struct Conn {
   uint32_t recv_calls = 0;
   uint32_t recv_bytes = 0;
   uint32_t recv_ms = 0;
+  /* 空闲超时按"最后一次真正收到字节"计时。以前是把每次 1s 的 socket 超时
+   * 累加 1000ms，一旦驱动层的实际超时不是 1s（或中途被信号打断），这个
+   * 计数就和墙钟对不上，15s 的判定会提前或延后触发。 */
+  uint32_t last_rx_ms = 0;
+  /* 接收侧形态统计：区分"对端一直喂小块"（空口/拥塞窗口）和"一阵一阵
+   * 地断"（窗口卡住）。见 trace_rx()。 */
+  uint32_t recv_ok = 0;
+  uint32_t recv_idle = 0;
+  uint32_t recv_max = 0;
+  uint32_t trace_ms = 0;
+  uint32_t trace_bytes = 0;
 
   size_t buffered() const { return len - pos; }
   size_t body_unread() const { return body_total - body_consumed; }
@@ -208,21 +224,28 @@ struct Conn {
     if (want > available) want = available;
     if (want == 0) return false;
 
-    uint32_t idle_ms = 0;
     for (;;) {
       if (g_stop) return false;
       const uint32_t t0 = pal_now_ms();
       const int n = pal_net_recv(fd, buf + len, want);
-      recv_ms += pal_now_ms() - t0;
+      const uint32_t now = pal_now_ms();
+      recv_ms += now - t0;
       ++recv_calls;
       if (n > 0) {
         len += static_cast<size_t>(n);
         recv_bytes += static_cast<uint32_t>(n);
+        last_rx_ms = now;
+        ++recv_ok;
+        if (static_cast<uint32_t>(n) > recv_max) {
+          recv_max = static_cast<uint32_t>(n);
+        }
         return true;
       }
       if (n == 0) return false;  // 对端关闭
-      idle_ms += 1000;           // pal_net_recv 的 socket 超时是 1 秒
-      if (idle_ms >= kClientIdleTimeoutMs) return false;
+      ++recv_idle;
+      if (static_cast<uint32_t>(now - last_rx_ms) >= kClientIdleTimeoutMs) {
+        return false;
+      }
     }
   }
 
@@ -242,6 +265,54 @@ struct Conn {
     return true;
   }
 };
+
+/* 每 2 秒打一条接收侧形态摘要。判读方法：
+ *
+ *   * 每次 recv 只拿到几 KB、且 idle（1s 超时）计数为 0
+ *     → 对端一直小步喂数据，典型的空口丢包把拥塞窗口压在 3~4 个 MSS；
+ *   * 大块数据之间夹着大量 idle
+ *     → 是我们这边的接收窗口没开（内存不足丢包 / 收包路径被卡住），
+ *       配合第二行的 lwip err / heap 读数确认。
+ *
+ * 写盘侧的数字在 upload / upload aborted 那两条汇总里，两边一对比就知道
+ * 瓶颈在空口还是在 SD。 */
+void trace_rx(Conn &conn) {
+  const uint32_t now = pal_now_ms();
+  if (conn.trace_ms == 0) {
+    conn.trace_ms = now;
+    conn.trace_bytes = conn.recv_bytes;
+    return;
+  }
+  const uint32_t span = now - conn.trace_ms;
+  if (span < 2000) return;
+
+  const uint32_t delta = conn.recv_bytes - conn.trace_bytes;
+  conn.trace_ms = now;
+  conn.trace_bytes = conn.recv_bytes;
+
+  pal_net_diag_t diag;
+  pal_net_get_diag(&diag);
+  const uint32_t avg = (conn.recv_ok != 0) ? (conn.recv_bytes / conn.recv_ok) : 0;
+  PAL_LOGI(TAG,
+           "rx %u B / %u ms = %u KB/s | reads %u ok (avg %u, max %u) / %u idle",
+           static_cast<unsigned>(delta), static_cast<unsigned>(span),
+           static_cast<unsigned>(delta * 1000ull / (span != 0 ? span : 1) / 1024ull),
+           static_cast<unsigned>(conn.recv_ok), static_cast<unsigned>(avg),
+           static_cast<unsigned>(conn.recv_max),
+           static_cast<unsigned>(conn.recv_idle));
+  /* 第二行专看 lwIP 记账：err 停在原地才算真的不丢包了；
+   * used 逼近 MEM_SIZE 或 rx_used 逼近 MAX_RX → 预算不够；
+   * heap/psram 逼近 0 → 是真的堆耗尽（而不是记账上限）。 */
+  PAL_LOGI(TAG,
+           "lwip used %u/%u (rx %u/%u tx %u) | err %u (rx %u tx %u) | heap %uK psram %uK",
+           static_cast<unsigned>(diag.used), 150000u,
+           static_cast<unsigned>(diag.rx_used), 120000u,
+           static_cast<unsigned>(diag.tx_used),
+           static_cast<unsigned>(diag.mem_err), static_cast<unsigned>(diag.rx_err),
+           static_cast<unsigned>(diag.tx_err),
+           static_cast<unsigned>(diag.heap_free / 1024u),
+           static_cast<unsigned>(diag.psram_free / 1024u));
+}
 
 bool read_line(Conn &conn, std::string &line, size_t max_len) {
   line.clear();
@@ -286,7 +357,7 @@ bool read_head(pal_net_fd_t fd, uint8_t *buf, size_t cap, size_t &total,
   total = 0;
   head_end = 0;
   const size_t limit = std::min(cap, kMaxHeaderBytes);
-  uint32_t idle_ms = 0;
+  const uint32_t start_ms = pal_now_ms();
 
   while (total < limit) {
     if (g_stop) return false;
@@ -294,7 +365,6 @@ bool read_head(pal_net_fd_t fd, uint8_t *buf, size_t cap, size_t &total,
     if (n > 0) {
       const size_t old_total = total;
       total += static_cast<size_t>(n);
-      idle_ms = 0;
       const size_t from = (old_total > 3) ? (old_total - 3) : 0;
       for (size_t i = from; i + 3 < total; ++i) {
         if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
@@ -305,9 +375,9 @@ bool read_head(pal_net_fd_t fd, uint8_t *buf, size_t cap, size_t &total,
       }
     } else if (n == 0) {
       return false;
-    } else {
-      idle_ms += 1000;
-      if (idle_ms >= kClientIdleTimeoutMs) return false;
+    } else if (static_cast<uint32_t>(pal_now_ms() - start_ms) >=
+               kClientIdleTimeoutMs) {
+      return false;
     }
   }
   return false;
@@ -539,9 +609,49 @@ struct PartSink {
    * 1 MB/s。攒满 64KB 再写，FatFS 才会走多扇区（CMD25）传输。 */
   uint8_t *stage = nullptr;
   size_t staged = 0;
+  /* 已向 FatFS 预分配的字节数（见 sink_preallocate）。 */
+  uint64_t reserved = 0;
+  uint32_t last_report_ms = 0;
 };
 
 constexpr size_t kStageBytes = 64u * 1024u;
+
+/* 把新建的 .part 文件一次性预分配到 expect 字节（Content-Length 是上界）。
+ *
+ * 为什么必须这么做：f_write 扩展文件时是"分配一个簇 -> 写一个簇"，每分配
+ * 一个簇都要动 FAT，而 FAT 扇区和数据扇区在卡上是两处不同的位置。Beken
+ * SDIO 驱动为了省掉 CMD12，会记住上一次传输的结束地址，地址不连续就补发
+ * 一次 CMD12 停传输；这颗 1GB SDSC 卡的 CMD12 要几十毫秒，于是变成"每写
+ * 一个簇停一次"，实测吞吐只有 200 KB/s 左右，传大文件要几分钟，中途还容易
+ * 撞上卡忙超时直接报错。
+ *
+ * 预分配之后整条簇链一次建好且物理连续，顺序写不再分配簇，驱动全程走多块
+ * 传输。注意 FatFS 的 f_expand() 只对"空文件"生效（obj.objsize == 0），
+ * 所以必须在写第一个字节之前一次调用到位，不能分批补。
+ *
+ * 预分配不写零，文件尾部会留旧数据；写完由 commit_sink() 截断到真实长度。
+ * 找不到足够大的连续区间时返回失败，调用方退回"边写边分配"的老路径。 */
+bool sink_preallocate(PartSink *sink) {
+  if (sink->file == nullptr || sink->total_hint == 0) return false;
+
+  /* Content-Length 含 multipart 头尾，比文件本身略大（约 200 字节）；
+   * 直接按它预分配，保证覆盖全部数据，收尾时再截断掉那点多余。 */
+  const uint64_t target = static_cast<uint64_t>(sink->total_hint);
+
+  const uint32_t t0 = pal_now_ms();
+  if (pal_file_resize(sink->file, target) != READER_OK) {
+    PAL_LOGW(TAG, "preallocate %llu B failed; writing without reservation",
+             static_cast<unsigned long long>(target));
+    return false;
+  }
+  sink->reserved = target;
+  /* f_expand(opt=1) 会把文件指针移到末尾，复位到 0 开始顺序写。 */
+  (void)pal_file_seek(sink->file, 0);
+  PAL_LOGI(TAG, "preallocated %llu B in %u ms",
+           static_cast<unsigned long long>(target),
+           static_cast<unsigned>(pal_now_ms() - t0));
+  return true;
+}
 
 void stage_flush(PartSink *sink) {
   if (sink->file == nullptr || sink->staged == 0) {
@@ -598,14 +708,21 @@ void sink_emit(void *user, const uint8_t *data, size_t len) {
   sink->written += len;
 
   if (sink->file != nullptr && sink->written >= sink->next_report) {
-    unsigned percent = 0;
-    if (sink->total_hint != 0) {
-      percent = static_cast<unsigned>(
-          (static_cast<uint64_t>(sink->written) * 100u) / sink->total_hint);
-      if (percent > 100) percent = 100;
+    const uint32_t now = pal_now_ms();
+    const bool due =
+        sink->last_report_ms == 0 ||
+        static_cast<uint32_t>(now - sink->last_report_ms) >= kProgressMinIntervalMs;
+    if (due) {
+      unsigned percent = 0;
+      if (sink->total_hint != 0) {
+        percent = static_cast<unsigned>(
+            (static_cast<uint64_t>(sink->written) * 100u) / sink->total_hint);
+        if (percent > 100) percent = 100;
+      }
+      set_message("上传中: %s %u%%", sink->short_name.c_str(), percent);
+      sink->next_report = sink->written + kProgressReportBytes;
+      sink->last_report_ms = now;
     }
-    set_message("上传中: %s %u%%", sink->short_name.c_str(), percent);
-    sink->next_report = sink->written + kProgressReportBytes;
   }
 }
 
@@ -650,6 +767,22 @@ bool commit_sink(PartSink &sink) {
     pal_psram_free(sink.stage);
     sink.stage = nullptr;
   }
+  /* 预分配按 Content-Length 上界取整，实际字节数一般略小。不改回来的话
+   * 文件尾部会留着上一个使用者/上一位文件的数据（FatFS 预分配不写零），
+   * 阅读器会把它们当正文读进去。截断失败宁可报错，也不要落一个长度错误
+   * 的文件。截断前必须先 sync：目录项里的 st_size 是判断"扩"还是"缩"的
+   * 依据，不先写回目录项，ftruncate 会误判成扩展而失败。 */
+  if (!sink.error && sink.reserved > static_cast<uint64_t>(sink.written)) {
+    if (pal_file_sync(sink.file) != READER_OK ||
+        pal_file_resize(sink.file, sink.written) != READER_OK) {
+      PAL_LOGW(TAG, "truncate to %u failed after reserving %llu",
+               static_cast<unsigned>(sink.written),
+               static_cast<unsigned long long>(sink.reserved));
+      sink.error = true;
+      sink.error_status = 500;
+      sink.error_message = "写入收尾失败";
+    }
+  }
   const reader_err_t closed = pal_file_close(sink.file);
   sink.file = nullptr;
   if (sink.error || closed != READER_OK) {
@@ -666,6 +799,7 @@ bool commit_sink(PartSink &sink) {
 bool stream_part(Conn &conn, const std::string &boundary, PartSink &sink) {
   BoundaryScanner scanner("\r\n--" + boundary);
   while (!scanner.found()) {
+    trace_rx(conn);
     size_t available = 0;
     const uint8_t *data = conn.peek(available);
     if (data == nullptr) return false;
@@ -675,6 +809,24 @@ bool stream_part(Conn &conn, const std::string &boundary, PartSink &sink) {
     if (sink.error) return false;
   }
   return true;
+}
+
+/* 失败时把"跑到哪一步"打出来。以前上传中断只有一句 HTTP 400/507 返回给
+ * 手机，串口上什么都没有，只能靠猜是网络断了还是卡写不动。 */
+void log_upload_abort(const Conn &conn, uint32_t start_ms, size_t written,
+                      uint32_t write_ms, uint32_t write_calls, const char *why) {
+  const uint32_t elapsed = pal_now_ms() - start_ms;
+  PAL_LOGW(TAG,
+           "upload aborted (%s): file %u/%u B, body %u/%u B in %u ms | "
+           "recv %u calls %u B %u ms | write %u calls %u ms",
+           why, static_cast<unsigned>(written),
+           static_cast<unsigned>(conn.body_total),
+           static_cast<unsigned>(conn.body_consumed),
+           static_cast<unsigned>(conn.body_total), static_cast<unsigned>(elapsed),
+           static_cast<unsigned>(conn.recv_calls),
+           static_cast<unsigned>(conn.recv_bytes),
+           static_cast<unsigned>(conn.recv_ms),
+           static_cast<unsigned>(write_calls), static_cast<unsigned>(write_ms));
 }
 
 Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf,
@@ -723,6 +875,9 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
     return make_error(507, "Insufficient Storage", "SD 卡剩余空间不足");
   }
 
+  /* 实测吞吐用：WiFi 带宽是不是瓶颈，只能靠这个数字判断，不看理论值。 */
+  const uint32_t upload_start_ms = pal_now_ms();
+
   Conn conn;
   conn.fd = fd;
   conn.buf = buf;
@@ -731,20 +886,29 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
   conn.len = total;
   conn.body_total = request.content_length;
   conn.body_consumed = 0;
+  conn.last_rx_ms = upload_start_ms;
   if (conn.len > conn.cap) conn.len = conn.cap;
   if (conn.buffered() > conn.body_total) {
     conn.len = conn.pos + conn.body_total;
   }
 
-  /* 实测吞吐用：WiFi 带宽是不是瓶颈，只能靠这个数字判断，不看理论值。 */
-  const uint32_t upload_start_ms = pal_now_ms();
+  /* 当前正在写的文件：失败日志要带上它已经落盘多少字节。 */
+  PartSink *current_sink = nullptr;
+  auto fail = [&](int status, const char *reason, const char *message) {
+    log_upload_abort(conn, upload_start_ms,
+                     current_sink != nullptr ? current_sink->written : 0,
+                     current_sink != nullptr ? current_sink->write_ms : 0,
+                     current_sink != nullptr ? current_sink->write_calls : 0,
+                     message);
+    return make_error(status, reason, message);
+  };
 
   /* 允许 multipart 的 preamble，但限制行数避免被垃圾数据拖住。 */
   std::string line;
   bool got_first_boundary = false;
   for (int i = 0; i < 16; ++i) {
     if (!read_line(conn, line, 512)) {
-      return make_error(400, "Bad Request", "multipart 起始行缺失");
+      return fail(400, "Bad Request", "multipart 起始行缺失");
     }
     if (line == "--" + boundary) {
       got_first_boundary = true;
@@ -752,7 +916,7 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
     }
   }
   if (!got_first_boundary) {
-    return make_error(400, "Bad Request", "multipart boundary 不匹配");
+    return fail(400, "Bad Request", "multipart boundary 不匹配");
   }
 
   std::vector<std::string> saved_names;
@@ -766,7 +930,7 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
     std::string filename;
     for (;;) {
       if (!read_line(conn, line, kMaxLineBytes)) {
-        return make_error(400, "Bad Request", "multipart 头部缺失");
+        return fail(400, "Bad Request", "multipart 头部缺失");
       }
       if (line.empty()) break;
 
@@ -785,30 +949,41 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
     std::string clean_name;
     if (is_file_part) clean_name = sanitize_upload_filename(filename);
     if (is_file_part && !upload_extension_allowed(clean_name)) {
-      return make_error(415, "Unsupported Media Type",
-                        "只接受 .txt / .bmp / .jpg / .jpeg / .epub");
+      return fail(415, "Unsupported Media Type",
+                  "只接受 .txt / .bmp / .jpg / .jpeg / .epub");
     }
 
     PartSink sink;
+    current_sink = &sink;
     if (is_file_part) {
       if (!make_upload_path(dir_virtual, clean_name, sink.final_path,
                             sink.temp_path, sink.display_name)) {
-        return make_error(500, "Internal Server Error", "无法生成文件名");
+        return fail(500, "Internal Server Error", "无法生成文件名");
       }
       sink.file = pal_file_open_write(sink.temp_path.c_str());
       if (sink.file == nullptr) {
-        return make_error(500, "Internal Server Error", "无法创建临时文件");
+        return fail(500, "Internal Server Error", "无法创建临时文件");
       }
       sink.short_name = status_name(sink.display_name);
       sink.total_hint = request.content_length;
       sink.next_report = kProgressReportBytes;
       /* 64KB PSRAM 聚合缓冲；分配失败时 sink_emit 自动退回直写路径。 */
       sink.stage = static_cast<uint8_t *>(pal_psram_malloc(kStageBytes));
+      sink.last_report_ms = pal_now_ms();
+      /* 必须在写第一个字节之前一次到位：FatFS 的 f_expand() 只对空文件生效。 */
+      sink_preallocate(&sink);
       set_message("上传中: %s 0%%", sink.short_name.c_str());
     }
 
     if (!stream_part(conn, boundary, sink)) {
+      const size_t stalled_bytes = sink.written;
+      const uint32_t stalled_write_ms = sink.write_ms;
+      const uint32_t stalled_write_calls = sink.write_calls;
       if (sink.file != nullptr) abort_sink(sink);
+      current_sink = nullptr;
+      log_upload_abort(conn, upload_start_ms, stalled_bytes, stalled_write_ms,
+                       stalled_write_calls,
+                       sink.error ? sink.error_message : "网络中断或超时");
       if (sink.error) {
         return make_error(sink.error_status, "Insufficient Storage",
                           sink.error_message);
@@ -819,12 +994,19 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
     if (is_file_part) {
       if (sink.error) {
         abort_sink(sink);
+        current_sink = nullptr;
+        log_upload_abort(conn, upload_start_ms, sink.written, sink.write_ms,
+                         sink.write_calls, sink.error_message);
         return make_error(sink.error_status, "Insufficient Storage",
                           sink.error_message);
       }
       if (!commit_sink(sink)) {
+        current_sink = nullptr;
+        log_upload_abort(conn, upload_start_ms, sink.written, sink.write_ms,
+                         sink.write_calls, sink.error_message);
         return make_error(500, "Internal Server Error", "保存文件失败");
       }
+      current_sink = nullptr;
       saved_names.push_back(sink.display_name);
       saved_sizes.push_back(sink.written);
       write_ms_total += sink.write_ms;
@@ -834,19 +1016,19 @@ Response handle_upload(pal_net_fd_t fd, const HttpRequest &request, uint8_t *buf
 
     uint8_t tail[2];
     if (!read_exact(conn, tail, 2)) {
-      return make_error(400, "Bad Request", "multipart 结束标记缺失");
+      return fail(400, "Bad Request", "multipart 结束标记缺失");
     }
     if (tail[0] == '-' && tail[1] == '-') {
       done = true;
     } else if (tail[0] == '\r' && tail[1] == '\n') {
       /* 下一个 part */
     } else {
-      return make_error(400, "Bad Request", "multipart 结束标记非法");
+      return fail(400, "Bad Request", "multipart 结束标记非法");
     }
   }
 
   if (!saw_file_part || saved_names.empty()) {
-    return make_error(400, "Bad Request", "没有收到文件");
+    return fail(400, "Bad Request", "没有收到文件");
   }
 
   /* 吞吐实测：整个 multipart 请求（含边界/头部开销）从收到第一个字节到落盘完成。
@@ -997,7 +1179,7 @@ BodyResult read_json_body(pal_net_fd_t fd, const HttpRequest &request,
   const size_t take = std::min(available, request.content_length);
   out.assign(reinterpret_cast<const char *>(buf + head_end), take);
 
-  uint32_t idle_ms = 0;
+  uint32_t idle_since_ms = pal_now_ms();
   while (out.size() < request.content_length) {
     if (g_stop) return BodyResult::Bad;
     char tmp[512];
@@ -1006,12 +1188,12 @@ BodyResult read_json_body(pal_net_fd_t fd, const HttpRequest &request,
     const int n = pal_net_recv(fd, tmp, want);
     if (n > 0) {
       out.append(tmp, static_cast<size_t>(n));
-      idle_ms = 0;
+      idle_since_ms = pal_now_ms();
     } else if (n == 0) {
       return BodyResult::Bad;
-    } else {
-      idle_ms += 1000;
-      if (idle_ms >= kClientIdleTimeoutMs) return BodyResult::Bad;
+    } else if (static_cast<uint32_t>(pal_now_ms() - idle_since_ms) >=
+               kClientIdleTimeoutMs) {
+      return BodyResult::Bad;
     }
   }
   return BodyResult::Ok;

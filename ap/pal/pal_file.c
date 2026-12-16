@@ -123,6 +123,30 @@ int pal_file_read_exact(pal_file_t *file, void *buf, size_t count)
     return 1;
 }
 
+reader_err_t pal_file_resize(pal_file_t *file, uint64_t size)
+{
+    if (file == NULL) {
+        return READER_ERR_INVALID_ARG;
+    }
+    /* bk_vfs_ftruncate 按"目标长度 vs 当前长度"分两种情况：
+     *   更大 -> f_expand(contiguous) 预分配连续簇；
+     *   更小 -> f_truncate 截断。
+     * 两种情况正是这里需要的语义。 */
+    if (bk_vfs_ftruncate(file->fd, (off_t)size) != 0) {
+        PAL_LOGW(TAG, "resize(%llu) failed", (unsigned long long)size);
+        return READER_FAIL;
+    }
+    return READER_OK;
+}
+
+reader_err_t pal_file_sync(pal_file_t *file)
+{
+    if (file == NULL) {
+        return READER_ERR_INVALID_ARG;
+    }
+    return bk_vfs_fsync(file->fd) == 0 ? READER_OK : READER_FAIL;
+}
+
 reader_err_t pal_file_rename(const char *from, const char *to)
 {
     if (from == NULL || to == NULL) {
