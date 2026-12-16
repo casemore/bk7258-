@@ -210,11 +210,12 @@ python3 projects/reader/tools/flash_table.py
 ./projects/reader/tests/run_host_tests.sh
 ```
 
-当前 **33 项全绿**（`run_host_tests.sh` 的 `passed: 33`）：
+当前 **34 项全绿**（`run_host_tests.sh` 的 `passed: 34`）：
 
 - 基础内核：text_codec（UTF-8 / UTF-16 / **GBK** 检测与转码）/ chapter_detector /
   dirty_rect / text_layout / reader_index / index_pipeline / **utf16_index** /
-  **gbk_index** / gesture / image_pipeline / wifi_http /
+  **gbk_index** / gesture / **chapter_rows**（章节跳转列表行几何，含"别压到
+  返回键"）/ image_pipeline / wifi_http /
   **file_browser** / **ui_gfx**（u8g2 图形适配层）/ **battery_math**
   （分压换算、现场标定收敛、格式化）/ **battery_calibration_kv**
   （标定持久化往返，并校验 KV stub 与真实现语义一致）；
@@ -341,10 +342,26 @@ unreadable/oversized pages: 0/33788
 - **GB18030 四字节区**（`0x81-0xFE 0x30-0x39 0x81-0xFE 0x30-0x39`，CJK 扩展块）
   没有表，整段吃成**一个** U+FFFD：位置不错乱，但那个生僻字显示不出来。
   小说里极少出现；真要支持得再引一张 GB18030 映射表。
-- **标题与正文粘连的行不算章节**：形如
-  `第1章 论坛里的故事。　　老夫掐指一算……` 的行会被 `is_chapter_title()`
-  以"结尾是句末标点"为由拒绝。这与 UTF-8 书的行为完全一致（同一套启发式），
-  不是 GBK 特有的问题；实测那本书 2388 个"第N章"行里有 386 行是这种粘连写法。
+- **标题与正文焊死在同一行、且没有独立标题行的章节认不出来**：形如
+  `第6章 厕所中的手　　厕所的大门打开……。` 的行仍按正文处理（认成标题会把
+  正文从中间切开）。注意**标题以句末标点结尾是支持的**：`第1章 论坛里的故事。`、
+  `第25章 你哪来的爸？` 都能进目录 —— 这一条曾经整章丢失（实测那本书 1611 个
+  标题漏 42 个，连第一章都漏），现在的规则是：
+  分类词后面必须紧跟结束符或空格（`第3章的内容他还没看。` 不算），
+  并且行内不能有"连续两个以上空格"（那是标题与正文的分隔）。
+
+## 章节跳转列表的排版约束
+
+章节列表 8 行必须整块落在**左下角"返回"按钮上方**。行距由
+`touch::chapter_row_pitch()` 按"可用高度 = min(屏幕底边, 返回键顶边) − 首行 y"
+反算，渲染（`render_jump_menu`）与命中判定（`chapter_row_at_y`）共用这一套。
+
+> 曾经的 bug：行距按整个屏幕高度反算（86px），8 行铺到 y=773，而返回键从
+> y=728 起 —— 章节一多，最后一行卡片和标题就压在返回键上（"返回键和章节
+> 标题重影"）。章节少时列表不满屏，最后一行在上方，所以只有章节够多才暴露。
+>
+> `hit_test.cpp` 里有编译期断言守着这条边界，`test_chapter_rows` 在宿主上
+> 校验"最后一行底边 ≤ 返回键顶边"以及"返回键整条横带不会映射成章节行"。
 
 ## ★ 移植时必须知道的坑
 

@@ -208,6 +208,11 @@ run_test test_file_browser \
 run_test test_gesture \
     "$HERE/test_gesture.cpp" "$CORE/touch/gesture.cpp"
 
+# 章节跳转列表的行几何：最后一行必须落在左下角"返回"按钮上方，否则章节一多
+# 就"返回键和章节标题重影"（现场问题）。同时校验点返回键不会被当成跳章。
+run_test test_chapter_rows \
+    "$HERE/test_chapter_rows.cpp" "$CORE/touch/hit_test.cpp" "$AP/pal/pal_err.c"
+
 # u8g2 图形适配层：u8g2 画的图形必须逐位正确落到 1bpp 帧上。
 # 依赖 display_settings（inverted 语义）与 host_pal（pal_psram_malloc：
 # tile 缓冲放 PSRAM，不占内部 SRAM），KV 走内存版 host_pal_kv。

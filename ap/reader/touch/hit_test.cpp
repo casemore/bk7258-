@@ -38,6 +38,30 @@ constexpr int kFooterBottomMargin = 22;
 constexpr int kReaderTopBar = 56;
 constexpr int kReaderBottomBar = 64;
 
+// ── 章节列表几何的编译期自检 ───────────────────────────────────────
+//
+// 曾经这里按"整个屏幕高度"反算行距，忘了左下角的返回键（y=728 起，高 56），
+// 8 行铺到 y=773，最后一行正好压在返回按钮上 —— 章节一多就"返回键和章节
+// 标题重影"。这类错位在宿主测试里很难覆盖（要真点屏），所以把边界关系写成
+// 编译期断言：谁再改行数/行高/返回键位置而没重算，直接编不过。
+constexpr int kChapterBottomLimit =
+    (TOUCH_BACK_BUTTON_Y - kChapterBottomPad < EPD_HEIGHT - kChapterBottomPad)
+        ? TOUCH_BACK_BUTTON_Y - kChapterBottomPad
+        : EPD_HEIGHT - kChapterBottomPad;
+constexpr int kChapterAvailablePx = kChapterBottomLimit - (kChapterHeaderRuleY + kChapterTopGap);
+constexpr int kChapterFittedPx = kChapterAvailablePx / CHAPTER_VISIBLE_ROWS;
+constexpr int kChapterPitchPx =
+    kChapterFittedPx < kChapterRowMin
+        ? kChapterRowMin
+        : (kChapterFittedPx > kChapterRowMax ? kChapterRowMax : kChapterFittedPx);
+constexpr int kChapterGapPx = kChapterPitchPx / 12 > 4 ? kChapterPitchPx / 12 : 4;
+constexpr int kChapterLastBottomPx =
+    kChapterHeaderRuleY + kChapterTopGap + (CHAPTER_VISIBLE_ROWS - 1) * kChapterPitchPx +
+    (kChapterPitchPx - kChapterGapPx);
+static_assert(kChapterLastBottomPx <= TOUCH_BACK_BUTTON_Y,
+              "chapter rows extend past the back button; shrink CHAPTER_VISIBLE_ROWS "
+              "or kChapterRowMax, or move the button");
+
 }  // namespace
 
 int submenu_header_height() { return 64; }
@@ -118,18 +142,30 @@ int chapter_first_row_y() {
   return kChapterHeaderRuleY + kChapterTopGap;
 }
 
+// 章节列表的可画区下边界。
+//
+// ★ 以前这里只留了距屏幕底边 16px，完全没管左下角的"返回"按钮
+// （TOUCH_BACK_BUTTON_Y = 800-72 = 728，高 56）。行距按整个屏幕高度反算，
+// 8 行铺到 y=773，最后一行卡片和标题正好压在返回键上 —— 章节数一多就
+// 出现"返回键和章节标题重影"。
+//
+// 现在和文件列表一样把返回键让出来（见 list_content_bottom()）。
+int chapter_content_bottom() {
+  return std::min(EPD_HEIGHT - kChapterBottomPad, TOUCH_BACK_BUTTON_Y - kChapterBottomPad);
+}
+
 int chapter_row_pitch() {
-  const int available = EPD_HEIGHT - chapter_first_row_y() - kChapterBottomPad;
+  const int available = chapter_content_bottom() - chapter_first_row_y();
   const int fitted = available / kChapterVisibleRows;
   return std::max(kChapterRowMin, std::min(fitted, kChapterRowMax));
 }
 
 int chapter_row_at_y(int y, int first, int item_count) {
   const int top = chapter_first_row_y();
-  if (y < top) return -1;
+  if (y < top || y > chapter_content_bottom()) return -1;
   const int row = (y - top) / chapter_row_pitch();
   const int index = first + row;
-  if (row >= kChapterVisibleRows || index >= item_count) return -1;
+  if (row >= kChapterVisibleRows || index < 0 || index >= item_count) return -1;
   return index;
 }
 

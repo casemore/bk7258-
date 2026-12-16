@@ -65,6 +65,9 @@ int top_bar_height();
 constexpr int kChapterVisibleRows = CHAPTER_VISIBLE_ROWS;
 int chapter_first_row_y();   // 第一行的顶边 y
 int chapter_row_pitch();     // 行距（行高 + 行间距）
+// 章节列表可以画到的下边界：必须同时避开屏幕底边和左下角"返回"按钮。
+// 渲染侧的行几何与这里的 touch 命中判定共用同一组函数，改动只需一处。
+int chapter_content_bottom();
 int chapter_row_at_y(int y, int first, int item_count);
 
 int settings_row_at_y(int y);

@@ -166,16 +166,48 @@ bool is_english_chapter(std::string_view line) {
                         line[offset] == ':' || starts_with(line.substr(offset), "："));
 }
 
-bool is_chinese_chapter(std::string_view line) {
+// 返回 `第<数字><分类词>` 之后的字节偏移；不匹配返回 npos。
+//
+// 拆出来是为了让"标题以句末标点结尾"的宽容分支能检查分类词后面紧跟的是
+// 结束符/空白（`第1章 论坛里的故事。`）还是正文（`第3章的内容他还没看。`）。
+size_t chinese_chapter_prefix_end(std::string_view line) {
   size_t offset = 0;
   uint32_t codepoint = 0;
-  if (!next_utf8(line, offset, codepoint) || codepoint != 0x7b2c) return false;  // 第
+  if (!next_utf8(line, offset, codepoint) || codepoint != 0x7b2c) {  // 第
+    return std::string_view::npos;
+  }
 
   bool has_number = false;
   while (next_utf8(line, offset, codepoint) && is_chinese_numeral(codepoint)) {
     has_number = true;
   }
-  return has_number && is_chapter_classifier(codepoint);
+  if (!has_number || !is_chapter_classifier(codepoint)) return std::string_view::npos;
+  return offset;  // offset 已经越过分类词
+}
+
+bool is_chinese_chapter(std::string_view line) {
+  return chinese_chapter_prefix_end(line) != std::string_view::npos;
+}
+
+// `第6章 厕所中的手　　厕所的大门打开……` —— 标题和正文粘在同一行。
+//
+// 分隔是连续两个以上的空格类字符（普通空格 / 制表符 / 全角空格）。单个
+// 空格是标题的一部分（"第1章 论坛里的故事"），所以不能只看有没有空格。
+bool has_glued_body(std::string_view line) {
+  int run = 0;
+  size_t offset = 0;
+  while (offset < line.size()) {
+    size_t next = offset;
+    uint32_t codepoint = 0;
+    if (!next_utf8(line, next, codepoint)) break;
+    if (codepoint == ' ' || codepoint == '\t' || codepoint == 0x3000) {
+      if (++run >= 2) return true;
+    } else {
+      run = 0;
+    }
+    offset = next;
+  }
+  return false;
 }
 
 }  // namespace
@@ -242,7 +274,24 @@ bool is_chapter_title(std::string_view line) {
   while (next_utf8(line, offset, codepoint)) {
     if (++character_count > kMaxTitleCharacters) return false;
   }
-  if (is_sentence_ending(last_codepoint)) return false;
+
+  // 标题以句末标点结尾非常常见：`第1章 论坛里的故事。`、`第25章 你哪来的爸？`
+  // 以前一律当成正文行拒掉，于是目录里整章消失（实测一本书 1611 个标题漏 42 个，
+  // 连第一章都漏）。所以只在"这行还粘着正文"时才拒绝 —— 那种行是正文，
+  // 认成标题会把下一页从中间切开。
+  if (is_sentence_ending(last_codepoint)) {
+    if (has_glued_body(line)) return false;
+    // 光放宽句末标点还不够：`第3章的内容他还没看。` 也是 `第<数字>章` 开头。
+    // 真正的标题在分类词后面要么直接结束，要么跟一个空格；跟着"的/内容/里"
+    // 这种字的都是正文。
+    const size_t prefix_end = chinese_chapter_prefix_end(line);
+    if (prefix_end == std::string_view::npos) return false;
+    if (prefix_end < line.size()) {
+      size_t probe = prefix_end;
+      uint32_t next = 0;
+      if (!next_utf8(line, probe, next) || !is_space(next)) return false;
+    }
+  }
 
   return is_chinese_chapter(line) || is_fixed_title(line) || is_english_chapter(line);
 }
