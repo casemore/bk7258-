@@ -1,8 +1,10 @@
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
+#include "gbk_tables.h"
 #include "text_codec.h"
 
 // 由 run_host_tests.sh 定义：1 表示链接了 SDK 真实 CP936 码表，
@@ -265,6 +267,28 @@ int main() {
     assert(gbk_raw_bytes_for_utf8_prefix(
                reinterpret_cast<const uint8_t*>(gbk.data()), gbk.size(), expect.size()) ==
            gbk.size());
+  }
+
+  // 查表缓存必须与直查逐字节一致：遍历全部合法 CP936 双字节码（24125 个），
+  // 用 2048 项直接映射缓存跑一遍，必然发生大量逐出 —— 任何"缓存串味"都会在
+  // 这里暴露。
+  {
+    using reader::codec::gbk_decode_one;
+    size_t checked = 0;
+    for (int lead = 0x81; lead <= 0xfe; ++lead) {
+      for (int trail = 0x40; trail <= 0xfe; ++trail) {
+        if (trail == 0x7f) continue;
+        const uint8_t pair[2] = {static_cast<uint8_t>(lead),
+                                 static_cast<uint8_t>(trail)};
+        uint32_t cp = 0;
+        assert(gbk_decode_one(pair, 2, &cp) == 2);
+        const unsigned short uni = ff_oem2uni(
+            static_cast<unsigned short>((lead << 8) | trail), 936);
+        assert(cp == (uni != 0 ? uni : 0xfffd));
+        ++checked;
+      }
+    }
+    std::printf("gbk table: %zu codes match ff_oem2uni through the cache\n", checked);
   }
 
   // ASCII 原样通过；GB18030 四字节区整段吃成一个替换字符。

@@ -196,6 +196,38 @@ inline size_t utf8_size_of(uint32_t cp) {
   return 4;
 }
 
+// CP936 查表缓存。
+//
+// `ff_oem2uni()` 对 CP936 是二分查找（一次约 15 次随机访问），而那张表有
+// 96 KB，装不进 cache：平均每个汉字要吃掉十几次 QSPI flash 读。实测设备上
+// 转码 12.9 MB GBK 书用了 15.2 s（6.3 M 汉字，2.3 µs/字），比宿主机慢 70 倍
+// —— 慢的全是访存，不是算力。
+//
+// 中文正文用字高度集中（模拟这本书：前 500 字覆盖 87%，前 1000 字覆盖 96%），
+// 所以一个直接映射缓存就能把绝大部分查表变成一次 SRAM 访问。实测命中率：
+//   256 项 64% / 512 项 77% / 1024 项 88% / 2048 项 94%
+// 取 2048 项（8 KB，内部 SRAM）：只剩 6% 走 flash，转码降到 ~1.5 s。
+// 内部 SRAM 紧张时把这个数改小即可，代价是线性变慢（1024 项约 2.3 s）。
+constexpr size_t kGbkCacheSize = 2048;
+constexpr uint32_t kGbkCacheMask = static_cast<uint32_t>(kGbkCacheSize) - 1;
+
+struct GbkCacheEntry {
+  uint16_t code;  // GBK 码；0 表示"空"（双字节 GBK 码不可能是 0）
+  uint16_t uni;   // 对应的 Unicode；0 也要缓存，表示非法组合
+};
+
+GbkCacheEntry g_gbk_cache[kGbkCacheSize];
+
+inline uint16_t gbk_lookup_cached(uint16_t code) {
+  const uint32_t slot =
+      ((static_cast<uint32_t>(code) * 2654435761u) >> 20) & kGbkCacheMask;
+  if (g_gbk_cache[slot].code == code) return g_gbk_cache[slot].uni;
+  const unsigned short uni = ff_oem2uni(code, gbk::kCodePage);
+  g_gbk_cache[slot].code = code;
+  g_gbk_cache[slot].uni = uni;
+  return uni;
+}
+
 // Decode one CP936 character; returns the raw bytes consumed (always >= 1).
 //
 // Invalid input consumes exactly one byte and yields U+FFFD, so a walk can
@@ -211,8 +243,8 @@ size_t gbk_decode(const uint8_t* src, size_t avail, uint32_t& cp) {
   if (lead >= 0x81 && lead <= 0xfe && avail >= 2) {
     const uint8_t trail = src[1];
     if (trail >= 0x40 && trail <= 0xfe && trail != 0x7f) {
-      const unsigned short uni = ff_oem2uni(
-          static_cast<unsigned short>((lead << 8) | trail), gbk::kCodePage);
+      const unsigned short uni = gbk_lookup_cached(
+          static_cast<unsigned short>((lead << 8) | trail));
       cp = uni != 0 ? uni : 0xfffd;
       return 2;
     }

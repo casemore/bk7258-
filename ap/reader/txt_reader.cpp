@@ -1089,6 +1089,8 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   const bool needs_transcode = is_utf16 || is_gbk;
 
   int64_t wait_total_us = 0, scan_total_us = 0, layout_total_us = 0;
+  // 一整块（recv 之后到处理完）的墙钟总和，见下面的 block_other_us。
+  int64_t block_total_us = 0;
   // Reused across every page of the book: see layout_page_into().
   layout::Page page;
   int64_t last_yield_us = pal_now_us();
@@ -1111,6 +1113,10 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
       break;
     }
     wait_total_us += pal_now_us() - wait_start;
+    // 从拿到一块数据到处理完这块，中间除了 scan/transcode/layout 还有
+    // 缓冲区搬运、下标 push_back 等开销。分项加起来对不上总数时，差值就
+    // 是这些"看不见"的时间，必须单独统计出来才能决定下一步优化哪儿。
+    const int64_t block_entry_us = pal_now_us();
     t_oom_stage = "block_received";
     // A short read is fatal only when it happens before the final byte; the
     // tail of the file read short is simply the end of the file.
@@ -1312,11 +1318,15 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
         pal_delay_ms(1);
       }
     }
+    block_total_us += pal_now_us() - block_entry_us;
     if (block.slot >= 0) reader_queue_send(free_slots, &block.slot, PAL_WAIT_FOREVER);
     if (block.eof) done = true;
   }
 
-  PAL_LOGI(TAG, "index build timing: sd_read=%lld ms (%u bytes) scan=%lld ms transcode=%lld ms (%u calls, %u bytes) layout=%lld ms wait=%lld ms",
+  const int64_t block_other_us =
+      block_total_us - (scan_total_us + transcode_total_us + layout_total_us);
+
+  PAL_LOGI(TAG, "index build timing: sd_read=%lld ms (%u bytes) scan=%lld ms transcode=%lld ms (%u calls, %u bytes) layout=%lld ms wait=%lld ms block=%lld ms other=%lld ms",
            static_cast<long long>(context.read_us / 1000),
            static_cast<unsigned>(context.read_bytes),
            static_cast<long long>(scan_total_us / 1000),
@@ -1324,7 +1334,9 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
            static_cast<unsigned>(t_transcode_calls),
            static_cast<unsigned>(t_transcode_bytes),
            static_cast<long long>(layout_total_us / 1000),
-           static_cast<long long>(wait_total_us / 1000));
+           static_cast<long long>(wait_total_us / 1000),
+           static_cast<long long>(block_total_us / 1000),
+           static_cast<long long>(block_other_us / 1000));
   /* 生产者线程以 EOF 或队列消费结束后自行退出；此处无需显式删除。 */
   reader_queue_delete(free_slots);
   reader_queue_delete(ready_blocks);
