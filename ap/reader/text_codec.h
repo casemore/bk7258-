@@ -10,17 +10,63 @@ enum class Encoding : uint8_t {
   Utf8,
   Utf16Le,
   Utf16Be,
+  // CP936 / GBK。中文网上抓下来的 TXT 绝大多数是这种：没有 BOM，双字节，
+  // 中文占 2 字节，ASCII 占 1 字节。注意它**不是** UTF-8 的子集，按 UTF-8
+  // 解会得到一片 U+FFFD。
+  Gbk,
 };
 
 // Detect encoding from the first bytes of a file using BOM.
 //   FF FE     → Utf16Le
 //   FE FF     → Utf16Be
 //   EF BB BF  → Utf8
-//   otherwise → Utf8
+//   otherwise → Utf8   （BOM 看不出来，需要 detect_encoding() 再看内容）
 Encoding sniff_encoding(const uint8_t* data, size_t size);
 
+// Detect encoding from a content sample (a few KiB from the start of the file).
+//
+// BOM wins when present. Otherwise the sample is validated as UTF-8; a sample
+// that is valid UTF-8 is UTF-8. Only when it is not — and the bytes form valid
+// CP936 double-byte characters — is the file reported as Gbk. A handful of
+// broken bytes inside otherwise well-formed UTF-8 is tolerated (torn download,
+// stray 0xFF), so a damaged UTF-8 book is not silently reinterpreted as GBK:
+// malformed sequences must outnumber the well-formed multi-byte ones.
+//
+// ASCII-only samples report Utf8; callers that care should then also sample the
+// middle of the file (see Reader::open), because a book may start with an
+// English preface and be GBK after it.
+Encoding detect_encoding(const uint8_t* data, size_t size);
+
+// Transcode a CP936 byte sequence to UTF-8. Returns the number of raw bytes
+// consumed (always lands on a character boundary, may be < src_size when the
+// last character is incomplete).
+size_t transcode_gbk_to_utf8(const uint8_t* src, size_t src_size, std::string& utf8_out);
+
+// Decode exactly one CP936 character.
+//
+// Exposed for scanners that only need a line's first character (the chapter
+// detector) and must not transcode whole lines: returns the raw bytes consumed
+// (>= 1; invalid input consumes one byte and reports U+FFFD) and, when
+// `codepoint` is not null, the decoded codepoint.
+size_t gbk_decode_one(const uint8_t* src, size_t src_size, uint32_t* codepoint);
+
+// Bounded variant (same contract as transcode_utf16_to_utf8_limit): stops once
+// utf8_out has grown by at least min_utf8_bytes, output is APPENDED.
+size_t transcode_gbk_to_utf8_limit(const uint8_t* src, size_t src_size,
+                                   size_t min_utf8_bytes, std::string& utf8_out);
+
+// Number of raw CP936 bytes that produced the first utf8_prefix_bytes bytes of
+// the UTF-8 stream returned by the transcoder above.
+//
+// UTF-16 could get away with counting code units; CP936 cannot: a codepoint can
+// come from one byte (ASCII, and the 0x80 extension) or two, and several
+// codepoints have more than one CP936 spelling. So this walks the raw bytes with
+// the very same decoder instead of guessing from the UTF-8 side.
+size_t gbk_raw_bytes_for_utf8_prefix(const uint8_t* raw, size_t raw_size,
+                                     size_t utf8_prefix_bytes);
+
 // Return the BOM byte size for a given encoding at the start of a file.
-//   0 for UTF-8 without BOM
+//   0 for UTF-8 without BOM and for GBK (which has no BOM at all)
 //   2 for UTF-16 LE/BE with BOM
 //   3 for UTF-8 with BOM
 size_t bom_size(Encoding enc);

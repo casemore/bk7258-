@@ -6,7 +6,8 @@
 >
 > 本项目是 **Armino AVDK SMP v3.0.1** 工程，构建命令 `make bk7258 PROJECT=reader`。
 >
-> 已支持 TXT 阅读、EPUB 阅读（含内嵌 JPEG/BMP 插图）以及独立 BMP/JPEG 图片查看。
+> 已支持 TXT 阅读（**UTF-8 / UTF-16 / GBK 自动识别**）、EPUB 阅读（含内嵌
+> JPEG/BMP 插图）以及独立 BMP/JPEG 图片查看。
 
 ## 硬件配置
 
@@ -209,10 +210,11 @@ python3 projects/reader/tools/flash_table.py
 ./projects/reader/tests/run_host_tests.sh
 ```
 
-当前 **32 项全绿**（`run_host_tests.sh` 的 `passed: 32`）：
+当前 **33 项全绿**（`run_host_tests.sh` 的 `passed: 33`）：
 
-- 基础内核：text_codec / chapter_detector / dirty_rect / text_layout /
-  reader_index / index_pipeline / gesture / image_pipeline / wifi_http /
+- 基础内核：text_codec（UTF-8 / UTF-16 / **GBK** 检测与转码）/ chapter_detector /
+  dirty_rect / text_layout / reader_index / index_pipeline / **utf16_index** /
+  **gbk_index** / gesture / image_pipeline / wifi_http /
   **file_browser** / **ui_gfx**（u8g2 图形适配层）/ **battery_math**
   （分压换算、现场标定收敛、格式化）/ **battery_calibration_kv**
   （标定持久化往返，并校验 KV stub 与真实现语义一致）；
@@ -287,6 +289,62 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
   `browser: /sdcard: 12 entries (dir=1 txt=2 epub=0 bmp=1 jpeg=8), skipped=0`。
   若卡上确有 JPEG 但 `jpeg=0`，日志里的 `stat failed` / `skip unsupported`
   会指出是 VFS 统计失败还是扩展名/文件头未被识别。
+
+## TXT 编码（UTF-8 / UTF-16 / GBK）
+
+网上抓的中文 TXT 绝大多数是 **GBK（CP936）**，没有 BOM。以前"没有 BOM 就当
+UTF-8"，于是整本书解成 U+FFFD，表现就是"这个 txt 不支持"。
+
+现在三种编码都支持，`Reader::open()` 按下面的顺序判定：
+
+1. **BOM**（`FF FE` / `FE FF` / `EF BB BF`）── 有就是它，不用再猜；
+2. 取开头 4 KiB 做 UTF-8 严格校验（长度、过长编码、代理区、超范围）：全部合法
+   就是 UTF-8 —— 允许少量坏字节（样本的 3%），因为把"轻微损坏的 UTF-8 书"
+   当 GBK 会整本变乱码，比几个替换字符糟糕得多；
+3. 否则统计高位字节能否组成合法 CP936 字符：能，就是 GBK；
+4. 样本是纯 ASCII 时不能下结论（书可能以英文前言开头），再从文件**中间**取
+   4 KiB 重判一次。
+
+转码复用 **FatFs 的 CP936 表**（`ffunicode.c`，`FF_CODE_PAGE=936`）：这张表为了
+解析中文文件名本来就在固件里，正文转码直接调 `ff_oem2uni()`，**不额外占 flash**。
+`gbk_tables.h` 只声明那两个查表函数（不 include `ff.h`，避免把 FatFS 宏和
+`FF_SYNC_t` 带进 C++ 翻译单元），文件名转码与正文转码共用同一份。
+
+### 实现要点
+
+- GBK 与 UTF-16 走**同一条流水线** `build_transcoded_pages()`：
+  "按窗口转码 → 排版 → 把排版消耗的 UTF-8 字节映射回原始字节"。两者只有
+  转码函数和映射函数不同。
+- **页偏移是原始文件的字节偏移**，所以映射回原始字节必须精确。UTF-16 可以数
+  码元，GBK 不行（一个字符 1 或 2 个原始字节，而且同一个字可能有多种 CP936
+  写法），所以 `gbk_raw_bytes_for_utf8_prefix()` 用**同一个解码器重走原始字节**，
+  而不是从 UTF-8 那侧猜。
+- GBK 尾字节范围 0x40..0xFE **不含** `\r`/`\n`，所以章节扫描可以直接按字节找
+  行尾，不会切开双字节字符；判断标题前只解"第一个非空白字符"一个字。
+- 索引签名里编码码分开（UTF-16LE=1 / UTF-16BE=2 / EPUB 标记=3 / GBK=4），
+  同名文件换编码不会误用旧 `.ridx`。
+
+### 实测（12.9 MB 的《神秘复苏》）
+
+```
+raw=12936666 bytes, detect(8KiB head)=GBK
+transcoded 12936666/12936666 raw -> 19208118 UTF-8 bytes, U+FFFD=0
+build_index: OK in 584 ms, pages=33788, chapters=1645
+unreadable/oversized pages: 0/33788
+```
+
+`U+FFFD=0` 说明 650 万个字符一个都没解错；33788 页全部可读、页跨度都在
+16 KiB 以内。（584 ms 是宿主机数字，设备上还要加 SD 读和排版。）
+
+### 已知限制
+
+- **GB18030 四字节区**（`0x81-0xFE 0x30-0x39 0x81-0xFE 0x30-0x39`，CJK 扩展块）
+  没有表，整段吃成**一个** U+FFFD：位置不错乱，但那个生僻字显示不出来。
+  小说里极少出现；真要支持得再引一张 GB18030 映射表。
+- **标题与正文粘连的行不算章节**：形如
+  `第1章 论坛里的故事。　　老夫掐指一算……` 的行会被 `is_chapter_title()`
+  以"结尾是句末标点"为由拒绝。这与 UTF-8 书的行为完全一致（同一套启发式），
+  不是 GBK 特有的问题；实测那本书 2388 个"第N章"行里有 386 行是这种粘连写法。
 
 ## ★ 移植时必须知道的坑
 

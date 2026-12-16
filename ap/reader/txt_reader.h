@@ -77,20 +77,22 @@ class Reader {
   reader_err_t load_index(const index_format::Metadata& metadata, PageIndex& index);
   reader_err_t build_index_pipeline(const index_format::Metadata& metadata, PageIndex& index);
   reader_err_t build_index_pipeline_impl(const index_format::Metadata& metadata, PageIndex& index);
-  // UTF-16 page walk: transcodes one window of raw bytes, lays out as many pages
-  // as fit in it, then moves on. Kept separate from the UTF-8 loop because the
-  // window is stateful across pages -- see the definition for why.
-  void build_utf16_pages(const std::string& raw, size_t& raw_cursor, uint64_t pending_offset,
-                         bool at_eof, const font::Font& layout_font,
-                         const uint8_t* bmp_advances,
-                         const layout::ExtendedAdvance* wide_advances, size_t wide_count,
-                         bool is_le, size_t& utf8_cursor, size_t& window,
-                         std::string& utf8_buf, size_t& raw_after_window, layout::Page& page, PageIndex& index,
-                         reader_err_t& result, bool& done,
-                         int64_t& transcode_us, int64_t& layout_us);
+  // Transcoded page walk (UTF-16 LE/BE and GBK): transcodes one window of raw
+  // bytes, lays out as many pages as fit in it, then moves on. Kept separate
+  // from the UTF-8 loop because the window is stateful across pages -- see the
+  // definition for why.
+  void build_transcoded_pages(const std::string& raw, size_t& raw_cursor, uint64_t pending_offset,
+                              bool at_eof, const font::Font& layout_font,
+                              const uint8_t* bmp_advances,
+                              const layout::ExtendedAdvance* wide_advances, size_t wide_count,
+                              codec::Encoding encoding, size_t& utf8_cursor, size_t& window,
+                              std::string& utf8_buf, size_t& raw_after_window, layout::Page& page,
+                              PageIndex& index, reader_err_t& result, bool& done,
+                              int64_t& transcode_us, int64_t& layout_us);
   reader_err_t save_index(const index_format::Metadata& metadata, const PageIndex& index);
   void scan_chapters(const uint8_t* data, size_t size, uint64_t base_offset);
   void scan_chapters_utf16(const uint8_t* data, size_t size, uint64_t base_offset, bool is_le);
+  void scan_chapters_gbk(const uint8_t* data, size_t size, uint64_t base_offset);
   void map_chapters_to_pages(const index_format::OffsetVector& offsets);
   std::string index_path() const;
 

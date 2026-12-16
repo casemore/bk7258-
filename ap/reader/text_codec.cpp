@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "gbk_tables.h"
+
 namespace reader::codec {
 
 Encoding sniff_encoding(const uint8_t* data, size_t size) {
@@ -23,6 +25,8 @@ size_t bom_size(Encoding enc) {
       return 2;
     case Encoding::Utf8:
       return 3;  // BOM is 3 bytes, but many UTF-8 files don't have BOM
+    case Encoding::Gbk:
+      return 0;
   }
   return 0;
 }
@@ -179,6 +183,222 @@ size_t utf8_prefix_to_utf16_code_units(const char* utf8_data, size_t utf8_len) {
 
 size_t utf8_prefix_to_utf16_raw_bytes(const char* utf8_data, size_t utf8_len) {
   return utf8_prefix_to_utf16_code_units(utf8_data, utf8_len) * 2;
+}
+
+// ── CP936 / GBK ──────────────────────────────────────────────────────────
+
+namespace {
+
+inline size_t utf8_size_of(uint32_t cp) {
+  if (cp < 0x80) return 1;
+  if (cp < 0x800) return 2;
+  if (cp < 0x10000) return 3;
+  return 4;
+}
+
+// Decode one CP936 character; returns the raw bytes consumed (always >= 1).
+//
+// Invalid input consumes exactly one byte and yields U+FFFD, so a walk can
+// never stall and never desynchronises the rest of the stream. Note that GBK
+// trail bytes are 0x40..0xFE, which excludes '\r'/'\n' — that is why callers
+// may split GBK text on raw line endings without decoding first.
+size_t gbk_decode(const uint8_t* src, size_t avail, uint32_t& cp) {
+  const uint8_t lead = src[0];
+  if (lead < 0x80) {
+    cp = lead;
+    return 1;
+  }
+  if (lead >= 0x81 && lead <= 0xfe && avail >= 2) {
+    const uint8_t trail = src[1];
+    if (trail >= 0x40 && trail <= 0xfe && trail != 0x7f) {
+      const unsigned short uni = ff_oem2uni(
+          static_cast<unsigned short>((lead << 8) | trail), gbk::kCodePage);
+      cp = uni != 0 ? uni : 0xfffd;
+      return 2;
+    }
+    // GB18030 four-byte form: 0x81-0xFE, 0x30-0x39, 0x81-0xFE, 0x30-0x39.
+    // Those carry CJK extension blocks, which are rare in novels and have no
+    // table in this project, so the whole sequence is consumed as ONE
+    // replacement character: the text stays aligned instead of turning into
+    // four U+FFFD (and possibly desynchronising the rest of the line).
+    if (trail >= 0x30 && trail <= 0x39 && avail >= 4) {
+      const uint8_t b2 = src[2];
+      const uint8_t b3 = src[3];
+      if (b2 >= 0x81 && b2 <= 0xfe && b3 >= 0x30 && b3 <= 0x39) {
+        cp = 0xfffd;
+        return 4;
+      }
+    }
+  }
+  // Single-byte CP936 extension (0x80 is the euro sign) and anything illegal.
+  const unsigned short single = ff_oem2uni(lead, gbk::kCodePage);
+  if (single != 0) {
+    cp = single;
+    return 1;
+  }
+  cp = 0xfffd;
+  return 1;
+}
+
+size_t transcode_gbk_core(const uint8_t* src, size_t src_size, size_t min_out,
+                          std::string& utf8_out) {
+  size_t pos = 0;
+  // Measured against what this call produced: callers pass a buffer that still
+  // holds the previous window (see Reader::build_transcoded_pages).
+  const size_t produced_at_entry = utf8_out.size();
+  while (pos < src_size) {
+    if (min_out != 0 && utf8_out.size() - produced_at_entry >= min_out) break;
+    uint32_t cp = 0;
+    pos += gbk_decode(src + pos, src_size - pos, cp);
+    append_utf8(utf8_out, cp);
+  }
+  return pos;
+}
+
+struct Utf8Tally {
+  size_t multi = 0;   // well-formed multi-byte characters
+  size_t bad = 0;     // malformed sequences
+  bool saw_high = false;
+};
+
+// A character cut in half by the end of the sample is not damage: the sample is
+// a prefix of the file, not a whole document.
+Utf8Tally tally_utf8(const uint8_t* data, size_t size) {
+  Utf8Tally t;
+  size_t i = 0;
+  while (i < size) {
+    const uint8_t b = data[i];
+    if (b < 0x80) {
+      ++i;
+      continue;
+    }
+    t.saw_high = true;
+    size_t extra = 0;
+    uint32_t cp = 0;
+    if ((b & 0xe0) == 0xc0) {
+      extra = 1;
+      cp = b & 0x1f;
+    } else if ((b & 0xf0) == 0xe0) {
+      extra = 2;
+      cp = b & 0x0f;
+    } else if ((b & 0xf8) == 0xf0) {
+      extra = 3;
+      cp = b & 0x07;
+    } else {
+      ++t.bad;
+      ++i;
+      continue;
+    }
+    if (i + extra >= size) break;
+    bool ok = true;
+    for (size_t k = 1; k <= extra; ++k) {
+      const uint8_t c = data[i + k];
+      if ((c & 0xc0) != 0x80) {
+        ok = false;
+        break;
+      }
+      cp = (cp << 6) | (c & 0x3f);
+    }
+    static const uint32_t kMin[4] = {0, 0x80, 0x800, 0x10000};
+    if (!ok || cp < kMin[extra] || cp > 0x10ffff ||
+        (cp >= 0xd800 && cp <= 0xdfff)) {
+      ++t.bad;
+      ++i;
+      continue;
+    }
+    ++t.multi;
+    i += extra + 1;
+  }
+  return t;
+}
+
+struct GbkTally {
+  size_t pairs = 0;  // bytes that decoded as a valid CP936 character
+  size_t bad = 0;    // bytes that did not
+};
+
+GbkTally tally_gbk(const uint8_t* data, size_t size) {
+  GbkTally t;
+  size_t i = 0;
+  while (i < size) {
+    const uint8_t b = data[i];
+    if (b < 0x80) {
+      ++i;
+      continue;
+    }
+    uint32_t cp = 0;
+    const size_t used = gbk_decode(data + i, size - i, cp);
+    if (cp == 0xfffd) {
+      ++t.bad;
+    } else if (used >= 2) {
+      ++t.pairs;
+    }
+    i += used;
+  }
+  return t;
+}
+
+}  // namespace
+
+Encoding detect_encoding(const uint8_t* data, size_t size) {
+  if (data == nullptr || size == 0) return Encoding::Utf8;
+  const Encoding bom = sniff_encoding(data, size);
+  if (bom != Encoding::Utf8) return bom;
+
+  const Utf8Tally u = tally_utf8(data, size);
+  if (u.bad == 0) return Encoding::Utf8;
+  // Tolerate a little damage in otherwise well-formed UTF-8 (a torn download, a
+  // stray 0xFF). Treating a mildly damaged UTF-8 book as GBK would turn every
+  // page into mojibake, which is much worse than a few replacement characters.
+  if (u.multi >= 32 && u.bad * 32 <= u.multi) return Encoding::Utf8;
+
+  // Not UTF-8. If the high bytes form clean CP936 characters, that is a far
+  // better explanation than "UTF-8 with a lot of damage".
+  const GbkTally g = tally_gbk(data, size);
+  if (g.pairs >= 4 && g.bad * 8 <= g.pairs) return Encoding::Gbk;
+  return Encoding::Utf8;
+}
+
+size_t transcode_gbk_to_utf8(const uint8_t* src, size_t src_size,
+                             std::string& utf8_out) {
+  if (src == nullptr || src_size == 0) return 0;
+  return transcode_gbk_core(src, src_size, 0, utf8_out);
+}
+
+size_t gbk_decode_one(const uint8_t* src, size_t src_size, uint32_t* codepoint) {
+  if (src == nullptr || src_size == 0) {
+    if (codepoint != nullptr) *codepoint = 0xfffd;
+    return 0;
+  }
+  uint32_t cp = 0;
+  const size_t used = gbk_decode(src, src_size, cp);
+  if (codepoint != nullptr) *codepoint = cp;
+  return used;
+}
+
+size_t transcode_gbk_to_utf8_limit(const uint8_t* src, size_t src_size,
+                                   size_t min_utf8_bytes,
+                                   std::string& utf8_out) {
+  if (src == nullptr || src_size == 0) return 0;
+  return transcode_gbk_core(src, src_size, min_utf8_bytes, utf8_out);
+}
+
+size_t gbk_raw_bytes_for_utf8_prefix(const uint8_t* raw, size_t raw_size,
+                                     size_t utf8_prefix_bytes) {
+  if (raw == nullptr || raw_size == 0) return 0;
+  size_t pos = 0;
+  size_t produced = 0;
+  size_t before_last = 0;
+  while (pos < raw_size && produced < utf8_prefix_bytes) {
+    uint32_t cp = 0;
+    const size_t used = gbk_decode(raw + pos, raw_size - pos, cp);
+    before_last = pos;
+    pos += used;
+    produced += utf8_size_of(cp);
+  }
+  // Exact by construction when the prefix ends on a character boundary; the
+  // fallback keeps a caller inside the buffer if it ever does not.
+  return produced == utf8_prefix_bytes ? pos : before_last;
 }
 
 }  // namespace reader::codec

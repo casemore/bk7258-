@@ -41,6 +41,33 @@ done
 EPUB_CORE=("$EPUB/epub_common.cpp" "$EPUB/epub_zip.cpp" "$EPUB/epub_inflate.cpp")
 HOST_PAL="$HERE/host_pal.cpp"
 
+# CP936（GBK）码表：正文转码用的就是 FatFs 那张表（FF_CODE_PAGE=936），
+# 直接从 SDK 编译 ffunicode.c —— 测的是固件里跑的那份代码，不是替身。
+# 每个链了 text_codec.cpp 的用例都要它，所以直接并进公共 FLAGS：分散加到 6 个
+# run_test 调用点上，迟早会漏掉一个。
+FATFS_SRC="$(cd "$ROOT/../.." && pwd)/ap/components/fatfs"
+FFUNICODE_OBJ="$OUT/ffunicode.o"
+GBK_REAL_TABLE=0
+if [[ -f "$FATFS_SRC/ffunicode.c" ]]; then
+    if "$CC" -std=c11 -O2 -w -c "$FATFS_SRC/ffunicode.c" -o "$FFUNICODE_OBJ" \
+            -I"$FATFS_SRC" -I"$HERE/stubs"; then
+        GBK_REAL_TABLE=1
+    fi
+fi
+if [[ $GBK_REAL_TABLE -eq 0 ]]; then
+    echo "== warning: SDK ffunicode.c 不可用，GBK 断言将跳过（用空表占位）"
+    cat > "$OUT/gbk_stub.c" <<'STUB'
+unsigned short ff_oem2uni(unsigned short oem, unsigned short cp) {
+    (void)oem; (void)cp; return 0;
+}
+unsigned short ff_uni2oem(unsigned short uni, unsigned short cp) {
+    (void)uni; (void)cp; return 0;
+}
+STUB
+    "$CC" -std=c11 -c "$OUT/gbk_stub.c" -o "$FFUNICODE_OBJ"
+fi
+FLAGS+=("$FFUNICODE_OBJ" "-DREADER_HOST_GBK_TABLE=$GBK_REAL_TABLE")
+
 pass=0
 fail=0
 
@@ -137,6 +164,14 @@ run_test test_reader_index \
 # 固件里的双重推进 bug 它看不见，所以这里直接驱动 txt_reader.cpp。
 run_test test_utf16_index \
     "$HERE/test_utf16_index.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
+    "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
+    "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
+    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+
+# GBK 正文：网上抓的中文 TXT 绝大多数是 GBK（无 BOM）。必须和 UTF-8 一样能
+# 分页、索引、读回 —— 这正是"这个 txt 不支持"那类报告。
+run_test test_gbk_index \
+    "$HERE/test_gbk_index.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
     "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
     "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread

@@ -209,11 +209,12 @@ index_format::Metadata metadata_for(const std::string& path, uint64_t file_size,
   struct stat info{};
   const uint64_t modified = stat(path.c_str(), &info) == 0 ? static_cast<uint64_t>(info.st_mtime) : 0;
   const auto& font = font::body_font();
-  // 编码码 3 让 EPUB 缓存的索引与同名 TXT 索引互不覆盖：同样的字节在标记
-  // 语义下分页不同，而且缓存格式可能随提取器版本变化。
+  // 编码码让同名文件的不同编码、以及 EPUB 缓存，各自拥有互不覆盖的索引：
+  // 同样的字节在标记语义/不同编码下分页不同，缓存格式也可能随提取器版本变化。
   const uint32_t enc_code = explicit_markers ? 3 :
       encoding == codec::Encoding::Utf16Le ? 1 :
-      encoding == codec::Encoding::Utf16Be ? 2 : 0;
+      encoding == codec::Encoding::Utf16Be ? 2 :
+      encoding == codec::Encoding::Gbk ? 4 : 0;
   return {
       file_size,
       modified,
@@ -228,6 +229,60 @@ index_format::Metadata metadata_for(const std::string& path, uint64_t file_size,
 }  // namespace
 
 // ── Chapter scanning ─────────────────────────────────────────
+
+bool is_ascii_sample(const uint8_t* data, size_t size) {
+  for (size_t i = 0; i < size; ++i) {
+    if (data[i] >= 0x80) return false;
+  }
+  return true;
+}
+
+/* 读一段样本并判定编码。
+ *
+ * 只取文件开头是不够的：有的书以纯英文前言/版权页开头，后面才是 GBK 正文，
+ * 纯 ASCII 样本对 UTF-8 和 GBK 都"合法"。所以开头的样本没有高位字节时，
+ * 再从文件中间取一段重新判一次。
+ *
+ * 缓冲区走 PSRAM：这条路径可能跑在只有 4 KiB 栈的触摸任务里（open 由
+ * reading_session 调用），放一个几 KiB 的栈数组会直接踩穿。 */
+codec::Encoding detect_sample_encoding(pal_file_t* file) {
+  constexpr size_t kSampleBytes = 4096;
+  const int64_t file_size = pal_file_size(file);
+  if (file_size <= 0) return codec::Encoding::Utf8;
+
+  uint8_t* sample = static_cast<uint8_t*>(pal_psram_malloc(kSampleBytes));
+  if (sample == nullptr) {
+    // 判不了编码就按 UTF-8 走：这也是以前的行为，不至于打不开书。
+    PAL_LOGW(TAG, "cannot allocate %u B for encoding sample; assuming UTF-8",
+             static_cast<unsigned>(kSampleBytes));
+    return codec::Encoding::Utf8;
+  }
+
+  codec::Encoding guess = codec::Encoding::Utf8;
+  const auto read_at = [&](uint64_t offset, size_t* got) {
+    if (pal_file_seek(file, offset) != READER_OK) {
+      *got = 0;
+      return;
+    }
+    size_t bytes = 0;
+    read_block_fully(file, sample, kSampleBytes, &bytes);
+    *got = bytes;
+  };
+
+  size_t head = 0;
+  read_at(0, &head);
+  if (head != 0) {
+    guess = codec::detect_encoding(sample, head);
+    if (guess == codec::Encoding::Utf8 && is_ascii_sample(sample, head) &&
+        static_cast<uint64_t>(file_size) > kSampleBytes) {
+      size_t mid = 0;
+      read_at(static_cast<uint64_t>(file_size) / 2, &mid);
+      if (mid != 0) guess = codec::detect_encoding(sample, mid);
+    }
+  }
+  pal_psram_free(sample);
+  return guess;
+}
 
 void Reader::scan_chapters(const uint8_t* data, size_t size, uint64_t base_offset) {
   size_t pos = 0;
@@ -327,6 +382,57 @@ void Reader::scan_chapters_utf16(const uint8_t* data, size_t size, uint64_t base
   }
 }
 
+void Reader::scan_chapters_gbk(const uint8_t* data, size_t size,
+                               uint64_t base_offset) {
+  // GBK 的尾字节范围是 0x40..0xFE，不含 0x0A/0x0D，所以可以直接按字节找行尾，
+  // 双字节字符不会被切开 —— 这一点让 GBK 比 UTF-16 好处理得多。
+  //
+  // 判断标题前只解"第一个非空白字符"这一个字；正文行连转码都不做。整行
+  // 转码是 UTF-16 扫描里最耗时的一步（326 KB 的书里占了大部分扫描时间）。
+  size_t pos = 0;
+  // 块从任意偏移开始，它的第一行通常是上一块某行的尾巴：尾巴不是行首，
+  // 拿它做判断会造出幽灵章节（与 scan_chapters 同理）。
+  if (base_offset != 0) {
+    while (pos < size && data[pos] != '\n' && data[pos] != '\r') ++pos;
+    if (pos >= size) return;  // 整块都在行中间
+    if (data[pos] == '\r') ++pos;
+    if (pos < size && data[pos] == '\n') ++pos;
+  }
+
+  std::string utf8_line;
+  utf8_line.reserve(128);
+  while (pos < size) {
+    const size_t line_start = pos;
+    while (pos < size && data[pos] != '\n' && data[pos] != '\r') ++pos;
+    // 行尾正好落在块边界上时，这行可能还有下文，交给下一块判断。
+    if (pos >= size) break;
+    const size_t line_end = pos;
+    if (data[pos] == '\r') ++pos;
+    if (pos < size && data[pos] == '\n') ++pos;
+    if (line_end == line_start) continue;
+
+    uint32_t first = 0;
+    bool found = false;
+    for (size_t probe = line_start; probe < line_end;) {
+      uint32_t cp = 0;
+      const size_t used = codec::gbk_decode_one(data + probe, line_end - probe, &cp);
+      probe += used == 0 ? 1 : used;
+      // 与 is_chapter_title() 忽略的前导空白一致（含全角空格）。
+      if (cp == ' ' || cp == '\t' || cp == 0x3000) continue;
+      first = cp;
+      found = true;
+      break;
+    }
+    if (!found || !can_start_chapter_title(first)) continue;
+
+    utf8_line.clear();
+    codec::transcode_gbk_to_utf8(data + line_start, line_end - line_start, utf8_line);
+    if (is_chapter_title(utf8_line)) {
+      chapters_.push_back({base_offset + line_start, 0, utf8_line});
+    }
+  }
+}
+
 void Reader::map_chapters_to_pages(const index_format::OffsetVector& offsets) {
   if (chapters_.empty() || offsets.empty()) return;
   for (auto& ch : chapters_) {
@@ -359,17 +465,26 @@ reader_err_t Reader::open(const char* path, OpenOptions options) {
   index_ = {};
   chapters_.clear();
 
-  // Detect encoding from BOM
-  uint8_t bom[4]{};
-  if (pal_file_read(file_, bom, 4) > 0) {
-    encoding_ = codec::sniff_encoding(bom, sizeof(bom));
-  } else {
-    encoding_ = codec::Encoding::Utf8;
+  // Detect encoding: a BOM is decisive, otherwise the sniffed encoding is only
+  // a guess. GBK has no BOM at all, so a Chinese TXT downloaded from the web
+  // (GBK) and a UTF-8 TXT look identical from the first four bytes -- the
+  // content has to be looked at.
+  encoding_ = codec::Encoding::Utf8;
+  {
+    uint8_t bom[4]{};
+    if (pal_file_read(file_, bom, sizeof(bom)) > 0) {
+      encoding_ = codec::sniff_encoding(bom, sizeof(bom));
+    }
+    (void)pal_file_seek(file_, 0);
   }
-  (void)pal_file_seek(file_, 0);
+  if (encoding_ == codec::Encoding::Utf8) {
+    encoding_ = detect_sample_encoding(file_);
+    (void)pal_file_seek(file_, 0);
+  }
   PAL_LOGI(TAG, "encoding detected: %s%s",
            encoding_ == codec::Encoding::Utf16Le ? "UTF-16-LE" :
-           encoding_ == codec::Encoding::Utf16Be ? "UTF-16-BE" : "UTF-8",
+           encoding_ == codec::Encoding::Utf16Be ? "UTF-16-BE" :
+           encoding_ == codec::Encoding::Gbk ? "GBK" : "UTF-8",
            explicit_markers_ ? " (EPUB markers)" : "");
   if (explicit_markers_ && encoding_ != codec::Encoding::Utf8) {
     // 缓存写入端永远输出 UTF-8；其它编码下继续按 ASCII 解析标记行只会
@@ -596,17 +711,23 @@ reader_err_t Reader::build_index_pipeline(const index_format::Metadata& metadata
 // window size carries over to the next block. Page boundaries are unchanged:
 // layout sees exactly the same UTF-8 stream, and consumed bytes are mapped back
 // to raw UTF-16 bytes with the same helper as before.
-void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
-                               uint64_t pending_offset, bool at_eof,
-                               const font::Font& layout_font,
-                               const uint8_t* bmp_advances,
-                               const layout::ExtendedAdvance* wide_advances,
-                               size_t wide_count, bool is_le, size_t& utf8_cursor,
-                               size_t& window, std::string& utf8_buf,
-                               size_t& raw_after_window,
-                               layout::Page& page, PageIndex& index,
-                               reader_err_t& result, bool& done,
-                               int64_t& transcode_us, int64_t& layout_us) {
+void Reader::build_transcoded_pages(const std::string& raw, size_t& raw_cursor,
+                                    uint64_t pending_offset, bool at_eof,
+                                    const font::Font& layout_font,
+                                    const uint8_t* bmp_advances,
+                                    const layout::ExtendedAdvance* wide_advances,
+                                    size_t wide_count, codec::Encoding encoding,
+                                    size_t& utf8_cursor,
+                                    size_t& window, std::string& utf8_buf,
+                                    size_t& raw_after_window,
+                                    layout::Page& page, PageIndex& index,
+                                    reader_err_t& result, bool& done,
+                                    int64_t& transcode_us, int64_t& layout_us) {
+  // GBK 与 UTF-16 走的是同一条流水线：两者都不是 UTF-8，都要"按窗口转码 ->
+  // 排版 -> 把排版消耗的 UTF-8 字节映射回原始字节"。区别只有两处 —— 转码
+  // 函数、以及映射函数（UTF-16 可以直接数码元，GBK 必须重走原始字节）。
+  const bool is_gbk = (encoding == codec::Encoding::Gbk);
+  const bool is_le = (encoding == codec::Encoding::Utf16Le);
   // Budget in UTF-8 bytes a page may see past its own start. The firmware hands
   // layout a whole window (>= kUtf16FirstWindow), which is deliberately much
   // more than one page: layout_page() looks at the remaining input to decide
@@ -673,19 +794,24 @@ void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
         // ~1 KB. read_page() rejects anything over kPageReadLimit (16 KiB), so
         // every page past the first window boundary failed to load and the book
         // looked unsupported.
-        const size_t extra_raw = codec::transcode_utf16_to_utf8_limit(
-            reinterpret_cast<const uint8_t*>(raw.data() + raw_after_window),
-            raw.size() - raw_after_window, is_le,
-            // The BOM must stay in the buffer. Layout already skips a UTF-8 BOM
-            // at the beginning of the file, and dropping it here instead made
-            // the buffer no longer start at raw_cursor: page N's UTF-8
-            // consumption was mapped back to raw bytes without those 2 BOM
-            // bytes, so every page from the second one on started one character
-            // too early. That page then opened with the previous page's trailing
-            // newline, which costs a line of its own, and the last line of real
-            // text was pushed off the bottom and never drawn -- characters
-            // vanishing at every page break.
-            false, window - utf8_cursor - held, utf8_buf);
+        const size_t extra_raw = is_gbk
+            ? codec::transcode_gbk_to_utf8_limit(
+                  reinterpret_cast<const uint8_t*>(raw.data() + raw_after_window),
+                  raw.size() - raw_after_window, window - utf8_cursor - held,
+                  utf8_buf)
+            : codec::transcode_utf16_to_utf8_limit(
+                  reinterpret_cast<const uint8_t*>(raw.data() + raw_after_window),
+                  raw.size() - raw_after_window, is_le,
+                  // The BOM must stay in the buffer. Layout already skips a UTF-8
+                  // BOM at the beginning of the file, and dropping it here instead
+                  // made the buffer no longer start at raw_cursor: page N's UTF-8
+                  // consumption was mapped back to raw bytes without those 2 BOM
+                  // bytes, so every page from the second one on started one
+                  // character too early. That page then opened with the previous
+                  // page's trailing newline, which costs a line of its own, and the
+                  // last line of real text was pushed off the bottom and never
+                  // drawn -- characters vanishing at every page break.
+                  false, window - utf8_cursor - held, utf8_buf);
         transcode_us += pal_now_us() - tc_start;
         t_transcode_calls = t_transcode_calls + 1;
         t_transcode_bytes = t_transcode_bytes + (utf8_buf.size() - held);
@@ -759,10 +885,18 @@ void Reader::build_utf16_pages(const std::string& raw, size_t& raw_cursor,
                static_cast<unsigned>(pal_internal_largest_free_block()));
     }
 
-    // Map UTF-8 consumed bytes back to raw UTF-16 bytes consumed. The prefix is
-    // at a character boundary because layout stops on one.
-    const size_t raw_consumed = codec::utf8_prefix_to_utf16_raw_bytes(
-        utf8_buf.data() + utf8_cursor, page.consumed_bytes);
+    // Map UTF-8 consumed bytes back to raw bytes consumed. The prefix is at a
+    // character boundary because layout stops on one.
+    //
+    // UTF-16 can count code units; GBK cannot (one or two raw bytes per
+    // character, and some characters have more than one CP936 spelling), so it
+    // walks the raw window with the same decoder that produced the UTF-8.
+    const size_t raw_consumed = is_gbk
+        ? codec::gbk_raw_bytes_for_utf8_prefix(
+              reinterpret_cast<const uint8_t*>(raw.data() + raw_cursor),
+              raw_after_window - raw_cursor, page.consumed_bytes)
+        : codec::utf8_prefix_to_utf16_raw_bytes(
+              utf8_buf.data() + utf8_cursor, page.consumed_bytes);
     utf8_cursor += page.consumed_bytes;
     raw_cursor += raw_consumed;
 
@@ -949,6 +1083,10 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   const bool is_utf16 = (encoding_ == codec::Encoding::Utf16Le ||
                          encoding_ == codec::Encoding::Utf16Be);
   const bool is_le = (encoding_ == codec::Encoding::Utf16Le);
+  const bool is_gbk = (encoding_ == codec::Encoding::Gbk);
+  // 非 UTF-8 都要走"窗口转码"那条路：UTF-16 大小端与 GBK 的区别被
+  // build_transcoded_pages() 内部消化掉了。
+  const bool needs_transcode = is_utf16 || is_gbk;
 
   int64_t wait_total_us = 0, scan_total_us = 0, layout_total_us = 0;
   // Reused across every page of the book: see layout_page_into().
@@ -1011,6 +1149,8 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     if (!explicit_markers_ && block.size != 0) {
       if (is_utf16) {
         scan_chapters_utf16(block.data, block.size, block.offset, is_le);
+      } else if (is_gbk) {
+        scan_chapters_gbk(block.data, block.size, block.offset);
       } else {
         PAL_LOGI(TAG, "index scan: begin %u bytes, chapters=%u",
                  static_cast<unsigned>(block.size), static_cast<unsigned>(chapters_.size()));
@@ -1039,16 +1179,16 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     }
     const bool at_eof = block.eof || pending_offset + pending.size() >= metadata.file_size;
 
-    // UTF-16 has its own loop: one transcode window feeds several pages, so
-    // "raw input in, one page out" does not hold. It computes exactly the same
-    // page offsets as the UTF-8 loop below, advancing pending_cursor the same
-    // way: (pending_offset + pending_cursor) is always the next page's offset.
-    if (is_utf16) {
+    // 非 UTF-8（UTF-16 / GBK）有自己的循环：一次转码窗口喂多页，所以
+    // "输入一段就出一页"不成立。它算出的页偏移与下面 UTF-8 循环完全一致，
+    // pending_cursor 的推进方式也相同：(pending_offset + pending_cursor)
+    // 永远是下一页的起始偏移。
+    if (needs_transcode) {
       const size_t pages_before = index.offsets.size();
-      build_utf16_pages(pending, pending_cursor, pending_offset, at_eof, layout_font,
-                        bmp_advances.get(), wide_advances.get(), wide_count, is_le,
-                        utf8_cursor, utf16_window, utf8_buf, raw_after_window, page, index,
-                        result, done, transcode_total_us, layout_total_us);
+      build_transcoded_pages(pending, pending_cursor, pending_offset, at_eof, layout_font,
+                             bmp_advances.get(), wide_advances.get(), wide_count, encoding_,
+                             utf8_cursor, utf16_window, utf8_buf, raw_after_window, page, index,
+                             result, done, transcode_total_us, layout_total_us);
       // The helper walks many pages per call; feed the idle task here the same
       // way the UTF-8 loop does per page, so the task watchdog never fires.
       if (index.offsets.size() != pages_before && pal_now_us() - last_yield_us >= 100000) {
@@ -1057,7 +1197,7 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
       }
     }
     // UTF-8: lay out directly against the pending buffer, one page per pass.
-    while (!is_utf16 && pending_cursor < pending.size()) {
+    while (!needs_transcode && pending_cursor < pending.size()) {
       const std::string_view raw_remaining(pending.data() + pending_cursor, pending.size() - pending_cursor);
       const uint64_t page_offset = pending_offset + pending_cursor;
 
@@ -1288,6 +1428,21 @@ reader_err_t Reader::read_page(uint32_t page, std::string& utf8) {
     codec::transcode_utf16_to_utf8(
         reinterpret_cast<const uint8_t*>(raw.data()), raw.size(),
         is_le, start == 0, utf8);
+    return READER_OK;
+  }
+
+  if (encoding_ == codec::Encoding::Gbk) {
+    // 页边界就是字符边界（偏移来自索引，索引是按字符推进的），所以整段
+    // 直接转码即可，不需要跨页拼接。
+    std::string raw;
+    raw.resize(static_cast<size_t>(end - start));
+    if (!raw.empty() && !read_block_fully(file_, reinterpret_cast<uint8_t*>(raw.data()), raw.size(), nullptr)) {
+      utf8.clear();
+      return READER_FAIL;
+    }
+    utf8.clear();
+    codec::transcode_gbk_to_utf8(
+        reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), utf8);
     return READER_OK;
   }
 

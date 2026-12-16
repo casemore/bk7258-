@@ -7,17 +7,12 @@
 
 #include <cstdint>
 
+#include "gbk_tables.h"
+
 namespace reader::text {
 namespace {
 
-extern "C" {
-/* 与 ff.h 的声明一致；WCHAR 是 unsigned short。不 include ff.h，
- * 避免把 FatFs 的宏和类型带进 C++ 翻译单元。 */
-unsigned short ff_oem2uni(unsigned short oem, unsigned short cp);
-unsigned short ff_uni2oem(unsigned short uni, unsigned short cp);
-}
-
-constexpr unsigned short kGbkCodePage = 936;
+// 码表来自 FatFs（FF_CODE_PAGE=936），见 gbk_tables.h。
 
 void append_utf8(std::string& out, uint32_t cp) {
   if (cp < 0x80) {
@@ -82,7 +77,7 @@ std::string gbk_to_utf8(std::string_view gbk) {
           trail != 0x7F) {
         const unsigned short code =
             static_cast<unsigned short>((lead << 8) | trail);
-        const unsigned short uni = ff_oem2uni(code, kGbkCodePage);
+        const unsigned short uni = ff_oem2uni(code, gbk::kCodePage);
         if (uni != 0) {
           append_utf8(out, uni);
           i += 2;
@@ -92,7 +87,7 @@ std::string gbk_to_utf8(std::string_view gbk) {
     }
     // CP936 还有单字节扩展字（例如 0x80 = U+20AC 欧元符号）。
     {
-      const unsigned short single = ff_oem2uni(lead, kGbkCodePage);
+      const unsigned short single = ff_oem2uni(lead, gbk::kCodePage);
       if (single != 0) {
         append_utf8(out, single);
         ++i;
@@ -128,7 +123,7 @@ std::string utf8_to_gbk(std::string_view utf8) {
       continue;
     }
     const unsigned short oem =
-        ff_uni2oem(static_cast<unsigned short>(cp), kGbkCodePage);
+        ff_uni2oem(static_cast<unsigned short>(cp), gbk::kCodePage);
     if (oem >= 0x100) {
       out.push_back(static_cast<char>(oem >> 8));
       out.push_back(static_cast<char>(oem & 0xFF));
