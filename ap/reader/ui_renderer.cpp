@@ -450,7 +450,7 @@ void draw_back_label(Frame frame, const font::Font& font) {
     pixel(frame, left, y, true);
     pixel(frame, right, y, true);
   }
-  draw_utf8(frame, left + 16, top + 36, font, "返回");
+  draw_utf8(frame, left + 16, ui_metrics::back_text_baseline(font), font, "返回");
 }
 
 }  // namespace
@@ -1092,11 +1092,12 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
   clear(frame, true);
 
   constexpr int kSideMargin = 24;
+  const auto layout = ui_metrics::settings_layout(font, frame.width, frame.height);
   // Title with underline rule.
-  const int title_baseline = 40 + font.ascender;
+  const int title_baseline = layout.title_baseline;
   draw_back_label(frame, font);
   draw_utf8(frame, kSideMargin, title_baseline, font, "阅读设置");
-  const int rule_y = title_baseline + static_cast<int>(font.descender) + 10;
+  const int rule_y = layout.rule_y;
 
   const bool gfx_ok = gfx_init();
   if (gfx_ok) {
@@ -1106,39 +1107,17 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
     for (int x = kSideMargin; x < frame.width - kSideMargin; ++x) pixel(frame, x, rule_y, true);
   }
 
-  // 底部提示占位：行区不能压到它。几何与 settings_row_at_y() 一致。
-  const int hint_baseline = frame.height - static_cast<int>(font.descender) / 2 - 14;
-  const int hint_top = hint_baseline - static_cast<int>(font.ascender) / 2 - 4;
-  const int content_top = rule_y + 26;
-  constexpr int kRows = 8;       // selectable rows before the back entry
-  constexpr int kSections = 3;
-  constexpr int kBackGap = 8;
-  constexpr int kBandPad = 6;    // selection band padding past the baseline
-  const int row_min = std::max<int>(font.line_height + 8, 48);
-  const int section_min = static_cast<int>(font.ascender) / 2 +
-                          static_cast<int>(font.descender) / 2 + 8;
-  int row_step = std::max<int>(font.line_height + 18, 60);
-  int section_step = std::max<int>(font.line_height / 2 + 8, 26);
-  const auto content_bottom = [&](int rs, int ss) {
-    return content_top + kSections * ss + kRows * rs + kBackGap +
-           static_cast<int>(font.ascender) + static_cast<int>(font.descender) +
-           kBandPad;
-  };
-  for (; row_step > row_min && content_bottom(row_step, section_step) > hint_top; --row_step) {}
-  for (; section_step > section_min && content_bottom(row_step, section_step) > hint_top; --section_step) {}
-
-  int y = content_top;
+  int y = layout.content_top;
   const int card_x = kSideMargin;
   const int card_w = frame.width - 2 * kSideMargin;
-  const int card_gap = std::max(4, row_step / 12);
-  const int card_h = row_step - card_gap;
-  const int radius = std::max(6, row_step / 8);
+  const int card_h = layout.card_h;
+  const int radius = std::max(6, layout.row_step / 8);
 
-  // Small half-scale group heading; advances y past the heading.
+  // Group heading in the full body font; advances y past the heading.
   auto section = [&](std::string_view label) {
-    const int base = y + font.ascender / 2;
-    draw_utf8_half(frame, kSideMargin, base, font, label);
-    y += section_step;
+    const int base = y + static_cast<int>(font.ascender);
+    draw_utf8(frame, kSideMargin, base, font, label);
+    y += layout.section_step;
   };
 
   // One settings row inside a rounded card, with an inline right-aligned value.
@@ -1151,7 +1130,7 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
     constexpr int kTextPad = 16;   // 文字距卡片左右边的内边距
     draw_label_value_row(frame, font, baseline, card_x + kTextPad,
                          card_x + card_w - kTextPad, label, value);
-    y += row_step;
+    y += layout.row_step;
   };
 
   section("阅读");
@@ -1171,7 +1150,10 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
   row(7, "分割线", show_separator ? "开启" : "关闭");
 
   if (gfx_ok) gfx_flush_to(frame);
-  draw_utf8_half(frame, 170, hint_baseline, font, "点击选项切换");
+  const std::string hint_text = fit_utf8(font, "点击选项切换", layout.hint_max_width);
+  const int hint_w = utf8_width(font, hint_text);
+  const int hint_x = layout.hint_left + std::max((layout.hint_max_width - hint_w) / 2, 0);
+  draw_utf8(frame, hint_x, layout.hint_baseline, font, hint_text);
   return READER_OK;
 }
 
