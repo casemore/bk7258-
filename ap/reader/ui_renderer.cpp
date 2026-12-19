@@ -41,7 +41,7 @@ void gray_pixel(GrayFrame frame, int x, int y, uint8_t gray) {
 
 // ── UI 文字灰阶叠加层 ────────────────────────────────────────────
 //
-// 只有文字绘制函数（draw_glyph / draw_glyph_half / draw_dash_1bpp）会写它。
+// 只有文字绘制函数（draw_glyph / draw_dash_1bpp）会写它。
 // 圆角框、分隔线、图标、进度点都是纯黑白，留在 1bpp 的 Frame 里不动 ——
 // 这样它们不会带上灰阶。
 
@@ -201,49 +201,6 @@ bool next_utf8(std::string_view text, size_t& offset, uint32_t& codepoint) {
 }
 
 
-int draw_glyph_gray4_half(GrayFrame frame, int x, int baseline, const font::Font& font,
-                          uint32_t codepoint) {
-  const font::Glyph* glyph = font::find(font, codepoint);
-  if (glyph == nullptr) glyph = font::find(font, 0xfffd);
-  if (glyph == nullptr) {
-    const int advance = std::max<int>(font.pixel_size / 2, 1);
-    if (is_dash_like(codepoint)) draw_dash_gray4(frame, x, baseline, font, advance, is_solid_box_rule(codepoint));
-    return advance;
-  }
-  const uint8_t* bitmap = font.bitmap + glyph->offset;
-  const bool gray4_source = font::body_font_is_gray4();
-  const int row_bytes = gray4_source ? (glyph->width + 3) / 4
-                                     : (glyph->width + 7) / 8;
-  const int top = baseline - glyph->bearing_y / 2;
-  const int left = x + glyph->bearing_x / 2;
-  for (int row = 0; row < glyph->height; row += 2) {
-    for (int col = 0; col < glyph->width; col += 2) {
-      uint8_t coverage = 0;
-      for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
-        const int sy = row + dy, sx = col + dx;
-        if (sy < glyph->height && sx < glyph->width) {
-          const uint8_t sample = gray4_source
-              ? static_cast<uint8_t>((bitmap[sy * row_bytes + sx / 4] >>
-                                      (6 - 2 * (sx % 4))) & 0x03)
-              : static_cast<uint8_t>((bitmap[sy * row_bytes + sx / 8] &
-                                      (0x80 >> (sx % 8))) != 0 ? 3 : 0);
-          coverage = std::max<uint8_t>(coverage, sample);
-        }
-      }
-      if (coverage != 0) gray_pixel(frame, left + col / 2, top + row / 2,
-                                    static_cast<uint8_t>(3 - coverage));
-    }
-  }
-  return std::max<int>(glyph->advance / 2, 1);
-}
-
-void draw_utf8_gray4_half(GrayFrame frame, int x, int baseline, const font::Font& font,
-                          std::string_view text) {
-  size_t offset = 0; uint32_t codepoint = 0;
-  while (next_utf8(text, offset, codepoint))
-    x += draw_glyph_gray4_half(frame, x, baseline, font, codepoint);
-}
-
 // ── Glyph rendering (uses current font) ───────────────────────────
 
 int draw_glyph(Frame frame, int x, int baseline, const font::Font& font, uint32_t codepoint, bool inverted) {
@@ -332,65 +289,6 @@ void draw_utf8_centered(Frame frame, int baseline, const font::Font& font, std::
 
 // glyph_width() 曾在这里：单个码点的推进宽度。它只被 draw_utf8_wrapped()
 // 用，后者已删除（见下方说明），所以一并移除；需要宽度时用 utf8_width()。
-
-// ── Half-scale glyph rendering (compact status text) ─────────────
-// Downsample by 2x2 blocks: an output pixel is set if any source pixel
-// in its block is set, so thin strokes survive at small sizes. Uses the
-// body font data directly, so no extra font is embedded in flash.
-
-int draw_glyph_half(Frame frame, int x, int baseline, const font::Font& font, uint32_t codepoint, bool inverted) {
-  const font::Glyph* glyph = font::find(font, codepoint);
-  if (glyph == nullptr) glyph = font::find(font, 0xfffd);
-  if (glyph == nullptr) {
-    const int advance = std::max<int>(font.pixel_size / 2, 1);
-    if (is_dash_like(codepoint)) draw_dash_1bpp(frame, x, baseline, font, advance, inverted, is_solid_box_rule(codepoint));
-    return advance;
-  }
-  const uint8_t* bitmap = font.bitmap + glyph->offset;
-  const bool gray4_source = font::body_font_is_gray4() &&
-                            font.bitmap == font::body_font().bitmap;
-  const int row_bytes = gray4_source ? (glyph->width + 3) / 4
-                                     : (glyph->width + 7) / 8;
-  const int top = baseline - glyph->bearing_y / 2;
-  const int left = x + glyph->bearing_x / 2;
-  for (int row = 0; row < glyph->height; row += 2) {
-    for (int col = 0; col < glyph->width; col += 2) {
-      uint8_t coverage = 0;
-      for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
-        const int sy = row + dy, sx = col + dx;
-        if (sy < glyph->height && sx < glyph->width) {
-          const uint8_t sample = gray4_source
-              ? static_cast<uint8_t>((bitmap[sy * row_bytes + sx / 4] >>
-                                      (6 - 2 * (sx % 4))) & 0x03)
-              : static_cast<uint8_t>((bitmap[sy * row_bytes + sx / 8] &
-                                      (0x80 >> (sx % 8))) != 0 ? 3 : 0);
-          coverage = std::max<uint8_t>(coverage, sample);
-        }
-      }
-      if (coverage >= 2) pixel(frame, left + col / 2, top + row / 2, !inverted);
-      if (coverage != 0) ui_gray_coverage(left + col / 2, top + row / 2, coverage);
-    }
-  }
-  return std::max<int>(glyph->advance / 2, 1);
-}
-
-void draw_utf8_half(Frame frame, int x, int baseline, const font::Font& font, std::string_view text, bool inverted = false) {
-  size_t offset = 0;
-  uint32_t codepoint = 0;
-  while (next_utf8(text, offset, codepoint)) x += draw_glyph_half(frame, x, baseline, font, codepoint, inverted);
-}
-
-int utf8_width_half(const font::Font& font, std::string_view text) {
-  size_t offset = 0;
-  uint32_t codepoint = 0;
-  int width = 0;
-  while (next_utf8(text, offset, codepoint)) {
-    const font::Glyph* glyph = font::find(font, codepoint);
-    if (glyph == nullptr) glyph = font::find(font, 0xfffd);
-    width += glyph != nullptr ? std::max<int>(glyph->advance / 2, 1) : font.pixel_size / 2;
-  }
-  return width;
-}
 
 std::string format_bytes(uint64_t bytes) {
   char buf[32];
