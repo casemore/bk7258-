@@ -13,6 +13,7 @@
 #include "touch/hit_test.h"
 #include "ui_gfx.h"
 #include "ui_icons.h"
+#include "ui_metrics.h"
 
 namespace reader::ui {
 namespace {
@@ -294,6 +295,14 @@ int utf8_width(const font::Font& font, std::string_view text) {
     width += glyph != nullptr ? std::max<int>(glyph->advance, 1) : font.pixel_size;
   }
   return width;
+}
+
+void draw_utf8_gray4(GrayFrame frame, int x, int baseline, const font::Font& font,
+                     std::string_view text) {
+  size_t offset = 0;
+  uint32_t codepoint = 0;
+  while (next_utf8(text, offset, codepoint))
+    x += draw_glyph_gray4(frame, x, baseline, font, codepoint);
 }
 
 std::string fit_utf8(const font::Font& font, std::string_view text, int max_width) {
@@ -769,6 +778,7 @@ reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& body_font = font::body_font();
   clear(frame, true);
+  const auto bar = ui_metrics::reader_status_bar(body_font, frame.height);
 
   layout::Config config;
   config.width = frame.width - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT;
@@ -793,31 +803,29 @@ reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_
   if (display::show_progress_bar()) {
     // Optional separator line above the page number.
     if (display::show_separator()) {
-      const int separator_y = frame.height - LAYOUT_MARGIN_BOTTOM + 10;
+      const int separator_y = bar.separator_y;
       for (int x = 0; x < frame.width; ++x) pixel(frame, x, separator_y, true);
     }
 
     const int display_page = page + 1;  // 1-based
     char page_buf[32];
     snprintf(page_buf, sizeof(page_buf), "%d / %d", display_page, pages);
-    // Page number at half scale (≈16 px).
-    const int page_baseline = frame.height - LAYOUT_MARGIN_BOTTOM + 26;
-    const int page_text_width = utf8_width_half(body_font, page_buf);
-    draw_utf8_half(frame, std::max((frame.width - page_text_width) / 2, 0), page_baseline, body_font, page_buf);
+    const int page_baseline = bar.page_baseline;
+    const int page_text_width = utf8_width(body_font, page_buf);
+    draw_utf8(frame, std::max((frame.width - page_text_width) / 2, 0), page_baseline,
+              body_font, page_buf);
 
     // Two rows of 8×8 dots showing the same progress (both rows are
     // identical). Together they form a visually prominent indicator.
     constexpr int kDotSize = 8;
     constexpr int kDotGap = 4;
     constexpr int kDotRows = 2;
-    constexpr int kBottomPad = 2;
     // Fill the width: 40 dots × 12 px = 476 px, 2 px margin each side.
     const int kDotsPerRow = (frame.width + kDotGap) / (kDotSize + kDotGap);
     const int filled_count = pages > 0 ? (kDotsPerRow * display_page) / pages : 0;
     const int row_width = kDotsPerRow * (kDotSize + kDotGap) - kDotGap;
     const int start_x = (frame.width - row_width) / 2;
-    const int rows_height = kDotRows * kDotSize + (kDotRows - 1) * kDotGap;
-    const int first_row_y = frame.height - rows_height - kBottomPad;
+    const int first_row_y = bar.dots_top;
     for (int row = 0; row < kDotRows; ++row) {
       const int row_y = first_row_y + row * (kDotSize + kDotGap);
       for (int col = 0; col < kDotsPerRow; ++col) {
@@ -843,6 +851,7 @@ reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
       frame.stride != 120) return READER_ERR_INVALID_ARG;
   const auto& layout_font = font::body_font();
   const auto& gray_font = font::gray4_body_font();
+  const auto bar = ui_metrics::reader_status_bar(gray_font, frame.height);
   std::fill(frame.pixels, frame.pixels + frame.stride * frame.height,
             display::inverted() ? 0x00 : 0xff);
 
@@ -867,28 +876,21 @@ reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
   // Reader navigation is touch-only; no button labels on the page.
   if (display::show_progress_bar()) {
     if (display::show_separator()) {
-      draw_solid_gray(frame, 0, frame.height - LAYOUT_MARGIN_BOTTOM + 10,
-                      frame.width, 1, 0);
+      draw_solid_gray(frame, 0, bar.separator_y, frame.width, 1, 0);
     }
     const int display_page = page + 1;
     char page_buf[32];
     snprintf(page_buf, sizeof(page_buf), "%d / %d", display_page, pages);
-    int page_width = 0;
-    for (size_t offset = 0; offset < std::string_view(page_buf).size();) {
-      uint32_t cp = 0; next_utf8(page_buf, offset, cp);
-      const font::Glyph* glyph = font::find(gray_font, cp);
-      page_width += glyph != nullptr ? std::max<int>(glyph->advance / 2, 1)
-                                     : gray_font.pixel_size / 2;
-    }
-    draw_utf8_gray4_half(frame, std::max((frame.width - page_width) / 2, 0),
-                         frame.height - LAYOUT_MARGIN_BOTTOM + 26, gray_font, page_buf);
+    const int page_width = utf8_width(gray_font, page_buf);
+    draw_utf8_gray4(frame, std::max((frame.width - page_width) / 2, 0), bar.page_baseline,
+                    gray_font, page_buf);
 
-    constexpr int kDotSize = 8, kDotGap = 4, kDotRows = 2, kBottomPad = 2;
+    constexpr int kDotSize = 8, kDotGap = 4, kDotRows = 2;
     const int dots = (frame.width + kDotGap) / (kDotSize + kDotGap);
     const int filled = pages > 0 ? (dots * display_page) / pages : 0;
     const int row_width = dots * (kDotSize + kDotGap) - kDotGap;
     const int start_x = (frame.width - row_width) / 2;
-    const int first_y = frame.height - (kDotRows * kDotSize + (kDotRows - 1) * kDotGap) - kBottomPad;
+    const int first_y = bar.dots_top;
     for (int row = 0; row < kDotRows; ++row)
       for (int col = 0; col < dots; ++col)
         if (col < filled) draw_solid_gray(frame, start_x + col * (kDotSize + kDotGap),

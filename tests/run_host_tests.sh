@@ -166,7 +166,7 @@ run_test test_utf16_index \
     "$HERE/test_utf16_index.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
     "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
-    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+    "$HERE/host_reader_env.cpp" "$CORE/ui_metrics.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
 # GBK 正文：网上抓的中文 TXT 绝大多数是 GBK（无 BOM）。必须和 UTF-8 一样能
 # 分页、索引、读回 —— 这正是"这个 txt 不支持"那类报告。
@@ -174,7 +174,7 @@ run_test test_gbk_index \
     "$HERE/test_gbk_index.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
     "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
-    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+    "$HERE/host_reader_env.cpp" "$CORE/ui_metrics.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
 # 判断「要不要显示建索引提示」必须看索引内容而不是文件是否存在：文件存在但
 # 签名过期时曾经静默重建整本（实教28.txt 重建 992 页却没有提示页）。
@@ -182,7 +182,7 @@ run_test test_index_freshness \
     "$HERE/test_index_freshness.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
     "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
-    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+    "$HERE/host_reader_env.cpp" "$CORE/ui_metrics.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
 # 章节标题前有一个空行时，那一行不能被单独提交成一页（实教28.txt 第 348 页
 # 只有 2 字节，就是一个换行，阅读时显示为空白页）。
@@ -190,7 +190,7 @@ run_test test_blank_line_chapter \
     "$HERE/test_blank_line_chapter.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
     "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
-    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+    "$HERE/host_reader_env.cpp" "$CORE/ui_metrics.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
 # EPUB 缓存分页：章节标记行正好结束在 512 KiB 读块边界时，不能提交一个只有
 # 隐形标记的空页（固件里曾出现 20 字节的空白页）。
@@ -198,7 +198,7 @@ run_test test_epub_block_boundary \
     "$HERE/test_epub_block_boundary.cpp" "$CORE/txt_reader.cpp" "$CORE/text_layout.cpp" \
     "$CORE/text_codec.cpp" "$CORE/chapter_detector.cpp" "$CORE/reader_index.cpp" \
     "$CORE/font_engine.cpp" "$EPUB/epub_marker.cpp" "$EPUB/epub_common.cpp" \
-    "$HERE/host_reader_env.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
+    "$HERE/host_reader_env.cpp" "$CORE/ui_metrics.cpp" "$HOST_PAL" "$CORE/../pal/pal_err.c" -pthread
 
 # 文件浏览：.jpg/.jpeg/.JPG/.JPEG 必须进入图片项（假 VFS，不需要 SD 卡）
 run_test test_file_browser \
@@ -224,6 +224,7 @@ run_test test_ui_metrics \
 # tile 缓冲放 PSRAM，不占内部 SRAM），KV 走内存版 host_pal_kv。
 run_test test_ui_gfx \
     "$HERE/test_ui_gfx.cpp" "$CORE/ui_gfx.cpp" "$CORE/display_settings.cpp" \
+    "$CORE/ui_metrics.cpp" "$HERE/host_ui_font.cpp" \
     "$HERE/host_pal_kv.cpp" "$HOST_PAL" "$AP/pal/pal_err.c" -I"$U8G2" "${U8G2_OBJS[@]}"
 
 # 图片通路：cover 几何 / YUYV 行缩放 / 16 级抖动 / 灰阶桶位平面 / 控制器顺序打包。

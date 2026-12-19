@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "display_settings.h"
 #include "text_codec.h"
 #include "txt_reader.h"
 
@@ -88,7 +89,7 @@ void check_coverage(const char* path, const std::string& raw, reader::text::Read
 void check_drawn(reader::text::Reader& reader) {
   const auto& font = reader::font::body_font();
   const int width = 480;
-  const int height = 800 - 52;
+  const int height = reader::display::text_layout_height();
   size_t lossy = 0;
   for (uint32_t p = 0; p < reader.page_count(); ++p) {
     std::string text;
@@ -140,7 +141,7 @@ void check_pages_full(reader::text::Reader& reader) {
   const auto& font = reader::font::body_font();
   reader::layout::Config config;
   config.width = 480;
-  config.height = 800 - 52;
+  config.height = reader::display::text_layout_height();
   config.line_height = font.line_height;
   config.tab_columns = 4;
   config.position_glyphs = false;

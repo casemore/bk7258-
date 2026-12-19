@@ -47,8 +47,6 @@
 #define LAYOUT_MARGIN_LEFT   0
 #define LAYOUT_MARGIN_RIGHT  0
 #define LAYOUT_MARGIN_TOP    0
-// Bottom margin reserves the reader status bar: page number + progress bar.
-#define LAYOUT_MARGIN_BOTTOM 52
 #define LAYOUT_DEFAULT_FONT_SIZE 32
 
 // ============================================================

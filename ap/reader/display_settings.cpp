@@ -5,6 +5,8 @@
 #include "config.h"
 #include "pal/pal_kv.h"
 #include "pal/pal_log.h"
+#include "reader_font.h"
+#include "ui_metrics.h"
 
 namespace reader::display {
 namespace {
@@ -240,7 +242,10 @@ reader_err_t set_show_separator(bool enabled) {
 reader_err_t toggle_show_separator() { return set_show_separator(!show_separator_); }
 
 int text_layout_height() {
-  return EPD_HEIGHT - LAYOUT_MARGIN_TOP - (show_progress_bar_ ? LAYOUT_MARGIN_BOTTOM : 0);
+  if (!show_progress_bar_) return EPD_HEIGHT - LAYOUT_MARGIN_TOP;
+  const ui_metrics::ReaderStatusBar bar =
+      ui_metrics::reader_status_bar(font::body_font(), EPD_HEIGHT);
+  return EPD_HEIGHT - LAYOUT_MARGIN_TOP - bar.height;
 }
 
 }  // namespace reader::display

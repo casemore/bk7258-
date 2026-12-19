@@ -26,6 +26,7 @@
 #include "display_settings.h"
 #include "pal/pal_rtos.h"
 #include "reader_font.h"
+#include "ui_metrics.h"
 
 namespace reader::font {
 namespace {
@@ -53,7 +54,8 @@ void release_sd_font() {}
 
 namespace reader::display {
 int text_layout_height() {
-  return EPD_HEIGHT - LAYOUT_MARGIN_TOP - LAYOUT_MARGIN_BOTTOM;
+  return EPD_HEIGHT - LAYOUT_MARGIN_TOP -
+         ui_metrics::reader_status_bar(reader::font::body_font(), EPD_HEIGHT).height;
 }
 }  // namespace reader::display
 
