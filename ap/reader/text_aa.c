@@ -274,7 +274,6 @@ void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
                               int width, int height, bool inverted,
                               uint8_t *bw, uint8_t *mask)
 {
-    (void)inverted; /* TODO: 反色极性尚未实现（先红） */
     const int gray_row_bytes = width / 4;
     const int mono_row_bytes = width / 8;
     const int plane_row_bytes = height / 8;
@@ -295,19 +294,30 @@ void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
                 const uint8_t output_bit = (uint8_t)(0x80u >> dy);
                 for (int lane = 0; lane < 4; ++lane) {
                     const int x = byte_x * 4 + lane;
-                    const uint8_t gray = (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
-                    if (gray == 3) {
-                        /* 灰阶层没碰过这个像素：听 1bpp 图形层的。 */
+                    const uint8_t raw =
+                        (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
+                    /* 文字墨量 0..3：正常极性灰层存的是 3-cov（3=没画到），
+                     * 反色极性（gray_pixel 再做一次 3-gray）存的就是 cov
+                     * 本身（0=没画到/背景）。见 ui_renderer.cpp。 */
+                    const uint8_t cov = inverted ? raw : (uint8_t)(3 - raw);
+                    if (cov == 0) {
+                        /* 灰层没碰这个像素：听 1bpp 图形层的。
+                         * 两种极性下 1bpp bit=1 都表示"最终画面为白"：
+                         * 正常 1=白；反色 1=墨=黑底上的白。 */
                         const uint8_t mono =
                             frame1bpp[(size_t)y * mono_row_bytes + (x >> 3)];
                         if ((mono & (uint8_t)(0x80u >> (x & 7))) != 0)
                             white_bits[lane] |= output_bit;
-                    } else if (gray != 0) {
-                        /* 文字的中间灰：base 白 + 灰掩码。 */
+                    } else if (cov == 3) {
+                        /* 满墨：正常极性是黑（base 0、mask 0，保持 0），
+                         * 反色极性是黑底上的白（base 1）。 */
+                        if (inverted)
+                            white_bits[lane] |= output_bit;
+                    } else {
+                        /* 中间墨量：唯一那档灰，base 白 + 灰掩码。 */
                         white_bits[lane] |= output_bit;
                         gray_bits[lane] |= output_bit;
                     }
-                    /* gray == 0：文字全黑 -> base 黑、mask 0，保持 0。 */
                 }
             }
             for (int lane = 0; lane < 4; ++lane) {
