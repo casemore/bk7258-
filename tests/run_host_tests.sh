@@ -213,6 +213,11 @@ run_test test_gesture \
 run_test test_chapter_rows \
     "$HERE/test_chapter_rows.cpp" "$CORE/touch/hit_test.cpp" "$AP/pal/pal_err.c"
 
+# UI 全尺寸字体几何：状态栏/设置页/关于页等动态布局不能互相压住。
+run_test test_ui_metrics \
+    "$HERE/test_ui_metrics.cpp" "$CORE/ui_metrics.cpp" \
+    "$CORE/touch/hit_test.cpp" "$AP/pal/pal_err.c"
+
 # u8g2 图形适配层：u8g2 画的图形必须逐位正确落到 1bpp 帧上。
 # 依赖 display_settings（inverted 语义）与 host_pal（pal_psram_malloc：
 # tile 缓冲放 PSRAM，不占内部 SRAM），KV 走内存版 host_pal_kv。

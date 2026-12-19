@@ -47,6 +47,7 @@ set(srcs
     reader/font_settings.cpp
     reader/display_settings.cpp
     reader/ui_renderer.cpp
+    reader/ui_metrics.cpp
     reader/ui_gfx.cpp
     reader/ui_icons.cpp
     reader/image_dither.cpp
