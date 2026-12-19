@@ -637,55 +637,44 @@ reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::strin
   const bool gfx_ok = gfx_init();
   if (gfx_ok) gfx_clear();
 
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  constexpr int kRowStep = 60;
-  constexpr int kCardPad = 18;
+  const auto layout = ui_metrics::wifi_layout(font, frame.width);
   constexpr int kRadius = 12;
 
-  // 卡片一：连接信息（SSID / 密码 / 状态）。
-  const int info_y = 96;
-  const int info_rows = 3;
-  const int info_h = info_rows * kRowStep + 2 * kCardPad;
-
-  // 卡片二：上传地址。它是用户要抄进手机浏览器的，单独成卡并加粗框，
-  // 比混在连接信息里更容易找到。
-  const int url_y = info_y + info_h + 20;
-  const int url_h = 2 * kRowStep + 2 * kCardPad;
-
   if (gfx_ok) {
-    gfx_rframe(card_x, info_y, card_w, info_h, kRadius);
-    gfx_rframe(card_x, url_y, card_w, url_h, kRadius);
+    gfx_rframe(layout.card_x, layout.info_y, layout.card_w, layout.info_h, kRadius);
+    gfx_rframe(layout.card_x, layout.url_y, layout.card_w, layout.url_h, kRadius);
     // 状态分隔线：连接卡与地址卡之间画一条细线，视觉上分组。
     gfx_flush_to(frame);
   }
 
-  const int text_left = card_x + kCardPad;
-  const int text_right = card_x + card_w - kCardPad;
+  constexpr int info_rows = 3;
   for (int i = 0; i < info_rows; ++i) {
-    const int baseline =
-        info_y + kCardPad + i * kRowStep + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2;
+    const int baseline = ui_metrics::centered_baseline(
+        layout.info_y + layout.card_pad + i * layout.row_step, layout.row_step, font);
     switch (i) {
-      case 0: draw_label_value_row(frame, font, baseline, text_left, text_right, "WiFi", ssid); break;
-      case 1: draw_label_value_row(frame, font, baseline, text_left, text_right, "密码", password); break;
-      default: draw_label_value_row(frame, font, baseline, text_left, text_right, "状态", client_connected ? "已连接" : "等待连接..."); break;
+      case 0: draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "WiFi", ssid); break;
+      case 1: draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "密码", password); break;
+      default: draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "状态", client_connected ? "已连接" : "等待连接..."); break;
     }
   }
 
   // 地址卡：标签一行，地址单独一行（地址可能很长，整行给足宽度）。
-  draw_utf8_half(frame, text_left,
-                 url_y + kCardPad + font.ascender / 2, font, "手机浏览器打开");
-  draw_utf8(frame, text_left,
-            url_y + kCardPad + kRowStep + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2,
-            font, fit_utf8(font, "http://" + std::string(ip), text_right - text_left));
+  draw_utf8(frame, layout.text_left,
+            ui_metrics::centered_baseline(layout.url_y + layout.card_pad, layout.row_step, font),
+            font, "手机浏览器打开");
+  draw_utf8(frame, layout.text_left,
+            ui_metrics::centered_baseline(layout.url_y + layout.card_pad + layout.row_step,
+                                          layout.row_step, font),
+            font, fit_utf8(font, "http://" + std::string(ip), layout.text_right - layout.text_left));
 
   // 传输状态里有文件名，可能很长：用当前字体宽度裁成省略号。
-  int y = url_y + url_h + 36;
+  int y = layout.status_baseline;
   if (!status.empty()) {
     draw_utf8(frame, kSideMargin, y, font, fit_utf8(font, status, frame.width - 2 * kSideMargin));
-    y += 44;
+    y = layout.footer_baseline_status;
   }
-  draw_utf8_half(frame, kSideMargin, y, font, "支持 .txt / .epub / .bmp");
+  draw_utf8(frame, kSideMargin, y, font,
+            fit_utf8(font, "支持 TXT / EPUB / BMP", layout.footer_max_width));
   return READER_OK;
 }
 
@@ -908,45 +897,32 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
   clear(frame, true);
 
   constexpr int kSideMargin = 24;
-  constexpr int kCardPad = 18;
-  constexpr int kRowStep = 56;
   constexpr int kRadius = 12;
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  const int text_left = card_x + kCardPad;
-  const int text_right = card_x + card_w - kCardPad;
+  const bool has_sd = sd_total > 0;
+  const auto layout = ui_metrics::about_layout(font, frame.width, frame.height, has_sd);
 
   draw_back_label(frame, font);
-  draw_utf8(frame, kSideMargin, 56, font, "ABOUT");
-  draw_utf8(frame, kSideMargin, 110, font, "READER");
-  draw_utf8(frame, kSideMargin, 154, font, "BK7258 E-Ink 电子书阅读器");
+  draw_utf8(frame, kSideMargin, layout.header_baseline[0], font, "ABOUT");
+  draw_utf8(frame, kSideMargin, layout.header_baseline[1], font, "READER");
+  draw_utf8(frame, kSideMargin, layout.header_baseline[2], font,
+            fit_utf8(font, "BK7258 E-Ink 电子书阅读器", frame.width - 2 * kSideMargin));
 
   const bool gfx_ok = gfx_init();
   if (gfx_ok) gfx_clear();
 
-  // 卡片一：版本与构建信息。
-  const int build_y = 190;
-  const int build_h = 2 * kRowStep + 2 * kCardPad;
-  // 卡片二：存储。SD 卡未插入时不画这张卡。
-  const int sd_y = build_y + build_h + 20;
-  const bool has_sd = sd_total > 0;
-  // 有容量条时多留一行高度。
-  const int sd_rows = has_sd ? 3 : 1;
-  const int sd_h = sd_rows * kRowStep + 2 * kCardPad;
-
   if (gfx_ok) {
-    gfx_rframe(card_x, build_y, card_w, build_h, kRadius);
-    if (has_sd) gfx_rframe(card_x, sd_y, card_w, sd_h, kRadius);
+    gfx_rframe(layout.card_x, layout.build_y, layout.card_w, layout.build_h, kRadius);
+    if (has_sd) gfx_rframe(layout.card_x, layout.sd_y, layout.card_w, layout.sd_h, kRadius);
     gfx_flush_to(frame);
   }
 
   for (int i = 0; i < 2; ++i) {
-    const int baseline =
-        build_y + kCardPad + i * kRowStep + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2;
+    const int baseline = ui_metrics::centered_baseline(
+        layout.build_y + layout.card_pad + i * layout.row_step, layout.row_step, font);
     if (i == 0) {
-      draw_label_value_row(frame, font, baseline, text_left, text_right, "版本", version);
+      draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "版本", version);
     } else {
-      draw_label_value_row(frame, font, baseline, text_left, text_right, "编译", __DATE__ " " __TIME__);
+      draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "编译", __DATE__ " " __TIME__);
     }
   }
 
@@ -954,48 +930,54 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
     /* sd_total 是卡的原始扇区数，sd_free 是 FatFs 的空闲簇 x 簇大小，两者不同源。
      * 正常情况下 free 不可能超过 total，但真出现时不能让无符号减法回绕成天文数字。 */
     const uint64_t sd_used = sd_free < sd_total ? sd_total - sd_free : 0;
-    const int base_row = sd_y + kCardPad;
+    const int base_row = layout.sd_y + layout.card_pad;
     draw_label_value_row(frame, font,
-                         base_row + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2,
-                         text_left, text_right, "容量", format_bytes(sd_total));
+                         ui_metrics::centered_baseline(base_row, layout.row_step, font),
+                         layout.text_left, layout.text_right, "容量", format_bytes(sd_total));
     draw_label_value_row(frame, font,
-                         base_row + kRowStep + (kRowStep + font.ascender - static_cast<int>(font.descender)) / 2,
-                         text_left, text_right, "已用", format_bytes(sd_used));
+                         ui_metrics::centered_baseline(base_row + layout.row_step, layout.row_step, font),
+                         layout.text_left, layout.text_right, "已用", format_bytes(sd_used));
 
     // 容量条：一条 1bpp 进度条，已用部分实心、剩余部分空心框。
     // 1bpp 下实心/空心是唯一可靠的"填充感"表达，不依赖灰度。
-    const int bar_y = base_row + 2 * kRowStep + (kRowStep - 14) / 2;
-    const int bar_w = text_right - text_left;
     constexpr int kBarH = 14;
+    const int bar_y = base_row + 2 * layout.row_step + (layout.row_step - kBarH) / 2;
+    const int bar_w = layout.text_right - layout.text_left;
     const int used_w = sd_total > 0
         ? static_cast<int>(static_cast<long double>(sd_used) / static_cast<long double>(sd_total) * bar_w)
         : 0;
     if (gfx_ok) {
       // gfx_frame 固定 1px 线宽；空心框 + 内部实心块 = 进度条。
-      gfx_frame(text_left, bar_y, bar_w, kBarH);
-      if (used_w > 2) gfx_box(text_left + 2, bar_y + 2, used_w - 2, kBarH - 4);
+      gfx_frame(layout.text_left, bar_y, bar_w, kBarH);
+      if (used_w > 2) gfx_box(layout.text_left + 2, bar_y + 2, used_w - 2, kBarH - 4);
       gfx_flush_to(frame);
     } else {
-      for (int x = text_left; x < text_left + bar_w; ++x) {
+      for (int x = layout.text_left; x < layout.text_left + bar_w; ++x) {
         pixel(frame, x, bar_y, true);
         pixel(frame, x, bar_y + kBarH - 1, true);
       }
       for (int yy = bar_y; yy < bar_y + kBarH; ++yy) {
-        pixel(frame, text_left, yy, true);
-        pixel(frame, text_left + bar_w - 1, yy, true);
+        pixel(frame, layout.text_left, yy, true);
+        pixel(frame, layout.text_left + bar_w - 1, yy, true);
       }
     }
   } else {
-    draw_utf8(frame, text_left, sd_y + kCardPad + font.ascender, font, "存储: microSD (未插入)");
+    draw_utf8(frame, layout.text_left, layout.sd_y + layout.card_pad + font.ascender, font,
+              "存储: microSD (未插入)");
   }
 
-  // 底部说明：支持格式与功能。
-  int y = sd_y + sd_h + 40;
-  draw_utf8_half(frame, kSideMargin, y, font, "屏幕: 480x800 EPD");
-  y += 34;
-  draw_utf8_half(frame, kSideMargin, y, font, "支持格式: TXT (UTF-8/16), BMP (1/2/24-bit)");
-  y += 34;
-  draw_utf8_half(frame, kSideMargin, y, font, "WiFi 文件管理: 网页上传");
+  // 底部说明：支持格式与功能（全尺寸，按字体度量排列）。
+  const char* footer[] = {
+      "屏幕: 480x800 EPD",
+      "文本: TXT / UTF-8/16",
+      "图片: BMP 1/2/24-bit",
+      "WiFi 文件管理: 网页上传",
+  };
+  int y = layout.footer_y0;
+  for (int i = 0; i < layout.footer_lines && i < 4; ++i) {
+    draw_utf8(frame, kSideMargin, y, font, fit_utf8(font, footer[i], layout.footer_max_width));
+    y += layout.footer_step;
+  }
   return READER_OK;
 }
 
@@ -1068,7 +1050,11 @@ reader_err_t render_jump_menu(Frame frame, const std::vector<std::string_view>& 
 
   // 底部提示：只在列表没铺满时画，否则会压住最后一张卡片。
   if (visible < visible_rows) {
-    draw_utf8_half(frame, 170, frame.height - 14, font, "点击章节跳转");
+    const auto hint = ui_metrics::back_hint(font, frame.width);
+    const std::string text = fit_utf8(font, "点击章节跳转", hint.max_width);
+    const int text_w = utf8_width(font, text);
+    draw_utf8(frame, hint.left + std::max((hint.max_width - text_w) / 2, 0),
+              hint.baseline, font, text);
   }
   return READER_OK;
 }
