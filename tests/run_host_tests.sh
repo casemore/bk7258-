@@ -211,7 +211,8 @@ run_test test_gesture \
 # 章节跳转列表的行几何：最后一行必须落在左下角"返回"按钮上方，否则章节一多
 # 就"返回键和章节标题重影"（现场问题）。同时校验点返回键不会被当成跳章。
 run_test test_chapter_rows \
-    "$HERE/test_chapter_rows.cpp" "$CORE/touch/hit_test.cpp" "$AP/pal/pal_err.c"
+    "$HERE/test_chapter_rows.cpp" "$CORE/touch/hit_test.cpp" \
+    "$CORE/ui_metrics.cpp" "$AP/pal/pal_err.c"
 
 # UI 全尺寸字体几何：状态栏/设置页/关于页等动态布局不能互相压住。
 run_test test_ui_metrics \

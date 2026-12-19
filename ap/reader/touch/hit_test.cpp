@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "reader_font.h"
+#include "ui_metrics.h"
 
 namespace reader::touch {
 namespace {
@@ -170,29 +171,11 @@ int chapter_row_at_y(int y, int first, int item_count) {
 }
 
 int settings_row_at_y(int y) {
-  const auto& font = reader::font::body_font();
-  const int title_baseline = 40 + font.ascender;
-  const int rule_y = title_baseline + static_cast<int>(font.descender) + 10;
-  const int content_top = rule_y + 26;
-  const int hint_baseline = EPD_HEIGHT - static_cast<int>(font.descender) / 2 - 14;
-  const int hint_top = hint_baseline - static_cast<int>(font.ascender) / 2 - 4;
-  const int row_min = std::max<int>(font.line_height + 8, 48);
-  const int section_min = static_cast<int>(font.ascender) / 2 +
-                          static_cast<int>(font.descender) / 2 + 8;
-  int row_step = std::max<int>(font.line_height + 18, 60);
-  int section_step = std::max<int>(font.line_height / 2 + 8, 26);
-  const auto content_bottom = [&](int rs, int ss) {
-    return content_top + 3 * ss + 8 * rs + 8 +
-           static_cast<int>(font.ascender) + static_cast<int>(font.descender) + 6;
-  };
-  for (; row_step > row_min && content_bottom(row_step, section_step) > hint_top; --row_step) {}
-  for (; section_step > section_min && content_bottom(row_step, section_step) > hint_top; --section_step) {}
-
-  int row_top = content_top + section_step;
+  const auto layout =
+      ui_metrics::settings_layout(reader::font::body_font(), EPD_WIDTH, EPD_HEIGHT);
   for (int index = 0; index < 8; ++index) {
-    if (y >= row_top && y < row_top + row_step) return index;
-    row_top += row_step;
-    if (index == 1 || index == 4) row_top += section_step;
+    const int row_top = ui_metrics::settings_row_top(layout, index);
+    if (y >= row_top && y < row_top + layout.row_step) return index;
   }
   return -1;
 }

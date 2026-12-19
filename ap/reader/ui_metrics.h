@@ -24,4 +24,21 @@ struct ReaderStatusBar {
 };
 ReaderStatusBar reader_status_bar(const font::Font& f, int frame_height);
 
+struct SettingsLayout {
+  int title_baseline;
+  int rule_y;
+  int content_top;
+  int row_step;
+  int section_step;
+  int card_gap;
+  int card_h;
+  int row_limit;
+  int hint_left;
+  int hint_baseline;
+  int hint_max_width;
+};
+SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_height);
+int settings_section_top(const SettingsLayout& layout, int section);  // 0..2
+int settings_row_top(const SettingsLayout& layout, int index);        // 0..7
+
 }  // namespace reader::ui_metrics

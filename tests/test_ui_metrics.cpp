@@ -50,11 +50,40 @@ void test_reader_status_bar() {
   assert(bar28.page_baseline + static_cast<int>(f28.descender) <= bar28.dots_top);
 }
 
+void test_settings_layout() {
+  const Font f = font32();
+  const SettingsLayout l = settings_layout(f, EPD_WIDTH, EPD_HEIGHT);
+
+  assert(l.card_h >= text_height(f));
+  for (int s = 0; s < 3; ++s) {
+    const int top = settings_section_top(l, s);
+    assert(top + text_height(f) <= top + l.section_step);
+  }
+  const int last_bottom = settings_row_top(l, 7) + l.card_h;
+  assert(last_bottom <= l.row_limit);
+  assert(last_bottom <= l.hint_baseline - static_cast<int>(f.ascender) - 6);
+  assert(last_bottom <= TOUCH_BACK_BUTTON_Y - 8);
+
+  // 触摸命中：每行卡片中心必须命中该行；分组标题与底部提示不能命中任何行。
+  for (int i = 0; i < 8; ++i) {
+    const int top = settings_row_top(l, i);
+    assert(reader::touch::settings_row_at_y(top + l.card_h / 2) == i);
+    assert(reader::touch::settings_row_at_y(top) == i);
+    assert(reader::touch::settings_row_at_y(top + l.card_h - 1) == i);
+  }
+  for (int s = 0; s < 3; ++s) {
+    const int top = settings_section_top(l, s);
+    assert(reader::touch::settings_row_at_y(top + text_height(f) / 2) == -1);
+  }
+  assert(reader::touch::settings_row_at_y(EPD_HEIGHT - 1) == -1);
+}
+
 }  // namespace
 
 int main() {
   test_back_hint();
   test_reader_status_bar();
-  std::printf("PASS ui metrics status bar\n");
+  test_settings_layout();
+  std::printf("PASS ui metrics status bar + settings\n");
   return 0;
 }
