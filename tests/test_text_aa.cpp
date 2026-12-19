@@ -404,7 +404,7 @@ int main() {
     gray[0] = 0b11'01'00'10;             // y=0: 没碰 / 浅灰 / 黑 / 深灰
 
     std::vector<uint8_t> bw(kPlaneSize, 0xaa), mask(kPlaneSize, 0xaa);
-    textaa_build_inputs_dual(mono.data(), gray.data(), kW, kH,
+    textaa_build_inputs_dual(mono.data(), gray.data(), kW, kH, false,
                              bw.data(), mask.data());
 
     // x=0：灰阶层没碰 -> 听图形层的（y0 黑）
@@ -422,6 +422,41 @@ int main() {
     // x=4：灰阶层没碰、图形层是白 -> 纯白
     check(bw[4] == 0xff, "dual: x=4 untouched -> 1bpp white wins");
     check(mask[4] == 0x00, "dual: x=4 no gray");
+  }
+
+  // ── 10. 输入编码：UI 双层，反色模式（display::inverted() == true）────
+  //
+  // 反色模式下 ui_renderer 的 pixel()/gray_pixel() 把两层都按"墨=1"写：
+  //   1bpp 图形层：背景 bit=0，图形墨 bit=1
+  //   灰阶层：clear 填 0x00（=0），文字墨量 cov 原样存入（0..3）
+  // 期望最终画面（反色，黑底白线/白字）：
+  //   灰层 cov=0 -> 听 1bpp：bit=1 -> 白（base 1），bit=0 -> 黑（base 0）
+  //   灰层 cov=3 -> 满墨 -> 反色画面的白（base 1，mask 0）
+  //   灰层 cov=1/2 -> 中间灰（base 1，mask 1）
+  {
+    constexpr int kW = 8, kH = 8;
+    constexpr size_t kPlaneSize = (kH / 8) * kW;   // 8
+
+    std::vector<uint8_t> mono((kW / 8) * kH, 0x00);   // 反色：背景 = 0
+    mono[0] = 0b1000'0000;                             // y=0: x0 图形墨 (bit=1)
+    std::vector<uint8_t> gray((kW / 4) * kH, 0x00);   // 反色：未画 = 0
+    gray[0] = 0b00'01'11'10;                           // y=0: x0 未画 / x1 cov=1 / x2 cov=3 / x3 cov=2
+
+    std::vector<uint8_t> bw(kPlaneSize, 0xaa), mask(kPlaneSize, 0xaa);
+    textaa_build_inputs_dual(mono.data(), gray.data(), kW, kH, true,
+                             bw.data(), mask.data());
+
+    // 只有 y=0 有内容，y=1..7 全是反色背景 -> base 0（黑）。
+    check(bw[0] == 0b1000'0000, "dual inverted: x=0 1bpp graphic ink -> white on black bg");
+    check(mask[0] == 0x00, "dual inverted: x=0 no gray");
+    check(bw[1] == 0b1000'0000, "dual inverted: x=1 cov=1 mid gray -> base white");
+    check(mask[1] == 0b1000'0000, "dual inverted: x=1 mid gray -> mask set");
+    check(bw[2] == 0b1000'0000, "dual inverted: x=2 cov=3 full ink -> white");
+    check(mask[2] == 0x00, "dual inverted: x=2 full ink -> no gray");
+    check(bw[3] == 0b1000'0000, "dual inverted: x=3 cov=2 mid gray -> base white");
+    check(mask[3] == 0b1000'0000, "dual inverted: x=3 mid gray -> mask set");
+    check(bw[4] == 0x00, "dual inverted: x=4 bg -> black");
+    check(mask[4] == 0x00, "dual inverted: x=4 no gray");
   }
 
   printf("\n%s (%d failure%s)\n", failures == 0 ? "all text_aa tests passed" : "TEXT_AA TESTS FAILED",

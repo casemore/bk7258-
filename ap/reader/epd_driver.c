@@ -1758,7 +1758,8 @@ int epd_display_textaa(const uint8_t *frame2bpp)
 
 /* TextAA 上屏（UI：1bpp 图形层 + 2bpp 文字灰阶层）。
  * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
-int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp)
+int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
+                            bool inverted)
 {
     int result;
 
@@ -1772,7 +1773,7 @@ int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp)
         return -1;
     }
     textaa_build_inputs_dual(frame1bpp, gray2bpp, EPD_WIDTH, EPD_HEIGHT,
-                             s_textaa_bw, s_textaa_mask);
+                             inverted, s_textaa_bw, s_textaa_mask);
     result = textaa_display_locked(s_textaa_bw, s_textaa_mask);
     unlock();
     return result;

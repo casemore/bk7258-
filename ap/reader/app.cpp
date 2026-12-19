@@ -327,7 +327,7 @@ void present_frame() {
   int ret;
   if (aa_buffers_ready()) {
     /* AA 开启：UI 文字也走 TextAA。1bpp 图形层 + 2bpp 文字灰阶层合成。 */
-    ret = epd_display_textaa_dual(g_frame, g_ui_gray);
+    ret = epd_display_textaa_dual(g_frame, g_ui_gray, reader::display::inverted());
     if (ret != 0) {
       PAL_LOGW(TAG, "text aa (ui) failed (%d); falling back to mono", ret);
       ret = epd_display(g_frame, mode);

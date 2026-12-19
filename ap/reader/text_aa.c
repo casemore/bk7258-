@@ -271,8 +271,10 @@ void textaa_build_inputs(const uint8_t *frame2bpp, int width, int height,
 }
 
 void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
-                              int width, int height, uint8_t *bw, uint8_t *mask)
+                              int width, int height, bool inverted,
+                              uint8_t *bw, uint8_t *mask)
 {
+    (void)inverted; /* TODO: 反色极性尚未实现（先红） */
     const int gray_row_bytes = width / 4;
     const int mono_row_bytes = width / 8;
     const int plane_row_bytes = height / 8;

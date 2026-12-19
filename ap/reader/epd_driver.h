@@ -107,9 +107,11 @@ int epd_textaa_enable(bool enabled);
 /* 阅读页：frame2bpp 为 480x800 2bpp（4 像素/字节，MSB 在前，0=黑 3=白）。 */
 int epd_display_textaa(const uint8_t *frame2bpp);
 
-/* UI：frame1bpp 为 1bpp 图形层（1=白 0=黑），gray2bpp 为 2bpp 文字灰阶层
- * （未画到的像素是 3=白）。灰阶层有内容的像素以灰阶层为准，图形保持纯黑白。 */
-int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp);
+/* UI：frame1bpp 为 1bpp 图形层，gray2bpp 为 2bpp 文字灰阶层。
+ * inverted 传 display::inverted()：为 true 时两层的位/灰值已由渲染层整体
+ * 取反（1bpp: 1=墨；灰层: 值为墨量），驱动层按反色极性合成 base/mask。 */
+int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
+                            bool inverted);
 
 /* 整屏填充：value 非 0 = 白，0 = 黑。内部走例程 EPD_WhiteScreen_*。 */
 int epd_clear(uint8_t value);

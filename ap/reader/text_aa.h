@@ -131,18 +131,24 @@ void textaa_build_inputs(const uint8_t *frame2bpp, int width, int height,
 
 /* UI 双层 -> base + 灰掩码。
  *
- *   frame1bpp  图形层（圆角框/分隔线/图标/进度点），1=白 0=黑
- *   gray2bpp   文字灰阶层，未画到的像素是 3（白）
+ * inverted 必须与渲染这两层时的 display::inverted() 一致：
  *
- * 合成规则 —— 灰阶层有内容的像素以灰阶层为准，图形保持纯黑白：
- *   gray == 3       -> 听图形层的：1bpp 白 -> base 白；1bpp 黑 -> base 黑
- *   gray == 0       -> 文字全黑：base 黑，mask 0
- *   gray == 1 或 2  -> 文字的中间灰：base 白，mask 1
+ *   inverted == false（正常极性）
+ *     frame1bpp  图形层：1=白 0=黑
+ *     gray2bpp   文字灰阶层：3=没画到（听图形层），0=全黑，1/2=中间灰
  *
- * 这样文字的量化与阅读页完全一致（0->白、1/2->灰、3->黑），而圆角框、
- * 分隔线、图标这些本来就没有灰阶的图形仍然只由 1bpp 层决定。 */
+ *   inverted == true（反色极性；渲染层已把两层整体取反）
+ *     frame1bpp  图形层：1=墨（最终画面为白）0=背景（最终画面为黑）
+ *     gray2bpp   文字灰阶层：值就是文字墨量 cov（0=没画到/背景，
+ *                1/2=中间灰，3=满墨）
+ *     输出平面描述"反色后的最终画面"：背景黑 base 0、满墨白 base 1、
+ *     中间灰 base 1 + mask 1。
+ *
+ * 两种极性统一为先算墨量 cov（正常 3-raw，反色 raw），再按极性出图。
+ * 1bpp 层在两种极性下 bit=1 都表示"最终画面为白"，回退逻辑不分叉。 */
 void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
-                              int width, int height, uint8_t *bw, uint8_t *mask);
+                              int width, int height, bool inverted,
+                              uint8_t *bw, uint8_t *mask);
 
 #ifdef __cplusplus
 }
