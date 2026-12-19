@@ -73,7 +73,7 @@ struct AboutLayout {
   int text_right;
   int footer_y0;
   int footer_step;
-  int footer_lines;  // 0..4：实际放得下的说明行数
+  int footer_lines;  // 0..3：实际放得下的说明行数
   int footer_max_width;
 };
 AboutLayout about_layout(const font::Font& f, int frame_width, int frame_height, bool has_sd);

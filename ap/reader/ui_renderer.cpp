@@ -867,12 +867,11 @@ reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t
   // 底部说明：支持格式与功能（全尺寸，按字体度量排列）。
   const char* footer[] = {
       "屏幕: 480x800 EPD",
-      "文本: TXT / UTF-8/16",
-      "图片: BMP 1/2/24-bit",
+      "支持 TXT / EPUB / BMP",
       "WiFi 文件管理: 网页上传",
   };
   int y = layout.footer_y0;
-  for (int i = 0; i < layout.footer_lines && i < 4; ++i) {
+  for (int i = 0; i < layout.footer_lines && i < 3; ++i) {
     draw_utf8(frame, kSideMargin, y, font, fit_utf8(font, footer[i], layout.footer_max_width));
     y += layout.footer_step;
   }

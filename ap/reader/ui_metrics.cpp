@@ -50,8 +50,8 @@ ReaderStatusBar reader_status_bar(const font::Font& f, int frame_height) {
 SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_height) {
   SettingsLayout l{};
   l.title_baseline = 40 + static_cast<int>(f.ascender);
-  l.rule_y = l.title_baseline + static_cast<int>(f.descender) + 10;
-  l.content_top = l.rule_y + 26;
+  l.rule_y = l.title_baseline + static_cast<int>(f.descender) + 4;
+  l.content_top = l.rule_y + 8;
   const BackHint hint = back_hint(f, frame_width);
   l.hint_left = hint.left;
   l.hint_baseline = std::min(hint.baseline,
@@ -60,21 +60,24 @@ SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_h
   const int hint_top = l.hint_baseline - static_cast<int>(f.ascender);
   l.row_limit = std::min(hint_top - 6, TOUCH_BACK_BUTTON_Y - 8);
   const int h = text_height(f);
-  const int section_min = h + 4;
-  const int row_min = h + 8;
-  int section_step = std::max(h + 16, 36);
-  int row_step = std::max(h + 18, 60);
-  const auto cards_bottom = [&](int rs, int ss) {
-    const int gap = std::max(4, rs / 12);
-    return l.content_top + kSettingsSections * ss + kSettingsRows * rs - gap;
+  const int section_min = h;
+  const int row_min = h;
+  int section_step = std::max(h + 12, 36);
+  int row_step = std::max(h + 14, 56);
+  const auto card_gap_for = [&](int rs) {
+    const int gap = std::max(2, rs / 24);
+    return std::min(gap, std::max(0, rs - h));
   };
-  for (; section_step > section_min && cards_bottom(row_step, section_step) > l.row_limit;
-       --section_step) {}
+  const auto cards_bottom = [&](int rs, int ss) {
+    return l.content_top + kSettingsSections * ss + kSettingsRows * rs - card_gap_for(rs);
+  };
   for (; row_step > row_min && cards_bottom(row_step, section_step) > l.row_limit;
        --row_step) {}
+  for (; section_step > section_min && cards_bottom(row_step, section_step) > l.row_limit;
+       --section_step) {}
   l.section_step = section_step;
   l.row_step = row_step;
-  l.card_gap = std::max(4, row_step / 12);
+  l.card_gap = card_gap_for(row_step);
   l.card_h = row_step - l.card_gap;
   return l;
 }
@@ -113,26 +116,39 @@ AboutLayout about_layout(const font::Font& f, int frame_width, int frame_height,
   AboutLayout l{};
   l.card_x = kSideMargin;
   l.card_w = frame_width - 2 * kSideMargin;
-  l.card_pad = 18;
-  l.row_step = std::max<int>(f.line_height + 8, 56);
-  const int header_step = static_cast<int>(f.line_height) + 8;
+  l.card_pad = 14;
+  l.text_left = l.card_x + l.card_pad;
+  l.text_right = l.card_x + l.card_w - l.card_pad;
+  const int h = text_height(f);
+  const int desc = std::max<int>(f.descender, 0);
+  const int header_step = h + 2;
   l.header_baseline[0] = 56;
   l.header_baseline[1] = l.header_baseline[0] + header_step;
   l.header_baseline[2] = l.header_baseline[1] + header_step;
-  l.build_y = std::max(190, l.header_baseline[2] + std::max<int>(f.descender, 0) + 20);
-  l.build_h = 2 * l.row_step + 2 * l.card_pad;
-  l.sd_y = l.build_y + l.build_h + 20;
+  l.build_y = l.header_baseline[2] + desc + 12;
+  l.footer_step = h + 4;
+  const int bottom_limit = std::min(frame_height - 8, TOUCH_BACK_BUTTON_Y - 8);
   const int sd_rows = has_sd ? 3 : 1;
+  int row_step = std::max<int>(f.line_height + 4, 56);
+  const auto footer_y0_for = [&](int rs) {
+    const int build_h = 2 * rs + 2 * l.card_pad;
+    const int sd_y = l.build_y + build_h + 16;
+    const int sd_h = sd_rows * rs + 2 * l.card_pad;
+    return sd_y + sd_h + 10 + static_cast<int>(f.ascender);
+  };
+  const auto three_footer_bottom = [&](int rs) {
+    return footer_y0_for(rs) + 2 * l.footer_step + desc;
+  };
+  while (row_step > h && three_footer_bottom(row_step) > bottom_limit) --row_step;
+  l.row_step = row_step;
+  l.build_h = 2 * l.row_step + 2 * l.card_pad;
+  l.sd_y = l.build_y + l.build_h + 16;
   l.sd_h = sd_rows * l.row_step + 2 * l.card_pad;
-  l.text_left = l.card_x + l.card_pad;
-  l.text_right = l.card_x + l.card_w - l.card_pad;
-  l.footer_y0 = l.sd_y + l.sd_h + std::max<int>(f.line_height, 24);
-  l.footer_step = static_cast<int>(f.line_height);
-  const int desc = std::max<int>(f.descender, 0);
+  l.footer_y0 = l.sd_y + l.sd_h + 10 + static_cast<int>(f.ascender);
   l.footer_lines = 0;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 3; ++i) {
     const int baseline = l.footer_y0 + i * l.footer_step;
-    if (baseline + desc <= frame_height - 8) l.footer_lines = i + 1;
+    if (baseline + desc <= bottom_limit) l.footer_lines = i + 1;
     else break;
   }
   l.footer_max_width = frame_width - 2 * kSideMargin;

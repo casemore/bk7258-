@@ -22,6 +22,7 @@ using namespace reader::ui_metrics;
 
 Font font32() { return Font{32, 46, 37, 10, 0, 0, nullptr, nullptr}; }
 Font font28() { return Font{28, 40, 32, 8, 0, 0, nullptr, nullptr}; }
+Font font36() { return Font{36, 52, 42, 11, 0, 0, nullptr, nullptr}; }
 
 void test_back_hint() {
   const Font f = font32();
@@ -96,17 +97,33 @@ void test_wifi_layout() {
 void test_about_layout() {
   const Font f = font32();
   const AboutLayout a = about_layout(f, EPD_WIDTH, EPD_HEIGHT, true);
-  assert(a.footer_lines == 4);
+  assert(a.footer_lines == 3);
   assert(a.header_baseline[0] + static_cast<int>(f.descender) <
          a.header_baseline[1] - static_cast<int>(f.ascender));
   assert(a.header_baseline[2] + static_cast<int>(f.descender) < a.build_y);
   assert(a.footer_y0 - static_cast<int>(f.ascender) >= a.sd_y + a.sd_h);
-  assert(a.footer_y0 + 3 * a.footer_step + static_cast<int>(f.descender) <=
-         EPD_HEIGHT - 8);
+  assert(a.footer_y0 + 2 * a.footer_step + static_cast<int>(f.descender) <=
+         TOUCH_BACK_BUTTON_Y - 8);
 
   const AboutLayout no_sd = about_layout(f, EPD_WIDTH, EPD_HEIGHT, false);
   assert(no_sd.footer_y0 < a.footer_y0);
-  assert(no_sd.footer_lines == 4);
+  assert(no_sd.footer_lines == 3);
+}
+
+void test_large_font_no_back_overlap() {
+  // Siyuan-Song-36-3gray.rfont 的度量（常见 3gray SD 字体）。
+  const Font f = font36();
+  const SettingsLayout s = settings_layout(f, EPD_WIDTH, EPD_HEIGHT);
+  assert(s.card_h >= text_height(f));
+  const int last_bottom = settings_row_top(s, 7) + s.card_h;
+  assert(last_bottom <= TOUCH_BACK_BUTTON_Y - 4);
+  assert(last_bottom <= s.hint_baseline - static_cast<int>(f.ascender) - 4);
+  assert(reader::touch::settings_row_at_y(settings_row_top(s, 7) + s.card_h / 2) == 7);
+
+  const AboutLayout a = about_layout(f, EPD_WIDTH, EPD_HEIGHT, true);
+  assert(a.footer_lines >= 3);
+  assert(a.footer_y0 + 2 * a.footer_step + static_cast<int>(f.descender) <=
+         TOUCH_BACK_BUTTON_Y - 8);
 }
 
 }  // namespace
@@ -117,6 +134,7 @@ int main() {
   test_settings_layout();
   test_wifi_layout();
   test_about_layout();
+  test_large_font_no_back_overlap();
   std::printf("PASS ui metrics status bar + settings + wifi + about\n");
   return 0;
 }
