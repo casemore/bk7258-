@@ -13,6 +13,7 @@ constexpr int kSeparatorGap = 8;
 constexpr int kBodySeparatorGap = 8;
 constexpr int kSettingsRows = 8;
 constexpr int kSettingsSections = 3;
+constexpr int kSideMargin = 24;
 }  // namespace
 
 int text_height(const font::Font& f) {
@@ -87,6 +88,55 @@ int settings_section_top(const SettingsLayout& layout, int section) {
 int settings_row_top(const SettingsLayout& layout, int index) {
   const int sections = index >= 5 ? 3 : (index >= 2 ? 2 : 1);
   return layout.content_top + sections * layout.section_step + index * layout.row_step;
+}
+
+WifiLayout wifi_layout(const font::Font& f, int frame_width) {
+  WifiLayout l{};
+  l.card_x = kSideMargin;
+  l.card_w = frame_width - 2 * kSideMargin;
+  l.card_pad = 18;
+  l.row_step = std::max<int>(f.line_height + 14, 60);
+  l.info_y = 96;
+  l.info_h = 3 * l.row_step + 2 * l.card_pad;
+  l.url_y = l.info_y + l.info_h + 20;
+  l.url_h = 2 * l.row_step + 2 * l.card_pad;
+  l.text_left = l.card_x + l.card_pad;
+  l.text_right = l.card_x + l.card_w - l.card_pad;
+  l.status_baseline = l.url_y + l.url_h + std::max<int>(f.line_height, 24);
+  l.footer_baseline = l.status_baseline;
+  l.footer_baseline_status = l.status_baseline + static_cast<int>(f.line_height) + 8;
+  l.footer_max_width = frame_width - 2 * kSideMargin;
+  return l;
+}
+
+AboutLayout about_layout(const font::Font& f, int frame_width, int frame_height, bool has_sd) {
+  AboutLayout l{};
+  l.card_x = kSideMargin;
+  l.card_w = frame_width - 2 * kSideMargin;
+  l.card_pad = 18;
+  l.row_step = std::max<int>(f.line_height + 8, 56);
+  const int header_step = static_cast<int>(f.line_height) + 8;
+  l.header_baseline[0] = 56;
+  l.header_baseline[1] = l.header_baseline[0] + header_step;
+  l.header_baseline[2] = l.header_baseline[1] + header_step;
+  l.build_y = std::max(190, l.header_baseline[2] + std::max<int>(f.descender, 0) + 20);
+  l.build_h = 2 * l.row_step + 2 * l.card_pad;
+  l.sd_y = l.build_y + l.build_h + 20;
+  const int sd_rows = has_sd ? 3 : 1;
+  l.sd_h = sd_rows * l.row_step + 2 * l.card_pad;
+  l.text_left = l.card_x + l.card_pad;
+  l.text_right = l.card_x + l.card_w - l.card_pad;
+  l.footer_y0 = l.sd_y + l.sd_h + std::max<int>(f.line_height, 24);
+  l.footer_step = static_cast<int>(f.line_height);
+  const int desc = std::max<int>(f.descender, 0);
+  l.footer_lines = 0;
+  for (int i = 0; i < 4; ++i) {
+    const int baseline = l.footer_y0 + i * l.footer_step;
+    if (baseline + desc <= frame_height - 8) l.footer_lines = i + 1;
+    else break;
+  }
+  l.footer_max_width = frame_width - 2 * kSideMargin;
+  return l;
 }
 
 }  // namespace reader::ui_metrics

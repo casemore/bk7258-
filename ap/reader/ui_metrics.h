@@ -41,4 +41,41 @@ SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_h
 int settings_section_top(const SettingsLayout& layout, int section);  // 0..2
 int settings_row_top(const SettingsLayout& layout, int index);        // 0..7
 
+struct WifiLayout {
+  int card_x;
+  int card_w;
+  int card_pad;
+  int row_step;
+  int info_y;
+  int info_h;
+  int url_y;
+  int url_h;
+  int text_left;
+  int text_right;
+  int status_baseline;
+  int footer_baseline;         // 没有 status 行时的底部提示基线
+  int footer_baseline_status;  // 有 status 行时的底部提示基线
+  int footer_max_width;
+};
+WifiLayout wifi_layout(const font::Font& f, int frame_width);
+
+struct AboutLayout {
+  int card_x;
+  int card_w;
+  int card_pad;
+  int row_step;
+  int header_baseline[3];
+  int build_y;
+  int build_h;
+  int sd_y;
+  int sd_h;
+  int text_left;
+  int text_right;
+  int footer_y0;
+  int footer_step;
+  int footer_lines;  // 0..4：实际放得下的说明行数
+  int footer_max_width;
+};
+AboutLayout about_layout(const font::Font& f, int frame_width, int frame_height, bool has_sd);
+
 }  // namespace reader::ui_metrics

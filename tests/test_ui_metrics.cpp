@@ -78,12 +78,45 @@ void test_settings_layout() {
   assert(reader::touch::settings_row_at_y(EPD_HEIGHT - 1) == -1);
 }
 
+void test_wifi_layout() {
+  const Font f = font32();
+  const WifiLayout w = wifi_layout(f, EPD_WIDTH);
+  assert(w.status_baseline - static_cast<int>(f.ascender) >= w.url_y + w.url_h);
+  assert(w.footer_baseline + static_cast<int>(f.descender) <= EPD_HEIGHT - 8);
+  assert(w.footer_baseline_status - static_cast<int>(f.ascender) >
+         w.status_baseline + static_cast<int>(f.descender));
+  assert(w.footer_baseline_status + static_cast<int>(f.descender) <= EPD_HEIGHT - 8);
+
+  const int b0 = centered_baseline(w.url_y + w.card_pad, w.row_step, f);
+  const int b1 = centered_baseline(w.url_y + w.card_pad + w.row_step, w.row_step, f);
+  assert(b0 + static_cast<int>(f.descender) < b1 - static_cast<int>(f.ascender));
+  assert(b1 + static_cast<int>(f.descender) <= w.url_y + w.url_h);
+}
+
+void test_about_layout() {
+  const Font f = font32();
+  const AboutLayout a = about_layout(f, EPD_WIDTH, EPD_HEIGHT, true);
+  assert(a.footer_lines == 4);
+  assert(a.header_baseline[0] + static_cast<int>(f.descender) <
+         a.header_baseline[1] - static_cast<int>(f.ascender));
+  assert(a.header_baseline[2] + static_cast<int>(f.descender) < a.build_y);
+  assert(a.footer_y0 - static_cast<int>(f.ascender) >= a.sd_y + a.sd_h);
+  assert(a.footer_y0 + 3 * a.footer_step + static_cast<int>(f.descender) <=
+         EPD_HEIGHT - 8);
+
+  const AboutLayout no_sd = about_layout(f, EPD_WIDTH, EPD_HEIGHT, false);
+  assert(no_sd.footer_y0 < a.footer_y0);
+  assert(no_sd.footer_lines == 4);
+}
+
 }  // namespace
 
 int main() {
   test_back_hint();
   test_reader_status_bar();
   test_settings_layout();
-  std::printf("PASS ui metrics status bar + settings\n");
+  test_wifi_layout();
+  test_about_layout();
+  std::printf("PASS ui metrics status bar + settings + wifi + about\n");
   return 0;
 }
