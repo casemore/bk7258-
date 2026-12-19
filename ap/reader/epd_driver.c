@@ -192,7 +192,7 @@ static void busy_probe(void);
 /* 定义在 TextAA 段；图片通路在它前面就要用。 */
 static void leave_textaa(bool need_old_plane);
 /* 定义在 TextAA 段；图片通路的 prepare_custom_gray() 在硬件复位前要用。 */
-static void epd_power_off(void);
+static void epd_power_off(uint32_t settle_ms);
 
 /* ===============================================================
  * 底层：例程 SPI_Write / EPD_W21_WriteCMD / WriteDATA / ReadDATA
@@ -921,7 +921,7 @@ static void prepare_custom_gray(void)
      * TextAA 刷完都下电"时拿到的起点完全一致。这一步只在打开图片时发生，
      * 不在翻页路径上。 */
     if (s_power_on)
-        epd_power_off();
+        epd_power_off(1);
 
     hardware_reset_pulse();
     /* 硬复位后电源轨状态不再可知，按"已下电"处理，让下一次 TextAA 刷新
@@ -1003,6 +1003,10 @@ static void write_gray_precomputed_plane(const uint8_t *plane, bool ram1_plane)
     EPD_W21_WriteDATAS(s_ram, EPD_ARRAY);
 }
 
+/* 灰度显示与关断分开：0xCC 只驱动显示（不关电源），等 BUSY 完成后由
+ * epd_power_off(200) 按 0x3C=0x80 -> 0x22=0x03 -> 0x20 单独关模拟电源和
+ * 时钟。参考 Free-Ink Ssd1677Driver::displayGray 的绝对灰度路径：C7 把
+ * 关断位和显示放在同一次激活里，可能让灰阶驱动不完整。 */
 static void trigger_custom_gray(const char *step, uint8_t option,
                                 uint32_t timeout_ms)
 {
@@ -1010,6 +1014,8 @@ static void trigger_custom_gray(const char *step, uint8_t option,
     EPD_W21_WriteDATA(option);
     EPD_W21_WriteCMD(0x20);
     Epaper_wait_busy(step, timeout_ms);
+    if (!s_bus_stuck)
+        epd_power_off(200);
 }
 
 /* 定义在图片灰度段；epd_display_image_gray4 / epd_display_gray16 都要用。 */
@@ -1069,7 +1075,7 @@ int epd_display_image_gray4(const uint8_t *frame16)
     memset(plane, 0x00, EPD_ARRAY);
     write_gray_precomputed_plane(plane, true);
     write_gray_precomputed_plane(plane, false);
-    trigger_custom_gray("image white erase", 0xc7, EPD_BUSY_TIMEOUT_MS);
+    trigger_custom_gray("image white erase", 0xcc, EPD_BUSY_TIMEOUT_MS);
 
     for (bucket = 3; bucket >= 0 && !s_bus_stuck; bucket--) {
         int x, y;
@@ -1102,7 +1108,7 @@ int epd_display_image_gray4(const uint8_t *frame16)
         }
         write_gray_precomputed_plane(plane, true);
         write_gray_precomputed_plane(plane, false);
-        trigger_custom_gray("image 4-gray level", 0xc7, EPD_BUSY_TIMEOUT_MS);
+        trigger_custom_gray("image 4-gray level", 0xcc, EPD_BUSY_TIMEOUT_MS);
     }
 
     pal_psram_free(plane);
@@ -1388,7 +1394,7 @@ int epd_display_gray16(const uint8_t *frame16)
             load_custom_gray_lut(lut);
             write_gray_precomputed_plane(ram1, true);
             write_gray_precomputed_plane(ram2, false);
-            trigger_custom_gray("16-gray pack", 0xc7, EPD_GRAY16_MAX_TIMEOUT_MS);
+            trigger_custom_gray("16-gray pack", 0xcc, EPD_GRAY16_MAX_TIMEOUT_MS);
         }
 
         PAL_LOGI(TAG, "16-gray pack: %d level(s), first=%d", count, levels[first]);
@@ -1465,7 +1471,7 @@ static bool s_textaa_restore_owed = false;
 static uint8_t *s_textaa_bw = NULL;
 static uint8_t *s_textaa_mask = NULL;
 
-static void epd_power_off(void);
+static void epd_power_off(uint32_t settle_ms);
 
 /* 离开 TextAA：任何非 TextAA 波形刷屏后，textaa 记下的 ink[]/charge[] 就
  * 过期了，必须在下次 TextAA 刷新前作废（否则它会按过期的"上一屏"决定
@@ -1504,14 +1510,14 @@ static void epd_power_off(void);
  *     所以那里先下电再复位；
  *   - 断电后 FPC 上任何扰动都会把残余电荷推到像素上（碰线浮现脏色）。
  */
-static void epd_power_off(void)
+static void epd_power_off(uint32_t settle_ms)
 {
     EPD_W21_WriteCMD(0x3C);
-    EPD_W21_WriteDATA(0x80);   /* 边框固定 VSS，不跟着 LUT 跳 */
+    EPD_W21_WriteDATA(0x80);   /* 边框固定 VCOM，不跟着 LUT 跳 */
     EPD_W21_WriteCMD(0x22);
     EPD_W21_WriteDATA(0x03);   /* ANALOG_OFF | CLOCK_OFF */
     EPD_W21_WriteCMD(0x20);
-    pal_delay_ms(1);           /* 命令传播；下电完成由下面的 waitBusy 判断 */
+    pal_delay_ms(settle_ms);   /* 命令传播 / 关电稳定时间，随后再等 BUSY */
     Epaper_wait_busy("power_off", EPD_BUSY_TIMEOUT_MS);
     s_power_on = false;
 }
@@ -1829,7 +1835,7 @@ int epd_power_down(void)
     if (!lock())
         return -1;
     if (s_power_on)
-        epd_power_off();
+        epd_power_off(1);
     unlock();
     return 0;
 }
