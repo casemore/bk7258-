@@ -39,13 +39,17 @@ void copy_out_stage(uint8_t* dst, const uint8_t* src, size_t bytes) {
 
 }  // namespace
 
-reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_height,
-                           uint8_t* frame16, int frame_width, int frame_height,
-                           bool floyd_steinberg, float gamma, bool clear_output) {
+reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_height,
+                         uint8_t* frame16, int frame_width, int frame_height,
+                         int levels, bool floyd_steinberg, float gamma,
+                         bool clear_output) {
   if (source.load == nullptr || frame16 == nullptr) return READER_ERR_INVALID_ARG;
   if (src_width <= 0 || src_height <= 0) return READER_ERR_INVALID_ARG;
   if (frame_width <= 0 || frame_height <= 0) return READER_ERR_INVALID_ARG;
+  if (levels != 4 && levels != 16) return READER_ERR_INVALID_ARG;
   if (gamma <= 0.0f) return READER_ERR_INVALID_ARG;
+
+  const int max_level = levels - 1;
 
   // 输出初始化为白（15）；源图覆盖区域稍后按量化结果写入。
   if (clear_output) {
@@ -116,15 +120,19 @@ reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_h
     }
     for (int x = 0; x < copy_w; ++x) {
       const float old_pixel = clamp_float(row[x]);
-      const int quantized_lum = static_cast<int>(
-          std::min(15.0f, std::round(old_pixel * 15.0f / 255.0f)));
-      const float new_pixel = quantized_lum * 255.0f / 15.0f;
+      const int quantized_lum = static_cast<int>(std::min(
+          static_cast<float>(max_level),
+          std::round(old_pixel * static_cast<float>(max_level) / 255.0f)));
+      const float new_pixel =
+          quantized_lum * 255.0f / static_cast<float>(max_level);
       const float error = old_pixel - new_pixel;
+      const uint8_t out_level =
+          static_cast<uint8_t>(quantized_lum * 15 / max_level);
       if (stage_row != nullptr) {
-        stage_row[offset_x + x] = static_cast<uint8_t>(quantized_lum);
+        stage_row[offset_x + x] = out_level;
       } else {
         frame16[static_cast<size_t>(offset_y + y) * frame_width + offset_x + x] =
-            static_cast<uint8_t>(quantized_lum);
+            out_level;
       }
 
       if (floyd_steinberg) {

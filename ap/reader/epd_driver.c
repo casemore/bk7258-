@@ -52,6 +52,7 @@
 
 #define EPD_LUT_BYTES           (112)
 #define EPD_LUT_REG_BYTES       (105)
+#define EPD_IMAGE_LUT_BYTES     (110)
 
 /* ================= 灰度波形参数 =================
  *
@@ -159,6 +160,23 @@ static const uint8_t WS_80_127[EPD_LUT_BYTES] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
     0x22, 0x22, 0x22, 0x22, 0x22, 0x17, 0x41, 0xA8, 0x32, 0x30,
     0x00, 0x00,
+};
+
+/* 4 级图片灰度生产波形（FreeInk X4 lut_factory_quality；110 字节：
+ * 0..104 LUT，105 VGH，106..108 VSH1/VSH2/VSL，109 VCOM）。
+ * 单次 0x22=0xCC 激活的绝对 4 级波形，50 帧，帧率 0x22。 */
+static const uint8_t kWaveImageGray4[EPD_IMAGE_LUT_BYTES] = {
+    0x00, 0x4A, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x80, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x88, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xA8, 0x44, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x08, 0x0B, 0x02, 0x03, 0x00, 0x0C, 0x02, 0x07, 0x02, 0x00,
+    0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x22, 0x22, 0x22, 0x22, 0x22, 0x17, 0x41, 0xA8, 0x32, 0x30,
 };
 
 /* 控制器 RAM 顺序的帧缓冲。放静态区，保证 DMA 源在内部 SRAM。 */
@@ -1006,33 +1024,54 @@ static void write_gray_precomputed_plane(const uint8_t *plane, bool ram1_plane)
 /* 灰度显示与关断分开：0xCC 只驱动显示（不关电源），等 BUSY 完成后由
  * epd_power_off(200) 按 0x3C=0x80 -> 0x22=0x03 -> 0x20 单独关模拟电源和
  * 时钟。参考 Free-Ink Ssd1677Driver::displayGray 的绝对灰度路径：C7 把
- * 关断位和显示放在同一次激活里，可能让灰阶驱动不完整。 */
+ * 关断位和显示放在同一次激活里，可能让灰阶驱动不完整。
+ *
+ * power_off=false 用于 16 级多包刷新：包间保持供电，省掉每包 200ms 下电
+ * 和下一包冷启动复位；由调用方在最后一包后统一下电。 */
 static void trigger_custom_gray(const char *step, uint8_t option,
-                                uint32_t timeout_ms)
+                                uint32_t timeout_ms, bool power_off)
 {
     EPD_W21_WriteCMD(0x22);
     EPD_W21_WriteDATA(option);
     EPD_W21_WriteCMD(0x20);
     Epaper_wait_busy(step, timeout_ms);
-    if (!s_bus_stuck)
+    if (s_bus_stuck)
+        return;
+    if (power_off)
         epd_power_off(200);
+    else
+        s_power_on = true;
 }
 
-/* 定义在图片灰度段；epd_display_image_gray4 / epd_display_gray16 都要用。 */
+/* 定义在图片灰度段；epd_display_gray16 要用。 */
 static void mono_fast_clear_white(void);
 
-/* 校准矩阵的 4 级图像刷新：先整屏擦白，再按灰度桶逐个重建。
- * frame16: 0=黑 .. 15=白。 */
+/* 写 110 字节绝对灰度波形：0..104 进 0x32，其余是 VGH/VSH1/VSH2/VSL/VCOM
+ * （0x03/0x04/0x2C）。写 LUT/电压不触发激活，不等 BUSY。 */
+static void load_gray_absolute_lut(const uint8_t lut[EPD_IMAGE_LUT_BYTES])
+{
+    EPD_W21_WriteCMD(0x32);
+    EPD_W21_WriteDATAS(lut, EPD_LUT_REG_BYTES);
+    EPD_W21_WriteCMD(0x03);
+    EPD_W21_WriteDATA(lut[105]);
+    EPD_W21_WriteCMD(0x04);
+    EPD_W21_WriteDATA(lut[106]);
+    EPD_W21_WriteDATA(lut[107]);
+    EPD_W21_WriteDATA(lut[108]);
+    EPD_W21_WriteCMD(0x2C);
+    EPD_W21_WriteDATA(lut[109]);
+}
+
+/* 4 级灰度图片刷新：X4 factory 单次激活绝对灰度波形。
+ * frame16: 0=黑 .. 15=白。整图一次 0x22=0xCC，不对多个灰度桶分别激活。 */
 int epd_display_image_gray4(const uint8_t *frame16)
 {
-    static const uint8_t vsh1[4] = {0x4b, 0x4b, 0x4b, 0x4b};
-    static const uint8_t vsl[4] = {0x32, 0x28, 0x28, 0x26};
-    static const uint8_t black_frames[4] = {4, 4, 4, 4};
-    static const uint8_t white_frames[4] = {0, 1, 2, 3};
     const int row_bytes = EPD_HEIGHT / 8;
-    uint8_t *plane;
-    uint8_t lut[EPD_LUT_REG_BYTES];
-    int bucket;
+    uint8_t *planes;
+    uint8_t *ram_bw;
+    uint8_t *ram_red;
+    uint32_t started;
+    int x, y;
     int rc = 0;
 
     if (!s_ready || s_bus_stuck || frame16 == NULL)
@@ -1040,85 +1079,66 @@ int epd_display_image_gray4(const uint8_t *frame16)
     if (!lock())
         return -1;
 
-    plane = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-    if (plane == NULL) {
-        PAL_LOGE(TAG, "cannot allocate image gray plane");
+    planes = (uint8_t *)pal_psram_malloc(2 * EPD_ARRAY);
+    if (planes == NULL) {
+        PAL_LOGE(TAG, "cannot allocate image gray planes");
         unlock();
         return -1;
     }
+    ram_bw = planes;
+    ram_red = planes + EPD_ARRAY;
 
-    s_mono_baseline_valid = false;
-    /* 图片通路把 0x26 改成了灰度平面的一部分：TextAA 记的屏上状态过期。 */
     leave_textaa(false);
+    s_mono_baseline_valid = false;
 
-    /* ★ 先走一次 1bpp FAST 白屏（见 mono_fast_clear_white 的说明）：
-     * 4 级通路原先只有下面这段 6 帧自定义擦除，压不掉 TextAA 的中间灰。 */
-    mono_fast_clear_white();
-    if (s_bus_stuck) {
-        pal_psram_free(plane);
-        unlock();
-        return -1;
-    }
-
-    /* 公共整屏擦除：每个像素先过 6 帧 VSL，再重建校准灰度。 */
     prepare_custom_gray();
-    {
-        const uint8_t source[3] = {0x41, 0xa8, 0x32};
-        EPD_W21_WriteCMD(0x04);
-        EPD_W21_WriteDATAS(source, 3);
-    }
-    memset(lut, 0, sizeof(lut));
-    lut[0] = pack_phases(2, 0, 0, 0);
-    lut[50] = 6;
-    lut[51] = 1;
-    load_custom_gray_lut(lut);
-    memset(plane, 0x00, EPD_ARRAY);
-    write_gray_precomputed_plane(plane, true);
-    write_gray_precomputed_plane(plane, false);
-    trigger_custom_gray("image white erase", 0xcc, EPD_BUSY_TIMEOUT_MS);
+    load_gray_absolute_lut(kWaveImageGray4);
 
-    for (bucket = 3; bucket >= 0 && !s_bus_stuck; bucket--) {
-        int x, y;
-        const uint8_t source[3] = {vsh1[bucket], 0xa8, vsl[bucket]};
+    memset(ram_bw, 0, EPD_ARRAY);
+    memset(ram_red, 0, EPD_ARRAY);
+    for (x = 0; x < EPD_WIDTH; x++) {
+        for (y = 0; y < EPD_HEIGHT; y++) {
+            uint8_t level = frame16[(size_t)y * EPD_WIDTH + x];
+            int bucket, code;
+            size_t off;
+            uint8_t mask;
 
-        prepare_custom_gray();
-        EPD_W21_WriteCMD(0x04);
-        EPD_W21_WriteDATAS(source, 3);
-
-        memset(lut, 0, sizeof(lut));
-        lut[0] = pack_phases(1, 2, 0, 0);
-        lut[50] = black_frames[bucket];
-        lut[51] = white_frames[bucket];
-        lut[52] = 1;
-        load_custom_gray_lut(lut);
-
-        memset(plane, 0xff, EPD_ARRAY);
-        for (x = 0; x < EPD_WIDTH; x++) {
-            for (y = 0; y < EPD_HEIGHT; y++) {
-                const uint8_t source_gray =
-                    frame16[(size_t)y * EPD_WIDTH + x];
-                int mapped = (int)source_gray * 4 / 16;
-                size_t off;
-                if (mapped > 3) mapped = 3;
-                if (mapped != bucket)
-                    continue;
-                off = (size_t)x * row_bytes + (size_t)(y / 8);
-                plane[off] &= (uint8_t)(~(0x80 >> (y % 8)));
-            }
+            if (level > 15)
+                level = 15;
+            bucket = level >> 2;
+            code = 3 - bucket;   /* 0=白 1=浅灰 2=深灰 3=黑 */
+            off = (size_t)x * row_bytes + (size_t)(y / 8);
+            mask = (uint8_t)(0x80u >> (y % 8));
+            if (code & 1)
+                ram_bw[off] |= mask;
+            if (code & 2)
+                ram_red[off] |= mask;
         }
-        write_gray_precomputed_plane(plane, true);
-        write_gray_precomputed_plane(plane, false);
-        trigger_custom_gray("image 4-gray level", 0xcc, EPD_BUSY_TIMEOUT_MS);
     }
 
-    pal_psram_free(plane);
-    if (s_bus_stuck) rc = -1;
-    if (rc == 0) PAL_LOGI(TAG, "image 4-gray refresh done");
+    write_gray_precomputed_plane(ram_bw, true);
+    write_gray_precomputed_plane(ram_red, false);
+    /* CTRL1：清掉可能残留的 BYPASS_RED，恢复正常双平面扫描。 */
+    EPD_W21_WriteCMD(0x21);
+    EPD_W21_WriteDATA(0x00);
+
+    started = pal_now_ms();
+    trigger_custom_gray("image 4-gray", 0xcc, EPD_GRAY16_MAX_TIMEOUT_MS,
+                        true);
+
+    pal_psram_free(planes);
+    if (!s_bus_stuck) {
+        PAL_LOGI(TAG, "image 4-gray done in %u ms",
+                 (unsigned)(pal_now_ms() - started));
+    } else {
+        rc = -1;
+    }
     unlock();
     return rc;
 }
 
-/* ★ 打开图片前的 1bpp FAST 白屏：两条图片通路（4 级 / 16 级）的统一入口。
+/* ★ 16 级灰度图片通路前的 1bpp FAST 白屏（4 级 X4 单次激活波形自带
+ *   擦除相位，不走这里）。
  *
  * ── 为什么需要 ────────────────────────────────────────────────────
  *
@@ -1212,11 +1232,13 @@ int epd_display_gray16(const uint8_t *frame16)
     int gray;
     int first;
     int rc = 0;
+    uint32_t started;
 
     if (!s_ready || s_bus_stuck || frame16 == NULL)
         return -1;
     if (!lock())
         return -1;
+    started = pal_now_ms();
 
     for (size_t i = 0; i < pixel_count; i++) {
         const uint8_t level = frame16[i];
@@ -1258,6 +1280,14 @@ int epd_display_gray16(const uint8_t *frame16)
         pal_psram_free(planes);
         unlock();
         return -1;
+    }
+
+    if (level_count > 0) {
+        /* 整图只冷启动一次；后续包保持供电并复用寄存器配置，只重写 LUT、
+         * 双平面并重新触发。 */
+        prepare_custom_gray();
+        EPD_W21_WriteCMD(0x21);
+        EPD_W21_WriteDATA(0x00);
     }
 
     for (first = 0; first < level_count && !s_bus_stuck;) {
@@ -1388,24 +1418,27 @@ int epd_display_gray16(const uint8_t *frame16)
                 kVsh1Codes[voltage_gray / 4][voltage_gray % 4], 0xa8,
                 kVslCodes[voltage_gray / 4][voltage_gray % 4]};
 
-            prepare_custom_gray();
             EPD_W21_WriteCMD(0x04);
             EPD_W21_WriteDATAS(source, 3);
             load_custom_gray_lut(lut);
             write_gray_precomputed_plane(ram1, true);
             write_gray_precomputed_plane(ram2, false);
-            trigger_custom_gray("16-gray pack", 0xcc, EPD_GRAY16_MAX_TIMEOUT_MS);
+            trigger_custom_gray("16-gray pack", 0xcc,
+                                EPD_GRAY16_MAX_TIMEOUT_MS, false);
         }
 
         PAL_LOGI(TAG, "16-gray pack: %d level(s), first=%d", count, levels[first]);
         first += count;
     }
 
+    if (level_count > 0 && !s_bus_stuck)
+        epd_power_off(200);
     pal_psram_free(planes);
     if (s_bus_stuck) rc = -1;
     if (rc == 0)
-        PAL_LOGI(TAG, "16-gray (%d level(s), %d activation(s)) done",
-                 level_count, activation_count);
+        PAL_LOGI(TAG, "16-gray (%d level(s), %d activation(s)) done in %u ms",
+                 level_count, activation_count,
+                 (unsigned)(pal_now_ms() - started));
     unlock();
     return rc;
 }

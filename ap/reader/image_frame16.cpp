@@ -19,16 +19,18 @@ void set_bucket(uint8_t* buckets, int width, int height, int bucket, int x, int 
       static_cast<uint8_t>(~(0x80u >> (x & 7)));
 }
 
-void dither16_row_impl(Dither16& d, uint8_t* out_row, int out_width,
-                       int page_height, Frame16* bucket_frame, int y,
-                       const uint8_t* luma, int dst_x, int count) {
+void dither_row_impl(Dither& d, uint8_t* out_row, int out_width,
+                     int page_height, Frame16* bucket_frame, int y,
+                     const uint8_t* luma, int dst_x, int count) {
   if (d.rows == nullptr || out_row == nullptr || d.width <= 0 ||
-      out_width != d.width || page_height <= 0) {
+      out_width != d.width || page_height <= 0 ||
+      (d.levels != 4 && d.levels != 16)) {
     return;
   }
   if (y < 0 || y >= page_height) return;
 
   const int w = d.width;
+  const int max_level = d.levels - 1;
   float* cur = d.rows + static_cast<size_t>(y % 3) * w;
   float* next1 = d.rows + static_cast<size_t>((y + 1) % 3) * w;
   float* next2 = d.rows + static_cast<size_t>((y + 2) % 3) * w;
@@ -40,18 +42,22 @@ void dither16_row_impl(Dither16& d, uint8_t* out_row, int out_width,
     const float base = inside ? static_cast<float>(d.gamma[luma[x - dst_x]]) : 255.0f;
     const float old_pixel = clamp255(cur[x] + base);
 
-    int level = static_cast<int>(std::lround(old_pixel * 15.0f / 255.0f));
+    int level = static_cast<int>(
+        std::lround(old_pixel * static_cast<float>(max_level) / 255.0f));
     if (level < 0) level = 0;
-    if (level > 15) level = 15;
+    if (level > max_level) level = max_level;
 
-    const float new_pixel = static_cast<float>(level) * 255.0f / 15.0f;
+    const float new_pixel =
+        static_cast<float>(level) * 255.0f / static_cast<float>(max_level);
     const float error = old_pixel - new_pixel;
 
     if (inside) {
-      out_row[x] = static_cast<uint8_t>(level);
+      const uint8_t out_level =
+          static_cast<uint8_t>(level * 15 / max_level);
+      out_row[x] = out_level;
       if (bucket_frame != nullptr && bucket_frame->buckets != nullptr) {
         set_bucket(bucket_frame->buckets, bucket_frame->width,
-                   bucket_frame->height, level / 4, x, y);
+                   bucket_frame->height, out_level / 4, x, y);
       }
     }
 
@@ -91,8 +97,10 @@ void frame16_clear(Frame16& f) {
   }
 }
 
-void dither16_init(Dither16& d, int width, bool floyd, float gamma, float* rows) {
+void dither_init(Dither& d, int width, int levels, bool floyd, float gamma,
+                 float* rows) {
   d.width = width;
+  d.levels = levels;
   d.floyd = floyd;
   d.rows = rows;
   if (gamma <= 0.0f) gamma = 1.0f;
@@ -107,19 +115,19 @@ void dither16_init(Dither16& d, int width, bool floyd, float gamma, float* rows)
   }
 }
 
-void dither16_row(Dither16& d, Frame16& f, int y, const uint8_t* luma, int dst_x,
-                  int count) {
+void dither_row(Dither& d, Frame16& f, int y, const uint8_t* luma, int dst_x,
+                int count) {
   if (f.gray == nullptr) return;
   if (y < 0 || y >= f.height) return;
-  dither16_row_impl(d, f.gray + static_cast<size_t>(y) * f.width, f.width,
-                    f.height, &f, y, luma, dst_x, count);
+  dither_row_impl(d, f.gray + static_cast<size_t>(y) * f.width, f.width,
+                  f.height, &f, y, luma, dst_x, count);
 }
 
-void dither16_row_to(Dither16& d, uint8_t* out_row, int out_width,
-                     int page_height, int y, const uint8_t* luma, int dst_x,
-                     int count) {
-  dither16_row_impl(d, out_row, out_width, page_height, nullptr, y, luma,
-                    dst_x, count);
+void dither_row_to(Dither& d, uint8_t* out_row, int out_width,
+                   int page_height, int y, const uint8_t* luma, int dst_x,
+                   int count) {
+  dither_row_impl(d, out_row, out_width, page_height, nullptr, y, luma,
+                  dst_x, count);
 }
 
 reader_err_t pack_plane_transposed(const uint8_t* logical, int width, int height,

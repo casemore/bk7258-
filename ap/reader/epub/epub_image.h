@@ -10,7 +10,8 @@ namespace reader::epub {
 // 失败时 render_image_file 自动退回当前任务的 SRAM 解码，不影响功能。
 reader_err_t image_worker_init();
 
-// 把缓存里的一张插图渲染成整页 16 级灰度帧（每像素 1 字节，0=黑 15=白）。
+// 把缓存里的一张插图按 levels（4 或 16）直接抖动成整页灰度帧
+// （每像素 1 字节，0=黑 15=白；4 级值域为 0/5/10/15）。
 //
 // JPEG 走 tjpgd 流式解码：按 compute_cover() 的几何选 1/1..1/8 的 IDCT
 // 缩放，逐 MCU 行落到 SRAM 条带里，再按目标行做 box 缩放 + 抖动，全程
@@ -20,7 +21,7 @@ reader_err_t image_worker_init();
 // kind 取 epub_meta.h 的 kImageJpeg / kImageBmp。返回失败时 frame16 内容
 // 未定义，调用方应显示占位页而不是把残帧送上屏。
 reader_err_t render_image_file(const char* path, uint8_t kind, uint8_t* frame16,
-                               int page_width, int page_height, bool floyd,
-                               float gamma);
+                               int page_width, int page_height, int levels,
+                               bool floyd, float gamma);
 
 }  // namespace reader::epub

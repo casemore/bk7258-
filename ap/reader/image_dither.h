@@ -18,12 +18,14 @@ struct LumaRowSource {
   void (*load)(void* ctx, int src_x, int src_y, int count, float* dst) = nullptr;
 };
 
-// 把源图居中裁剪到 frame_width x frame_height 的 16 级灰度帧，
-// frame16 每像素 1 字节，0=黑 15=白；源图以外的区域保持白色。
+// 把源图居中裁剪到 frame_width x frame_height 的灰度帧，按 levels（4 或 16）
+// 直接做误差扩散。frame16 每像素 1 字节，0=黑 15=白；4 级时只写 0/5/10/15。
+// 源图以外的区域保持白色（15）。
 // floyd_steinberg=false 用 Atkinson，true 用 Floyd-Steinberg；
 // gamma 在量化前作用到亮度上。
-reader_err_t render_gray16(const LumaRowSource& source, int src_width, int src_height,
-                           uint8_t* frame16, int frame_width, int frame_height,
-                           bool floyd_steinberg, float gamma, bool clear_output = true);
+reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_height,
+                         uint8_t* frame16, int frame_width, int frame_height,
+                         int levels, bool floyd_steinberg, float gamma,
+                         bool clear_output = true);
 
 }  // namespace reader::image

@@ -240,9 +240,9 @@ static void test_dither() {
   }
   expect(all_white && buckets[0] == 0xff && buckets.back() == 0xff, "frame16_clear: white");
 
-  Dither16 d;
-  dither16_init(d, W, true, 1.0f, rows.data());
-  for (int y = 0; y < H; ++y) dither16_row(d, f, y, luma.data(), 0, W);
+  Dither d;
+  dither_init(d, W, 16, true, 1.0f, rows.data());
+  for (int y = 0; y < H; ++y) dither_row(d, f, y, luma.data(), 0, W);
 
   double sum = 0.0;
   int counts[16] = {0};
@@ -281,9 +281,9 @@ static void test_dither() {
   // 只画中心窗口时，窗口外必须保持纯白。
   {
     frame16_clear(f);
-    dither16_init(d, W, true, 1.0f, rows.data());
+    dither_init(d, W, 16, true, 1.0f, rows.data());
     for (int y = 0; y < H; ++y) {
-      dither16_row(d, f, y, luma.data(), 100, 100);
+      dither_row(d, f, y, luma.data(), 100, 100);
     }
     bool margins_white = true;
     for (int y = 0; y < H; ++y) {
@@ -294,6 +294,27 @@ static void test_dither() {
       }
     }
     expect(margins_white, "dither: margins stay white");
+  }
+
+  // 4 级专用抖动：只输出 0/5/10/15 四个值，均值仍跟踪输入亮度。
+  {
+    frame16_clear(f);
+    dither_init(d, W, 4, true, 1.0f, rows.data());
+    for (int y = 0; y < H; ++y) dither_row(d, f, y, luma.data(), 0, W);
+    double sum4 = 0.0;
+    bool valid_levels = true;
+    int count5 = 0;
+    int count10 = 0;
+    for (uint8_t v : gray) {
+      sum4 += v;
+      if (v != 0 && v != 5 && v != 10 && v != 15) valid_levels = false;
+      if (v == 5) ++count5;
+      if (v == 10) ++count10;
+    }
+    const double mean4 = sum4 / static_cast<double>(gray.size());
+    expect(valid_levels, "dither4: only 0/5/10/15 emitted");
+    expect(std::fabs(mean4 - 7.53) <= 0.30, "dither4: mean level tracks input");
+    expect(count5 > 0 && count10 > 0, "dither4: adjacent 4-level buckets used");
   }
 }
 

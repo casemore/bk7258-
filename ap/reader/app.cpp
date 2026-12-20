@@ -382,7 +382,8 @@ void present_gray(bool cleanup) {
 /* ── EPUB 缓存 / 插图 ─────────────────────────────────────────
  *
  * 打开 .epub 时把正文和插图解到 SD 的 .reader_cache 里，之后按普通文本
- * 阅读；图片页单独走 16 级灰度帧，直接 epd_display_image_gray4()。
+ * 阅读；图片页按设置走 4/16 级灰度帧，直接 epd_display_image_gray4() /
+ * epd_display_gray16()。
  * frame16 384 KB 常驻 PSRAM：翻回上一张图不用重新解码，也不参与字体
  * 回收（回收钩子只清 2bpp 灰度帧和驱动 shadow）。
  */
@@ -392,6 +393,7 @@ reader::epub::CachePaths g_epub_cache;
 reader::epub::CacheMeta g_epub_meta;
 bool g_epub_meta_valid = false;
 uint32_t g_epub_image_shown = 0xffffffffu;
+int g_epub_image_levels = 16;
 std::string g_epub_error;
 
 reader_err_t ensure_frame16() {
@@ -405,6 +407,12 @@ reader_err_t ensure_frame16() {
   PAL_LOGI(TAG, "image frame16 allocated: %u bytes",
            static_cast<unsigned>(EPD_GRAY16_BYTES));
   return READER_OK;
+}
+
+/* 按渲染时选定的量化级数（4/16）送上屏。 */
+static int display_gray_frame(const uint8_t* frame16, int levels) {
+  return levels == 16 ? epd_display_gray16(frame16)
+                      : epd_display_image_gray4(frame16);
 }
 
 bool load_epub_meta() {
@@ -449,11 +457,14 @@ std::string epub_image_path(uint32_t index, uint8_t& kind) {
 bool show_epub_image_page(uint32_t index, bool force) {
   const reader_err_t frame_result = ensure_frame16();
   if (frame_result != READER_OK) return false;
+  const int levels = reader::display::image_gray16() ? 16 : 4;
 
-  if (g_epub_image_shown == index && !force) return true;
-  if (g_epub_image_shown == index && g_next_refresh == EPD_REFRESH_FAST) {
+  if (g_epub_image_shown == index && g_epub_image_levels == levels && !force)
+    return true;
+  if (g_epub_image_shown == index && g_epub_image_levels == levels &&
+      g_next_refresh == EPD_REFRESH_FAST) {
     // 同一张图只需重发一次整屏波形清残影，不必重新解码。
-    if (!epd_is_ready() || epd_display_image_gray4(g_frame16) == 0) {
+    if (!epd_is_ready() || display_gray_frame(g_frame16, levels) == 0) {
       g_next_refresh = EPD_REFRESH_PARTIAL;
       g_presented = false;
       g_gray_presented = false;
@@ -464,7 +475,7 @@ bool show_epub_image_page(uint32_t index, bool force) {
   uint8_t kind = reader::epub::kImageJpeg;
   const std::string path = epub_image_path(index, kind);
   const reader_err_t result = reader::epub::render_image_file(
-      path.c_str(), kind, g_frame16, EPD_WIDTH, EPD_HEIGHT,
+      path.c_str(), kind, g_frame16, EPD_WIDTH, EPD_HEIGHT, levels,
       reader::display::image_floyd_dither(), reader::display::image_gamma());
   if (result != READER_OK) {
     PAL_LOGW(TAG, "cannot render EPUB image %u (%s): %s",
@@ -473,9 +484,9 @@ bool show_epub_image_page(uint32_t index, bool force) {
     return false;
   }
   if (epd_is_ready()) {
-    const int ret = epd_display_image_gray4(g_frame16);
+    const int ret = display_gray_frame(g_frame16, levels);
     if (ret != 0) {
-      PAL_LOGE(TAG, "epd_display_image_gray4 failed: %d", ret);
+      PAL_LOGE(TAG, "EPUB image display failed: %d", ret);
       g_epub_image_shown = 0xffffffffu;
       return false;
     }
@@ -483,6 +494,7 @@ bool show_epub_image_page(uint32_t index, bool force) {
   g_next_refresh = EPD_REFRESH_PARTIAL;
   g_presented = false;      /* 单色基线已失效 */
   g_gray_presented = false; /* 2bpp 帧不再在屏上 */
+  g_epub_image_levels = levels;
   g_epub_image_shown = index;
   PAL_LOGI(TAG, "EPUB image %u shown (%s)", static_cast<unsigned>(index), path.c_str());
   return true;
@@ -650,8 +662,8 @@ bool open_selected_book(reader::ui::StateMachine& ui) {
  *
  * 1-bit  -> 单色帧，FAST 整屏刷新。
  * 2-bit  -> 原生 4 级灰度帧，直接走阅读页的 4 级灰度波形。
- * 24-bit -> 抖动成 16 级灰度；设置里开 image_gray16 用校准矩阵波形
- *           （慢，质量最好），否则用 4 级图像波形（快）。 */
+ * 24-bit -> 按设置直接误差扩散到 4 或 16 级；4 级走 X4 单次激活波形，
+ *           16 级走校准矩阵波形（慢，质量最好）。 */
 reader_err_t show_bmp_image(const std::string& path) {
   pal_file_t* file = pal_file_open_read(path.c_str());
   if (file == nullptr) {
@@ -714,13 +726,12 @@ reader_err_t show_bmp_image(const std::string& path) {
       pal_psram_free(data);
       return READER_ERR_NO_MEM;
     }
-    err = reader::bmp::render_24bit_gray16(
-        data, file_size, info, frame16, EPD_WIDTH, EPD_HEIGHT,
+    const int levels = reader::display::image_gray16() ? 16 : 4;
+    err = reader::bmp::render_24bit_gray(
+        data, file_size, info, frame16, EPD_WIDTH, EPD_HEIGHT, levels,
         reader::display::image_floyd_dither(), reader::display::image_gamma());
     if (err == READER_OK) {
-      const int ret = reader::display::image_gray16()
-                          ? epd_display_gray16(frame16)
-                          : epd_display_image_gray4(frame16);
+      const int ret = display_gray_frame(frame16, levels);
       err = (ret == 0) ? READER_OK : READER_FAIL;
     }
     pal_psram_free(frame16);
@@ -745,24 +756,24 @@ bool is_image_entry(reader::browser::EntryKind kind) {
 
 /* 解码并显示一张 JPEG。
  *
- * tjpgd 流式解码 + image_scale/dither16 写进常驻 frame16；24-bit BMP 也走
- * 同一个 16 级灰度出口，显示波形由 image_gray16 设置决定。 */
+ * tjpgd 流式解码 + image_scale/dither 写进常驻 frame16；24-bit BMP 也走
+ * 同一条按设置选 4/16 级的灰度出口。 */
 reader_err_t show_jpeg_image(const std::string& path) {
   const reader_err_t frame_result = ensure_frame16();
   if (frame_result != READER_OK) return frame_result;
 
+  const int levels = reader::display::image_gray16() ? 16 : 4;
   const reader_err_t err = reader::epub::render_image_file(
       path.c_str(), reader::epub::kImageJpeg, g_frame16, EPD_WIDTH, EPD_HEIGHT,
-      reader::display::image_floyd_dither(), reader::display::image_gamma());
+      levels, reader::display::image_floyd_dither(),
+      reader::display::image_gamma());
   if (err != READER_OK) {
     PAL_LOGE(TAG, "cannot render JPEG %s: %s", path.c_str(),
              reader_err_name(err));
     return err;
   }
   if (epd_is_ready()) {
-    const int ret = reader::display::image_gray16()
-                        ? epd_display_gray16(g_frame16)
-                        : epd_display_image_gray4(g_frame16);
+    const int ret = display_gray_frame(g_frame16, levels);
     if (ret != 0) {
       PAL_LOGE(TAG, "JPEG display failed: %d", ret);
       return READER_FAIL;

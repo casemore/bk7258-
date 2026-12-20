@@ -115,8 +115,8 @@ bool scale_gray_to_fill(const uint8_t* gray, int width, int height,
 }  // namespace
 
 reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
-                                     int page_width, int page_height, bool floyd,
-                                     float gamma) {
+                                     int page_width, int page_height, int levels,
+                                     bool floyd, float gamma) {
   if (path == nullptr || frame16 == nullptr || page_width <= 0 ||
       page_height <= 0) {
     return READER_ERR_INVALID_ARG;
@@ -200,7 +200,7 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
     return READER_ERR_INVALID_SIZE;
   }
 
-  // 关键：render_gray16 只做居中裁剪/1:1 摆放，不会缩放。progressive
+  // 关键：render_gray 只做居中裁剪/1:1 摆放，不会缩放。progressive
   // 图必须先按 fill 几何（cover 但不放大）缩放到 <= 页面大小，否则大图
   // 只会显示中心一块，看起来像“像素错位/锯齿”。
   uint8_t* scaled = nullptr;
@@ -241,15 +241,15 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
   source.height = display_h;
   const image::LumaRowSource rows{&source, &load_gray_row};
   const reader_err_t result =
-      image::render_gray16(rows, display_w, display_h, frame16, page_width,
-                           page_height, floyd, gamma);
+      image::render_gray(rows, display_w, display_h, frame16, page_width,
+                         page_height, levels, floyd, gamma);
   if (scaled != nullptr) {
     pal_psram_free(scaled);
   } else {
     stbi_image_free(gray);
   }
   if (result != READER_OK) {
-    PAL_LOGW(TAG, "render_gray16 failed for %s: %s", path,
+    PAL_LOGW(TAG, "render_gray failed for %s: %s", path,
              reader_err_name(result));
   }
   return result;

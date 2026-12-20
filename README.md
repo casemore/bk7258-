@@ -238,7 +238,7 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 | 来源 | 支持情况 | 解码通路 |
 | --- | --- | --- |
 | 文件浏览里的 `.bmp` | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → 1bpp / 2bpp / `frame16` → 墨水屏 |
-| 文件浏览里的 `.jpg/.jpeg` | ✅ baseline + progressive | baseline: tjpgd 流式；progressive: stb_image → 灰度 → `render_gray16` |
+| 文件浏览里的 `.jpg/.jpeg` | ✅ baseline + progressive | baseline: tjpgd 流式；progressive: stb_image → 灰度 → `render_gray` |
 | EPUB 内嵌 JPEG（`.jpg/.jpeg`） | ✅ baseline + progressive | 同上（缓存阶段接受 SOF2） |
 | EPUB 内嵌 BMP | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → `frame16`（1/2-bit 展开） |
 
@@ -253,8 +253,9 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
   `progressive grayscale needs ... psram free=...; skipping`。
   AP FLASH 增量约 20 KB。
 
-- 图片页的最终格式是 **480x800、16 级灰度帧 `frame16`（384 KB，PSRAM）**；
-  默认走 `epd_display_image_gray4()`（4 级，5 次激活），设置里可切
+- 图片页的最终格式是 **480x800、灰度帧 `frame16`（384 KB，PSRAM）**；
+  默认按 **4 级**直接误差扩散并走 `epd_display_image_gray4()`（单次激活
+  X4 factory 绝对灰度波形），设置里可切 **16 级**直接误差扩散 +
   `epd_display_gray16()`（校准矩阵，很慢，照片质量优先）。
 - 几何：`compute_fill()`：
   cover 到页面但**绝不放大**；能填满就居中裁掉超出部分，某一轴装不下
@@ -263,7 +264,7 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
   强制 1.5x 超采样（该约束来自已排除的“像素撕裂”假设）。源图小于目标
   时保持 1/1、不放大；解码耗时和分辨率不再绑定，日志会打印
   `source=... output=...`。
-- 抖动：Floyd–Steinberg / Atkinson 可选；gamma 可在设置里 1.0~3.0 循环。
+- 抖动：Floyd–Steinberg / Atkinson 可选，按当前目标级数（4 级或 16 级）直接做误差扩散；gamma 可在设置里 1.0~3.0 循环。
 - baseline JPEG 的 tjpgd 工作区（14 KB）放在 `.dtcm_cpu0`，解码 worker 固定
   core0；池子不够时自动回退 SRAM 16 KB。抖动结果先写入 16 行 SRAM
   staging，再以 32-bit 连续写 `frame16`（non-cacheable PSRAM），避免逐行
@@ -450,9 +451,9 @@ unreadable/oversized pages: 0/33735
 会刷一次屏，板厂只在首次切快速模式时做）。
 
 > 本屏规格是 **1-bit 黑白**，但驱动已实现 4 级 / 16 级灰度图片波形：
-> `epd_display_image_gray4(frame16)`（擦白 + 4 个灰阶桶，5 次激活）用于
+> `epd_display_image_gray4(frame16)`（单次激活 X4 factory 绝对灰度波形）用于
 > 图片页，`epd_display_gray16(frame16)`（校准矩阵，多次激活，很慢）用于
-> “照片质量”设置；阅读页的 2bpp 抗锯齿走 `epd_display_gray4(frame2bpp)`。
+> “照片质量”设置；阅读页的 2bpp 抗锯齿走 `epd_display_textaa(frame2bpp)`。
 > 灰度可辨性与残影仍需实机调 LUT（见 `PLAN_EPUB.md` 的 P3）。
 
 **④ BUSY 等待要留 20ms 让屏先拉高**：硬件 SPI 发 `0x20` 只要几微秒，

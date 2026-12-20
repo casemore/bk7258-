@@ -96,7 +96,7 @@ void check_four_tables() {
   assert(frame16 != nullptr);
   std::memset(frame16, 15, kWidth * kHeight);
   assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
-                                         frame16, kWidth, kHeight, true, 1.0f) ==
+                                         frame16, kWidth, kHeight, 16, true, 1.0f) ==
          READER_OK);
   // 64x48 比页面小：不放大，1:1 居中，四周留白。
   const int off_x = (kWidth - 64) / 2;
@@ -127,7 +127,7 @@ void check_progressive() {
   assert(frame16 != nullptr);
   std::memset(frame16, 15, kWidth * kHeight);
   assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
-                                         frame16, kWidth, kHeight, true, 1.0f) ==
+                                         frame16, kWidth, kHeight, 16, true, 1.0f) ==
          READER_OK);
 
   const int off_x = (kWidth - 64) / 2;
@@ -158,7 +158,7 @@ void check_fill(const char* name) {
   assert(frame16 != nullptr);
   std::memset(frame16, 15, kWidth * kHeight);
   assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
-                                         frame16, kWidth, kHeight, true, 1.0f) ==
+                                         frame16, kWidth, kHeight, 16, true, 1.0f) ==
          READER_OK);
 
   const reader::image::Cover cover =
@@ -192,7 +192,7 @@ void check_large_progressive() {
   assert(frame16 != nullptr);
   std::memset(frame16, 15, kWidth * kHeight);
   assert(reader::epub::render_image_file(path.c_str(), reader::epub::kImageJpeg,
-                                         frame16, kWidth, kHeight, true, 1.0f) ==
+                                         frame16, kWidth, kHeight, 16, true, 1.0f) ==
          READER_OK);
 
   const reader::image::Cover cover =
@@ -237,7 +237,7 @@ int main() {
   // JPEG：320x240，cover 到 480x800 需要按高度放大、左右裁剪。
   std::memset(frame16, 7, kWidth * kHeight);
   assert(reader::epub::render_image_file(jpeg_path.c_str(), reader::epub::kImageJpeg,
-                                         frame16, kWidth, kHeight, true, 1.0f) ==
+                                         frame16, kWidth, kHeight, 16, true, 1.0f) ==
          READER_OK);
   check_frame(frame16);
 
@@ -258,7 +258,7 @@ int main() {
   // BMP：300x400，两轴都装得下 → 1:1 居中，四角留白。
   std::memset(frame16, 0, kWidth * kHeight);
   assert(reader::epub::render_image_file(bmp_path.c_str(), reader::epub::kImageBmp,
-                                         frame16, kWidth, kHeight, true, 1.0f) ==
+                                         frame16, kWidth, kHeight, 16, true, 1.0f) ==
          READER_OK);
   check_frame(frame16);
   assert(frame16[0] == 15);

@@ -235,10 +235,10 @@ reader_err_t render_2bit(const uint8_t* file, size_t file_size, const ImageInfo&
   return READER_OK;
 }
 
-reader_err_t render_24bit_gray16(const uint8_t* file, size_t file_size,
-                                 const ImageInfo& info, uint8_t* frame16,
-                                 int frame_width, int frame_height,
-                                 bool floyd_steinberg, float gamma) {
+reader_err_t render_24bit_gray(const uint8_t* file, size_t file_size,
+                               const ImageInfo& info, uint8_t* frame16,
+                               int frame_width, int frame_height, int levels,
+                               bool floyd_steinberg, float gamma) {
   (void)file_size;
   if (file == nullptr || frame16 == nullptr) return READER_ERR_INVALID_ARG;
   if (info.bpp != 24) return READER_ERR_INVALID_ARG;
@@ -246,8 +246,9 @@ reader_err_t render_24bit_gray16(const uint8_t* file, size_t file_size,
 
   BmpLumaContext ctx{file + info.data_offset, info.row_size, info.height, info.bottom_up};
   const reader::image::LumaRowSource source{&ctx, load_bmp_luma_row};
-  return reader::image::render_gray16(source, info.width, info.height, frame16,
-                                      frame_width, frame_height, floyd_steinberg, gamma);
+  return reader::image::render_gray(source, info.width, info.height, frame16,
+                                    frame_width, frame_height, levels,
+                                    floyd_steinberg, gamma);
 }
 
 }  // namespace reader::bmp

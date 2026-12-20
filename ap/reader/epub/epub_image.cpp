@@ -93,7 +93,7 @@ struct JpegCtx {
   int64_t stage_copy_us = 0;     // staging -> PSRAM 的累计耗时
 
   image::Frame16 frame;
-  image::Dither16 dither;
+  image::Dither dither;
 };
 
 size_t jpeg_in(JDEC* jd, uint8_t* buf, size_t len) {
@@ -167,8 +167,8 @@ bool stage_line(JpegCtx& ctx, const uint8_t* line) {
   if (ctx.next_row >= ctx.dst_h) return true;
   if (ctx.out_stage == nullptr) {
     // staging 分配失败时保持旧的逐行写行为，功能不退化。
-    image::dither16_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
-                        line, ctx.offset_x, ctx.dst_w);
+    image::dither_row(ctx.dither, ctx.frame, ctx.offset_y + ctx.next_row,
+                      line, ctx.offset_x, ctx.dst_w);
     ++ctx.next_row;
     return true;
   }
@@ -177,11 +177,11 @@ bool stage_line(JpegCtx& ctx, const uint8_t* line) {
   uint8_t* dst = ctx.out_stage +
                  static_cast<size_t>(ctx.out_stage_rows) *
                      static_cast<size_t>(ctx.frame.width);
-  // dither16_row_to 只写 [offset_x, offset_x + dst_w)，左右留白先填白。
+  // dither_row_to 只写 [offset_x, offset_x + dst_w)，左右留白先填白。
   std::memset(dst, 15, static_cast<size_t>(ctx.frame.width));
-  image::dither16_row_to(ctx.dither, dst, ctx.frame.width, ctx.frame.height,
-                         ctx.offset_y + ctx.next_row, line, ctx.offset_x,
-                         ctx.dst_w);
+  image::dither_row_to(ctx.dither, dst, ctx.frame.width, ctx.frame.height,
+                       ctx.offset_y + ctx.next_row, line, ctx.offset_x,
+                       ctx.dst_w);
   ++ctx.out_stage_rows;
   ++ctx.next_row;
   if (ctx.out_stage_rows == kStageRows) return flush_stage(ctx);
@@ -314,8 +314,8 @@ void release_jpeg(JpegCtx& ctx, void* pool, bool pool_owned) {
 }
 
 reader_err_t render_jpeg_local(const char* path, uint8_t* frame16,
-                               int page_width, int page_height, bool floyd,
-                               float gamma, bool use_dtcm) {
+                               int page_width, int page_height, int levels,
+                               bool floyd, float gamma, bool use_dtcm) {
   (void)use_dtcm;  // 宿主测试的日志宏是空实现
 #if READER_JPEG_DTCM
   const int core = reader_current_core();
@@ -527,7 +527,7 @@ reader_err_t render_jpeg_local(const char* path, uint8_t* frame16,
   ctx.frame.width = page_width;
   ctx.frame.height = page_height;
   image::frame16_clear(ctx.frame);
-  image::dither16_init(ctx.dither, page_width, floyd, gamma, gamma_rows);
+  image::dither_init(ctx.dither, page_width, levels, floyd, gamma, gamma_rows);
   std::memset(ctx.acc, 0, sizeof(uint32_t) * static_cast<size_t>(cover.dst_w));
 
   const int64_t decode_start_us = pal_now_us();
@@ -565,6 +565,7 @@ struct DecodeJob {
   uint8_t* frame16 = nullptr;
   int page_w = 0;
   int page_h = 0;
+  int levels = 16;
   bool floyd = false;
   float gamma = 1.0f;
   reader_err_t result = READER_FAIL;
@@ -581,7 +582,8 @@ void jpeg_worker(void*) {
     if (!reader_sem_take(s_job_ready, PAL_WAIT_FOREVER)) continue;
     const DecodeJob job = s_job;  // 调用方持 mutex 并阻塞等待，拷贝安全
     s_job.result = render_jpeg_local(job.path, job.frame16, job.page_w,
-                                     job.page_h, job.floyd, job.gamma, true);
+                                     job.page_h, job.levels, job.floyd,
+                                     job.gamma, true);
     reader_sem_give(s_job_done);
   }
 }
@@ -622,17 +624,19 @@ reader_err_t start_jpeg_worker() {
 #endif
 
 reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
-                         int page_height, bool floyd, float gamma) {
+                         int page_height, int levels, bool floyd,
+                         float gamma) {
 #if READER_JPEG_DTCM
   if (s_worker_ready) {
     if (!reader_mutex_lock(s_job_mutex)) {
-      return render_jpeg_local(path, frame16, page_width, page_height, floyd,
-                               gamma, false);
+      return render_jpeg_local(path, frame16, page_width, page_height, levels,
+                               floyd, gamma, false);
     }
     s_job.path = path;
     s_job.frame16 = frame16;
     s_job.page_w = page_width;
     s_job.page_h = page_height;
+    s_job.levels = levels;
     s_job.floyd = floyd;
     s_job.gamma = gamma;
     s_job.result = READER_FAIL;
@@ -645,12 +649,12 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
     return result;
   }
 #endif
-  return render_jpeg_local(path, frame16, page_width, page_height, floyd, gamma,
-                           false);
+  return render_jpeg_local(path, frame16, page_width, page_height, levels,
+                           floyd, gamma, false);
 }
 
 reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
-                        int page_height, bool floyd, float gamma) {
+                        int page_height, int levels, bool floyd, float gamma) {
   pal_file_t* file = pal_file_open_read(path);
   if (file == nullptr) return READER_ERR_NOT_FOUND;
   const int64_t size64 = pal_file_size(file);
@@ -677,8 +681,9 @@ reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
     PAL_LOGI(TAG, "BMP soft=bmp %dx%d %dbpp -> page %dx%d %s", info.width,
              info.height, info.bpp, page_width, page_height, path);
     if (info.bpp == 24) {
-      err = reader::bmp::render_24bit_gray16(data, size, info, frame16,
-                                             page_width, page_height, floyd, gamma);
+      err = reader::bmp::render_24bit_gray(data, size, info, frame16,
+                                           page_width, page_height, levels,
+                                           floyd, gamma);
     } else if (info.bpp == 2) {
       const size_t frame2_size =
           static_cast<size_t>(page_width) * page_height / 4;
@@ -733,23 +738,26 @@ reader_err_t image_worker_init() {
 }
 
 reader_err_t render_image_file(const char* path, uint8_t kind, uint8_t* frame16,
-                               int page_width, int page_height, bool floyd,
-                               float gamma) {
-  if (path == nullptr || frame16 == nullptr || page_width <= 0 || page_height <= 0) {
+                               int page_width, int page_height, int levels,
+                               bool floyd, float gamma) {
+  if (path == nullptr || frame16 == nullptr || page_width <= 0 ||
+      page_height <= 0 || (levels != 4 && levels != 16)) {
     return READER_ERR_INVALID_ARG;
   }
   if (kind == kImageJpeg) {
     const reader_err_t result =
-        render_jpeg(path, frame16, page_width, page_height, floyd, gamma);
+        render_jpeg(path, frame16, page_width, page_height, levels, floyd,
+                    gamma);
     if (result != READER_ERR_NOT_SUPPORTED) return result;
     // tjpgd 只支持 baseline（SOF0/SOF1）。progressive（SOF2）等格式
-    // 交给 stb_image 兜底；它解码成灰度后再走同一条 render_gray16。
+    // 交给 stb_image 兜底；它解码成灰度后再走同一条 render_gray。
     PAL_LOGW(TAG, "tjpgd unsupported, trying progressive decoder: %s", path);
     return render_progressive_jpeg(path, frame16, page_width, page_height,
-                                   floyd, gamma);
+                                   levels, floyd, gamma);
   }
   if (kind == kImageBmp) {
-    return render_bmp(path, frame16, page_width, page_height, floyd, gamma);
+    return render_bmp(path, frame16, page_width, page_height, levels, floyd,
+                      gamma);
   }
   return READER_ERR_NOT_SUPPORTED;
 }

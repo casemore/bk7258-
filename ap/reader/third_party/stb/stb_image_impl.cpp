@@ -2,7 +2,7 @@
 //
 // tjpgd 和 BK7258 硬件 JPEGDEC 都只支持 baseline（SOF0/SOF1）。手机、
 // 社交软件导出的 progressive JPEG（SOF2）会在这里解码成 1 通道灰度，
-// 再由 image_dither 的 render_gray16 缩放/抖动到 frame16。
+// 再由 image_dither 的 render_gray 缩放/抖动到 frame16。
 //
 // 只编 JPEG、不用 stdio；所有大块内存走 PSRAM。AP FLASH 增量约 10 KB。
 //
