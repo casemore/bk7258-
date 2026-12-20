@@ -64,6 +64,7 @@ typedef struct {
     bool on_panel;      /* 屏上已有本模块刷出的内容 */
     bool history;       /* 已有上一屏记录（ink 有效） */
     bool charge_valid;  /* charge[] 有效（首帧之后才有效） */
+    bool charge_tracking; /* 是否启用 charge[]/median/hot 电荷追踪 */
     bool failed;        /* stage() 收到乱序/越界数据 */
 } textaa_t;
 
@@ -80,6 +81,11 @@ static inline uint8_t *textaa_hot(textaa_t *t) { return t->storage + (size_t)t->
 /* 分配/释放。storage 由调用方提供（PSRAM），本模块不碰分配器。 */
 void textaa_init(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t height);
 void textaa_invalidate(textaa_t *t);
+
+/* 开关逐像素电荷追踪（charge[]/median/hot）。
+ * 关闭后 compose() 仍按 history/ink 做“保持”差分，但不再使用 hot 强制放电；
+ * finish() 只更新 ink/base/history，不累计电荷。 */
+void textaa_set_charge_tracking(textaa_t *t, bool enabled);
 
 /* 开始一次整页合成：bw 是本帧的 B/W 基线（1=白），拷进 base。 */
 void textaa_begin(textaa_t *t, const uint8_t *bw);

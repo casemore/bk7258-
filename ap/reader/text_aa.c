@@ -17,6 +17,21 @@ void textaa_init(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t h
     t->wb = width_bytes;
     t->h = height;
     t->size = (uint32_t)width_bytes * height;
+    t->charge_tracking = true;
+}
+
+void textaa_set_charge_tracking(textaa_t *t, bool enabled)
+{
+    if (t == NULL) return;
+    t->charge_tracking = enabled;
+    if (!enabled) {
+        t->charge_valid = false;
+        t->median = 0;
+        if (t->storage != NULL && t->size > 0) {
+            memset(textaa_charge(t), 0, (size_t)t->size * 8);
+            memset(textaa_hot(t), 0, t->size);
+        }
+    }
 }
 
 void textaa_invalidate(textaa_t *t)
@@ -83,7 +98,7 @@ bool textaa_compose(textaa_t *t)
         /* 上一屏已经是白、这次还是白 -> 可以保持不动。 */
         uint8_t hold = t->history ? (uint8_t)(white & ~ink[i]) : 0;
         /* 电荷过载的像素不能保持，强制驱动一次把电荷放掉。 */
-        if (t->charge_valid)
+        if (t->charge_tracking && t->charge_valid)
             hold &= (uint8_t)~hot[i];
 
         /* 目标编码 (high, low)：00 黑 / 01 灰 / 10 保持 / 11 白
@@ -125,6 +140,22 @@ void textaa_finish(textaa_t *t, int black_dose, int hold_dose,
     uint8_t *ink = textaa_ink(t);
     int8_t *charge = textaa_charge(t);
     uint8_t *hot = textaa_hot(t);
+
+    if (!t->charge_tracking) {
+        /* 关闭电荷追踪：只更新下一帧“保持”判断需要的 ink/base，不碰 charge/hot。 */
+        for (uint32_t i = 0; i < t->size; ++i) {
+            const uint8_t l = lo[i];
+            const uint8_t h = hi[i];
+            ink[i] = (uint8_t)~h;
+            base[i] = (uint8_t)(h | l);
+        }
+        t->active = false;
+        t->history = true;
+        t->charge_valid = false;
+        t->on_panel = true;
+        return;
+    }
+
     /* doses 按 LUT 行索引 code = (low<<1)|high 排列：
      *   code 0 = 行 0 = 黑
      *   code 1 = 行 1 = 保持

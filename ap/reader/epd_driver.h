@@ -73,10 +73,9 @@ void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
  * 带电可以让下一次刷新跳过 82ms 的 0x22=0xC0 升压。UI 交互是连续的（翻菜单、
  * 改设置、翻页），这个开销每次都要付，所以一律保持上电。
  *
- * 唯一的自动下电点是图片通路：epd_display_image_gray4 / epd_display_gray16
- * 内部的 prepare_custom_gray() 会先下电再做硬件复位（灰度矩阵需要冷启动，
- * 热复位拉不回 OTP 校准值），图片波形本身用的 0xC7 也带 ANALOG_OFF|CLOCK_OFF。
- * 也就是说"打开图片之后才自动下电"。
+ * 图片通路（4 级单次激活 / 16 级多包）刷新完同样保持上电（0x22=0xCC 不带
+ * 关断位）；只有进入图片通路时 prepare_custom_gray() 会先下电再做硬件复位
+ * 冷启动（热复位拉不回 OTP 校准值）；单色 0xC7/0xFF 刷新自带关断位。
  *
  * 本函数保留给调试和未来休眠使用；面板没带电时是空操作。 */
 int epd_power_down(void);

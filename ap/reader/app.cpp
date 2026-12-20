@@ -1197,9 +1197,9 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
     }
   }
 
-  /* 面板电源由驱动自己管，这里不再按界面切换策略：TextAA 刷完保持上电，
-   * 只有图片通路（epd_display_image_gray4 / epd_display_gray16）会先下电
-   * 再复位。见 epd_driver.h 的 epd_power_down() 注释。 */
+  /* 面板电源由驱动自己管，这里不再按界面切换策略：TextAA 和图片刷新完都
+   * 保持上电；进入图片通路时 prepare_custom_gray() 会先下电再冷复位。
+   * 见 epd_driver.h 的 epd_power_down() 注释。 */
   apply_pending_actions(ui);
   render_current(ui);
 }

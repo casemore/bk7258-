@@ -459,6 +459,32 @@ int main() {
     check(mask[4] == 0x00, "dual inverted: x=4 no gray");
   }
 
+  // ── 11. 关闭电荷追踪：保持差分仍工作，但 charge/hot 不累计 ─────────
+  {
+    std::vector<uint8_t> s(static_cast<size_t>(kSize) * TEXTAA_PLANES);
+    textaa_t a;
+    textaa_init(&a, s.data(), kWb, kH);
+    textaa_set_charge_tracking(&a, false);
+    check(!a.charge_tracking, "charge tracking can be disabled");
+
+    std::vector<uint8_t> bw(kSize, 0xff);
+    std::vector<uint8_t> none(kSize, 0x00);
+    textaa_begin(&a, bw.data());
+    textaa_stage(&a, 0, none.data(), 0, kH);
+    textaa_stage(&a, 1, none.data(), 0, kH);
+    check(textaa_compose(&a), "disabled charge: compose succeeds");
+    textaa_finish(&a, 17, -2, -2, -24);
+    check(!a.charge_valid && a.history && a.on_panel,
+          "disabled charge: finish keeps history but no charge_valid");
+
+    bool zero = true;
+    for (uint32_t i = 0; i < kSize * 8; ++i)
+      if (textaa_charge(&a)[i] != 0) zero = false;
+    for (uint32_t i = 0; i < kSize; ++i)
+      if (textaa_hot(&a)[i] != 0) zero = false;
+    check(zero, "disabled charge: charge/hot stay zero");
+  }
+
   printf("\n%s (%d failure%s)\n", failures == 0 ? "all text_aa tests passed" : "TEXT_AA TESTS FAILED",
          failures, failures == 1 ? "" : "s");
   return failures != 0;
