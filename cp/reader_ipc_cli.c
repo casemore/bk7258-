@@ -51,7 +51,6 @@ static unsigned s_slot;
 
 static const char *const s_actions[] = {
     "up", "down", "ok", "back", "double", "state", "dir",
-    "aa_on", "aa_off",
 };
 
 /* 单字符命令 -> IPC 动作名。只在 CP 侧做映射，发给 AP 的仍然是原来的
@@ -73,7 +72,6 @@ static void reader_cli_help(void)
 {
     BK_LOGI(TAG, "n=next p=prev o=ok b=back d=double s=state r=rescan\r\n");
     BK_LOGI(TAG, "(long form: reader up|down|ok|back|double|state|dir)\r\n");
-    BK_LOGI(TAG, "reader aa_on|aa_off  (灰度抗锯齿 = TextAA：阅读页 + UI 文字)\r\n");
 }
 
 static bool reader_cli_is_action(const char *cmd)

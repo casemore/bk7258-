@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 
+#include "display_settings.h"
 #include "ui_gfx.h"
 #include "ui_renderer.h"
 
@@ -233,6 +234,36 @@ void test_geometry_mismatch_rejected() {
 
 }  // namespace
 
+void test_image_fit_settings() {
+  using reader::display::image_fit;
+  using reader::display::epub_image_fit;
+  using reader::image::ImageFit;
+
+  assert(reader::display::init() == READER_OK);
+  assert(image_fit() == ImageFit::Fill);
+  assert(epub_image_fit() == ImageFit::Fill);
+
+  // 一般图片与小说插图是两个独立开关。
+  assert(reader::display::toggle_image_fit() == READER_OK);
+  assert(image_fit() == ImageFit::Contain);
+  assert(epub_image_fit() == ImageFit::Fill);
+
+  assert(reader::display::toggle_epub_image_fit() == READER_OK);
+  assert(image_fit() == ImageFit::Contain);
+  assert(epub_image_fit() == ImageFit::Contain);
+
+  // 关掉一般图片的缩放，不影响小说插图。
+  assert(reader::display::toggle_image_fit() == READER_OK);
+  assert(image_fit() == ImageFit::Fill);
+  assert(epub_image_fit() == ImageFit::Contain);
+
+  // 重新 init 从 KV 读回：持久化且仍然互相独立。
+  assert(reader::display::init() == READER_OK);
+  assert(image_fit() == ImageFit::Fill);
+  assert(epub_image_fit() == ImageFit::Contain);
+  std::printf("  image fit settings persist independently ok\n");
+}
+
 int main() {
   test_init();
   test_hline_geometry();
@@ -245,6 +276,7 @@ int main() {
   test_xbmp();
   test_dither();
   test_geometry_mismatch_rejected();
+  test_image_fit_settings();
   std::printf("u8g2 gfx adapter: all checks passed\n");
   return 0;
 }

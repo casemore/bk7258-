@@ -116,7 +116,8 @@ bool scale_gray_to_fill(const uint8_t* gray, int width, int height,
 
 reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
                                      int page_width, int page_height, int levels,
-                                     bool floyd, float gamma) {
+                                     bool floyd, float gamma,
+                                     image::ImageFit fit) {
   if (path == nullptr || frame16 == nullptr || page_width <= 0 ||
       page_height <= 0) {
     return READER_ERR_INVALID_ARG;
@@ -192,8 +193,8 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
     return READER_ERR_NO_MEM;
   }
 
-  const image::Cover cover =
-      image::compute_fill(width, height, page_width, page_height);
+  const image::Cover cover = image::compute_fit(fit, width, height,
+                                                page_width, page_height);
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 ||
       cover.src_h <= 0) {
     stbi_image_free(gray);
@@ -230,9 +231,10 @@ reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
   }
 
   PAL_LOGI(TAG,
-           "JPEG soft=stb %dx%d progressive -> fill %dx%d @(%d,%d), page "
+           "JPEG soft=stb %dx%d progressive -> %s %dx%d @(%d,%d), page "
            "%dx%d %s",
-           width, height, display_w, display_h, cover.offset_x, cover.offset_y,
+           width, height, fit == image::ImageFit::Contain ? "contain" : "fill",
+           display_w, display_h, cover.offset_x, cover.offset_y,
            page_width, page_height, path);
 
   GraySource source;

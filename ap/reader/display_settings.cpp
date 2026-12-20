@@ -12,11 +12,13 @@ namespace reader::display {
 namespace {
 constexpr char TAG[] = "display";
 constexpr char kNamespace[] = "display";
-constexpr char kGrayAaKey[] = "gray_aa";
 constexpr char kInvertedKey[] = "inverted";
 constexpr char kProgressBarKey[] = "progress_bar";
 constexpr char kSeparatorKey[] = "separator";
 constexpr char kImageGray16Key[] = "image_gray16";
+constexpr char kEpubImageGray16Key[] = "epub_image_gray16";
+constexpr char kImageFitKey[] = "image_fit";
+constexpr char kEpubImageFitKey[] = "epub_image_fit";
 constexpr char kImageFloydKey[] = "image_floyd";
 constexpr char kImageGammaKey[] = "image_gamma";
 
@@ -25,11 +27,13 @@ constexpr uint8_t kGammaMinTenths = 10;   // 1.0
 constexpr uint8_t kGammaMaxTenths = 30;   // 3.0
 constexpr uint8_t kGammaStepTenths = 2;   // 0.2
 
-bool reader_gray_antialias_ = false;
 bool inverted_ = false;
 bool show_progress_bar_ = true;
 bool show_separator_ = false;
 bool image_gray16_ = false;
+bool epub_image_gray16_ = false;
+bool image_contain_ = false;
+bool epub_image_contain_ = false;
 bool image_floyd_dither_ = false;
 float image_gamma_ = 1.0f;
 
@@ -70,11 +74,13 @@ reader_err_t save_u8_raw(const char* key, uint8_t value) {
 }  // namespace
 
 reader_err_t init() {
-  reader_gray_antialias_ = false;
   inverted_ = false;
   show_progress_bar_ = true;
   show_separator_ = false;
   image_gray16_ = false;
+  epub_image_gray16_ = false;
+  image_contain_ = false;
+  epub_image_contain_ = false;
   image_floyd_dither_ = false;
   image_gamma_ = 1.0f;
 
@@ -87,12 +93,7 @@ reader_err_t init() {
   bool seed_dirty = false;
   bool found = false;
 
-  reader_err_t result = load_u8(kGrayAaKey, &reader_gray_antialias_, &found);
-  if (result != READER_OK) return result;
-  if (!found) result = seed_default(kGrayAaKey, 0, &seed_dirty);
-  if (result != READER_OK) return result;
-
-  result = load_u8(kInvertedKey, &inverted_, &found);
+  reader_err_t result = load_u8(kInvertedKey, &inverted_, &found);
   if (result != READER_OK) return result;
   if (!found) result = seed_default(kInvertedKey, 0, &seed_dirty);
   if (result != READER_OK) return result;
@@ -110,6 +111,26 @@ reader_err_t init() {
   result = load_u8(kImageGray16Key, &image_gray16_, &found);
   if (result != READER_OK) return result;
   if (!found) result = seed_default(kImageGray16Key, 0, &seed_dirty);
+  if (result != READER_OK) return result;
+
+  result = load_u8(kEpubImageGray16Key, &epub_image_gray16_, &found);
+  if (result != READER_OK) return result;
+  if (!found) {
+    /* 旧版本只有 image_gray16 一个开关；首次升级时沿用旧值，之后可独立调整。 */
+    epub_image_gray16_ = image_gray16_;
+    result = seed_default(kEpubImageGray16Key,
+                          epub_image_gray16_ ? 1 : 0, &seed_dirty);
+  }
+  if (result != READER_OK) return result;
+
+  result = load_u8(kImageFitKey, &image_contain_, &found);
+  if (result != READER_OK) return result;
+  if (!found) result = seed_default(kImageFitKey, 0, &seed_dirty);
+  if (result != READER_OK) return result;
+
+  result = load_u8(kEpubImageFitKey, &epub_image_contain_, &found);
+  if (result != READER_OK) return result;
+  if (!found) result = seed_default(kEpubImageFitKey, 0, &seed_dirty);
   if (result != READER_OK) return result;
 
   result = load_u8(kImageFloydKey, &image_floyd_dither_, &found);
@@ -141,9 +162,10 @@ reader_err_t init() {
     }
   }
 
-  PAL_LOGI(TAG, "loaded gray_aa=%d inverted=%d progress_bar=%d separator=%d image16=%d floyd=%d gamma=%.1f",
-           reader_gray_antialias_, inverted_, show_progress_bar_,
-           show_separator_, image_gray16_, image_floyd_dither_, image_gamma_);
+  PAL_LOGI(TAG, "loaded inverted=%d progress_bar=%d separator=%d image16=%d epub16=%d image_contain=%d epub_contain=%d floyd=%d gamma=%.1f",
+           inverted_, show_progress_bar_, show_separator_, image_gray16_,
+           epub_image_gray16_, image_contain_, epub_image_contain_,
+           image_floyd_dither_, image_gamma_);
   return READER_OK;
 }
 
@@ -153,6 +175,39 @@ reader_err_t toggle_image_gray16() {
   const bool next = !image_gray16_;
   const reader_err_t result = save_u8(kImageGray16Key, next);
   if (result == READER_OK) image_gray16_ = next;
+  return result;
+}
+
+bool epub_image_gray16() { return epub_image_gray16_; }
+
+reader_err_t toggle_epub_image_gray16() {
+  const bool next = !epub_image_gray16_;
+  const reader_err_t result = save_u8(kEpubImageGray16Key, next);
+  if (result == READER_OK) epub_image_gray16_ = next;
+  return result;
+}
+
+reader::image::ImageFit image_fit() {
+  return image_contain_ ? reader::image::ImageFit::Contain
+                        : reader::image::ImageFit::Fill;
+}
+
+reader_err_t toggle_image_fit() {
+  const bool next = !image_contain_;
+  const reader_err_t result = save_u8(kImageFitKey, next);
+  if (result == READER_OK) image_contain_ = next;
+  return result;
+}
+
+reader::image::ImageFit epub_image_fit() {
+  return epub_image_contain_ ? reader::image::ImageFit::Contain
+                             : reader::image::ImageFit::Fill;
+}
+
+reader_err_t toggle_epub_image_fit() {
+  const bool next = !epub_image_contain_;
+  const reader_err_t result = save_u8(kEpubImageFitKey, next);
+  if (result == READER_OK) epub_image_contain_ = next;
   return result;
 }
 
@@ -178,28 +233,6 @@ reader_err_t cycle_image_gamma() {
     PAL_LOGI(TAG, "saved image gamma=%.1f", image_gamma_);
   }
   return result;
-}
-
-bool reader_gray_antialias() { return reader_gray_antialias_; }
-
-reader_err_t set_reader_gray_antialias(bool enabled) {
-  /* reader_app_start() calls apply_aa_setting() with the value it just read
-   * from flash, so this setter runs at every boot with an unchanged value.
-   * Writing it again costs a full EasyFlash commit (~180 ms here) and burns a
-   * flash erase cycle for nothing. The RAM value always mirrors flash, so an
-   * equal request means there is nothing to persist. */
-  if (reader_gray_antialias_ == enabled) return READER_OK;
-
-  const reader_err_t result = save_u8(kGrayAaKey, enabled);
-  if (result == READER_OK) {
-    reader_gray_antialias_ = enabled;
-    PAL_LOGI(TAG, "saved gray_aa=%d", reader_gray_antialias_);
-  }
-  return result;
-}
-
-reader_err_t toggle_reader_gray_antialias() {
-  return set_reader_gray_antialias(!reader_gray_antialias_);
 }
 
 bool inverted() { return inverted_; }

@@ -149,6 +149,7 @@ namespace {
 
 int main() {
   add_entry("sub", true);
+  add_entry("reader", true);  // 系统保留目录，不应出现在文件浏览里
   add_entry("a.txt", false);
   add_entry("b.epub", false);
   add_entry("c.bmp", false);

@@ -659,77 +659,6 @@ reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view
 
 // ── Reader page ───────────────────────────────────────────────────
 
-reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_view text, int page, int pages,
-                                bool epub_markers) {
-  (void)path;
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& body_font = font::body_font();
-  clear(frame, true);
-  const auto bar = ui_metrics::reader_status_bar(body_font, frame.height);
-
-  layout::Config config;
-  config.width = frame.width - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT;
-  config.height = display::text_layout_height();
-  config.line_height = body_font.line_height;
-  config.tab_columns = 4;
-  config.source_offset = 0;
-  config.beginning_of_file = page == 0;
-  // Must match the paginator that produced the page index. See the header.
-  config.markers = epub_markers;
-  const layout::Page laid_out = layout::layout_page(text, body_font, config);
-  int baseline = LAYOUT_MARGIN_TOP + std::max<int>(body_font.ascender, 1);
-  for (const auto& line : laid_out.lines) {
-    for (const auto& glyph : line.glyphs) {
-      draw_glyph(frame, LAYOUT_MARGIN_LEFT + glyph.x, baseline, body_font, glyph.codepoint, false);
-    }
-    baseline += body_font.line_height;
-  }
-  // Reader navigation is touch-only; no button labels on the page.
-
-  // ── Status bar (configurable): separator, page number, progress ─
-  if (display::show_progress_bar()) {
-    // Optional separator line above the page number.
-    if (display::show_separator()) {
-      const int separator_y = bar.separator_y;
-      for (int x = 0; x < frame.width; ++x) pixel(frame, x, separator_y, true);
-    }
-
-    const int display_page = page + 1;  // 1-based
-    char page_buf[32];
-    snprintf(page_buf, sizeof(page_buf), "%d / %d", display_page, pages);
-    const int page_baseline = bar.page_baseline;
-    const int page_text_width = utf8_width(body_font, page_buf);
-    draw_utf8(frame, std::max((frame.width - page_text_width) / 2, 0), page_baseline,
-              body_font, page_buf);
-
-    // Two rows of 8×8 dots showing the same progress (both rows are
-    // identical). Together they form a visually prominent indicator.
-    constexpr int kDotSize = 8;
-    constexpr int kDotGap = 4;
-    constexpr int kDotRows = 2;
-    // Fill the width: 40 dots × 12 px = 476 px, 2 px margin each side.
-    const int kDotsPerRow = (frame.width + kDotGap) / (kDotSize + kDotGap);
-    const int filled_count = pages > 0 ? (kDotsPerRow * display_page) / pages : 0;
-    const int row_width = kDotsPerRow * (kDotSize + kDotGap) - kDotGap;
-    const int start_x = (frame.width - row_width) / 2;
-    const int first_row_y = bar.dots_top;
-    for (int row = 0; row < kDotRows; ++row) {
-      const int row_y = first_row_y + row * (kDotSize + kDotGap);
-      for (int col = 0; col < kDotsPerRow; ++col) {
-        const bool filled = col < filled_count;
-        const int dx = start_x + col * (kDotSize + kDotGap);
-        for (int py = 0; py < kDotSize; ++py) {
-          for (int px = 0; px < kDotSize; ++px) {
-            pixel(frame, dx + px, row_y + py, filled);
-          }
-        }
-      }
-    }
-  }
-
-  return READER_OK;
-}
-
 reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
                                     std::string_view text, int page, int pages,
                                     bool epub_markers) {
@@ -958,14 +887,17 @@ reader_err_t render_jump_menu(Frame frame, const std::vector<std::string_view>& 
 
 // ── Settings menu ─────────────────────────────────────────────────
 
-// 设置页：分组标题 + 带圆角卡片的选项行。
+// 设置页：先画分类列表（阅读/图片/显示），进入分类后再显示该类的选项行。
 //
-// 行几何必须与 touch::settings_row_at_y() 完全一致：后者用同样的
-// content_top / row_step / section_step 算法把触摸 y 换算成行号
-// （见 hit_test.cpp），两边一改就容易对不上，所以这里镜像同一套计算。
-reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face current_face, uint8_t current_size,
+// 行几何必须与 touch::settings_row_at_y(y, category) 完全一致：两边都用
+// ui_metrics::settings_layout() 的同一套 content_top / row_step。
+reader_err_t render_settings_menu(Frame frame, int category, int selected_item,
+                               font::Face current_face, uint8_t current_size,
                                bool inverted, bool show_progress_bar, bool show_separator,
-                               bool reader_gray_antialias, bool image_gray16,
+                               bool image_gray16,
+                               bool epub_image_gray16,
+                               image::ImageFit image_fit,
+                               image::ImageFit epub_image_fit,
                                bool image_floyd_dither, float image_gamma) {
   if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
   const auto& font = font::body_font();
@@ -976,18 +908,25 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
 
   constexpr int kSideMargin = 24;
   const auto layout = ui_metrics::settings_layout(font, frame.width, frame.height);
-  // Title with underline rule.
-  const int title_baseline = layout.title_baseline;
+  const bool root = category < 0 || category >= settings_category_count();
+  std::string_view title = "设置";
+  if (!root) {
+    switch (static_cast<SettingsCategory>(category)) {
+      case SettingsCategory::Reading: title = "阅读设置"; break;
+      case SettingsCategory::Image: title = "图片设置"; break;
+      case SettingsCategory::Display: title = "显示设置"; break;
+      default: title = "设置"; break;
+    }
+  }
   draw_back_label(frame, font);
-  draw_utf8(frame, kSideMargin, title_baseline, font, "阅读设置");
-  const int rule_y = layout.rule_y;
+  draw_utf8(frame, kSideMargin, layout.title_baseline, font, title);
 
   const bool gfx_ok = gfx_init();
   if (gfx_ok) {
     gfx_clear();
-    gfx_hline(kSideMargin, rule_y, frame.width - 2 * kSideMargin);
+    gfx_hline(kSideMargin, layout.rule_y, frame.width - 2 * kSideMargin);
   } else {
-    for (int x = kSideMargin; x < frame.width - kSideMargin; ++x) pixel(frame, x, rule_y, true);
+    for (int x = kSideMargin; x < frame.width - kSideMargin; ++x) pixel(frame, x, layout.rule_y, true);
   }
 
   int y = layout.content_top;
@@ -995,13 +934,6 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
   const int card_w = frame.width - 2 * kSideMargin;
   const int card_h = layout.card_h;
   const int radius = std::max(6, layout.row_step / 8);
-
-  // Group heading in the full body font; advances y past the heading.
-  auto section = [&](std::string_view label) {
-    const int base = y + static_cast<int>(font.ascender);
-    draw_utf8(frame, kSideMargin, base, font, label);
-    y += layout.section_step;
-  };
 
   // One settings row inside a rounded card, with an inline right-aligned value.
   // 标签与值共用一行，共用 draw_label_value_row() 的截断规则：值超长（SD 字体
@@ -1015,25 +947,45 @@ reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face cur
                          card_x + card_w - kTextPad, label, value);
     y += layout.row_step;
   };
+  const auto fit_label = [](image::ImageFit fit) {
+    return fit == image::ImageFit::Contain ? "缩放" : "填充";
+  };
 
-  section("阅读");
-  row(0, "阅读字体", font::current_font_name());
-  row(1, "灰度抗锯齿", reader_gray_antialias ? "开启" : "关闭");
-
-  section("图片");
-  row(2, "图片灰度", image_gray16 ? "16级" : "4级");
-  row(3, "图片抖动", image_floyd_dither ? "弗洛伊德" : "阿特金森");
-  char gamma_text[8];
-  std::snprintf(gamma_text, sizeof(gamma_text), "%.1f", static_cast<double>(image_gamma));
-  row(4, "伽马校正", gamma_text);
-
-  section("显示");
-  row(5, "黑白反色", inverted ? "开启" : "关闭");
-  row(6, "进度条", show_progress_bar ? "开启" : "关闭");
-  row(7, "分割线", show_separator ? "开启" : "关闭");
+  if (root) {
+    row(0, "阅读", "1 项");
+    row(1, "图片", "6 项");
+    row(2, "显示", "3 项");
+  } else {
+    switch (static_cast<SettingsCategory>(category)) {
+      case SettingsCategory::Reading:
+        row(0, "阅读字体", font::current_font_name());
+        break;
+      case SettingsCategory::Image:
+        row(0, "浏览图片灰度", image_gray16 ? "16级" : "4级");
+        row(1, "小说插图灰度", epub_image_gray16 ? "16级" : "4级");
+        row(2, "浏览图片显示", fit_label(image_fit));
+        row(3, "小说插图显示", fit_label(epub_image_fit));
+        row(4, "图片抖动", image_floyd_dither ? "弗洛伊德" : "阿特金森");
+        {
+          char gamma_text[8];
+          std::snprintf(gamma_text, sizeof(gamma_text), "%.1f",
+                        static_cast<double>(image_gamma));
+          row(5, "伽马校正", gamma_text);
+        }
+        break;
+      case SettingsCategory::Display:
+        row(0, "黑白反色", inverted ? "开启" : "关闭");
+        row(1, "进度条", show_progress_bar ? "开启" : "关闭");
+        row(2, "分割线", show_separator ? "开启" : "关闭");
+        break;
+      default:
+        break;
+    }
+  }
 
   if (gfx_ok) gfx_flush_to(frame);
-  const std::string hint_text = fit_utf8(font, "点击选项切换", layout.hint_max_width);
+  const std::string hint_text = fit_utf8(
+      font, root ? "点击分类进入" : "点击选项切换", layout.hint_max_width);
   const int hint_w = utf8_width(font, hint_text);
   const int hint_x = layout.hint_left + std::max((layout.hint_max_width - hint_w) / 2, 0);
   draw_utf8(frame, hint_x, layout.hint_baseline, font, hint_text);

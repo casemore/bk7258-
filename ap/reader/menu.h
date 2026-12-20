@@ -16,6 +16,30 @@ enum class State : uint8_t { MainMenu, FileBrowser, Reader, JumpMenu, ImageViewe
 // 触摸"点第 N 行"直接把行号 cast 成 MenuItem。
 enum class MenuItem : uint8_t { TxtReading, WiFiFileTransfer, Settings, About, Count };
 
+// 设置页的两层结构：先选分类（-1），进入后再展开该分类的选项行。
+// 每类条目数必须与 render_settings_menu() 的画法一致。
+enum class SettingsCategory : uint8_t { Reading = 0, Image = 1, Display = 2, Count = 3 };
+
+constexpr int settings_category_count() {
+  return static_cast<int>(SettingsCategory::Count);
+}
+
+constexpr int settings_category_item_count(SettingsCategory category) {
+  switch (category) {
+    case SettingsCategory::Reading: return 1;  // 字体
+    case SettingsCategory::Image: return 6;    // 浏览/插图灰度、显示方式、抖动、伽马
+    case SettingsCategory::Display: return 3;  // 反色、进度条、分割线
+    default: return 0;
+  }
+}
+
+inline int settings_page_row_count(int category) {
+  if (category < 0 || category >= settings_category_count()) {
+    return settings_category_count();
+  }
+  return settings_category_item_count(static_cast<SettingsCategory>(category));
+}
+
 class StateMachine {
  public:
   reader_err_t start();
@@ -41,8 +65,8 @@ class StateMachine {
   int take_jump_target_chapter() { const int value = jump_target_chapter_; jump_target_chapter_ = -1; return value; }
   int settings_selected() const { return settings_selected_; }
   void set_settings_selected(int n) { settings_selected_ = n; }
-  bool settings_changed() const { return settings_changed_; }
-  bool take_settings_changed() { const bool value = settings_changed_; settings_changed_ = false; return value; }
+  /* -1 = 分类列表；0..2 = 已进入的分类（见 SettingsCategory）。 */
+  int settings_category() const { return settings_category_; }
 
  private:
   void enter(State state);
@@ -66,7 +90,7 @@ class StateMachine {
   /* 跳转菜单确认后待执行的章节下标；-1 表示没有待处理的跳转。 */
   int jump_target_chapter_ = -1;
   int settings_selected_ = 0;
-  bool settings_changed_ = false;
+  int settings_category_ = -1;
 };
 
 }  // namespace reader::ui

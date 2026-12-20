@@ -13,8 +13,8 @@
 //   2. 例程 Read_temp() 用 SDA 回读屏内温度计；本板 EPD 没有 MISO
 //      （board_pins.h），读回的不是屏温。读到 0 / >=128 时按
 //      EPD_DEFAULT_TEMP_C（25°C）处理，即选 WS_20_80 档。
-//   3. 例程的 demo 图像本身就是控制器 RAM 顺序；本工程的帧缓冲是
-//      逻辑竖屏，所以 epd_display() 入口先做 8x8 转置。
+//   3. 例程的 demo 图像本身就是控制器 RAM 顺序；本工程的逻辑帧由各灰度
+//      入口转换成控制器 RAM 顺序（TextAA / 图片灰度）。
 //   4. Epaper_READBUSY() 先等最多 20ms 让屏把 BUSY 拉高（硬件 SPI 发
 //      命令只要几微秒；例程是软 SPI，所以没有这一步），并加 10s 超时
 //      防止屏没接时卡死。
@@ -42,10 +42,9 @@ extern "C" {
 
 #define EPD_DEFAULT_TEMP_C  (25)
 
-/* 对应例程的三个刷新入口：
- *   FULL    EPD_SetRAMValue_BaseMap      -> 按温度选 LUT + 0x22=0xC7
- *   FAST    EPD_SetRAMValue_BaseMap_Fast -> WS_80_127 + 0x22=0xC7
- *   PARTIAL EPD_Dis_PartAll              -> 0x22=0xFF（OTP 波形，不闪） */
+/* 应用层的刷新意图。1bpp 的 epd_display() 入口已删除，实际波形只有
+ * TextAA（文字/UI）与图片灰度（4/16 级）两类；保留枚举用于应用层区分
+ * “内容未变可跳过”与用户显式要求的清残影整屏重刷。 */
 typedef enum {
     EPD_REFRESH_FULL    = 0,
     EPD_REFRESH_FAST    = 1,
@@ -53,18 +52,11 @@ typedef enum {
 } epd_refresh_mode_t;
 
 /* 应用层入口（app.cpp 使用）。
- *   epd_init()  上电走例程 loop() 开场：整屏初始化 -> 清屏 -> 1s ->
- *               快速初始化 -> 写基线（例程那步是 demo 图，这里换白屏）。
- *   epd_display()  frame 为 480x800 1bpp 逻辑帧（48000 字节），内部转置
- *               后调用对应的例程函数。返回 0 成功，-1 失败。 */
+ *   epd_init()  上电走例程 loop() 开场：整屏初始化（首屏由应用以
+ *               TextAA 刷新一次）。
+ * 1bpp 单色刷新入口 epd_display() 已随单色模式一起删除。 */
 int epd_init(void);
 int epd_is_ready(void);
-int epd_display(const uint8_t *frame, epd_refresh_mode_t mode);
-
-/* 局刷在 0x20 激活后、开始轮询 BUSY 前调用一次。
- * 应用用这段本来就在等屏的时间做下一页预渲染，不增加翻页可见延迟。 */
-typedef void (*epd_partial_busy_hook_t)(void);
-void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook);
 
 /* 显式给面板下电（0x22=0x03 关 ANALOG+CLOCK，约 138ms）。
  *
@@ -88,8 +80,7 @@ int epd_power_down(void);
  *     0=黑 15=白。
  *   - 16 级：最多 3 个灰阶共享一次激活，整图需要多次激活，很慢。
  *
- * 这些调用会把控制器的 1bpp 基线弄乱，之后第一次单色局刷会自动
- * 升级成 FAST 重建基线（驱动内部处理）。返回 0 成功，-1 失败。 */
+ * 返回 0 成功，-1 失败。 */
 int epd_display_image_gray4(const uint8_t *frame16);
 int epd_display_gray16(const uint8_t *frame16);
 

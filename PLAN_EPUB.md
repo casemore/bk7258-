@@ -6,6 +6,11 @@
 > 所以图片页的中间格式是 **8bpp 16 级灰度帧 frame16（384 KB）**，不是 1bpp；② 图片页 0.5 s 级刷新下，解码速度是硬指标。
 >
 > 标注：**【实测】** 本机构建产物 / 真机日志；**【源码】** 静态阅读；**【推断】** 未在板上验证。
+>
+> **状态更新（2026-12-19）**：本文是早期 v2 方案。P0 / P1 已落地并接入固件；
+> 当前资源与测试数以 README 与最新 `build_summary.txt` 为准（AP FLASH
+> 1 026 292 B / 52.20%，AP RAM 200 740 B / 58.34%，宿主单测 34 项全绿）。
+> P2 / P3 / P4 仍未做（见 §9）。
 
 ---
 
@@ -22,9 +27,9 @@
 
 | 项目 | 数值 | 来源 |
 | --- | --- | --- |
-| AP FLASH | 1 114 112 B，已用 891 376（80.0%），**剩 222 736 B** | 【实测】`build_summary.txt` |
-| AP RAM | 344 064 B，已用 151 148（43.9%），**剩 192 916 B** | 【实测】同上 |
-| AP PSRAM heap | 15.6 MB，静态占用 0 | 【实测】`ram_regions.csv` |
+| AP FLASH | 1920 KiB 链接区，已用 1 026 292 B（52.20%），**剩 939 788 B** | 【实测】最新 `build_summary.txt` |
+| AP RAM | 344 064 B，已用 200 740（58.34%），**剩 143 324 B** | 【实测】同上 |
+| AP PSRAM heap | 14.93 MB，静态占用 0 | 【实测】`ram_regions.csv` |
 | PSRAM 属性 | MPU 0x6000_0000–0x63FF_FFE0，`ARM_MPU_ATTR(0x4,0x4)` = **non-cacheable** | 【源码】`mpu_cfg.c:123,143-149` |
 | 帧格式 | 1bpp 48 000 B / 2bpp 96 000 B / 8bpp 384 000 B | 【源码】`epd_driver.h:38-40` |
 | 灰度通路 | `epd_display_gray4`（**1 次激活 + 0x8f 帧率**）、`gray4_partial`、`epd_display_image_gray4`（**5 次激活**）、`gray16`（校准矩阵，多次激活） | 【源码】`epd_driver.c:1013-1600` |
@@ -122,12 +127,12 @@ epd_display_image_gray4(frame16) → 5 次激活（擦白 + 4 桶）
 
 1. `render_frame16()`：16 级输出 + 顺序行输入 + 可选同时产出 4 个灰阶位平面。
 2. `epd_display_image_gray4_planes(planes[4])`：按桶直写，跳过 frame16 的 4 次扫描。
-3. `txt_reader` 的 marker 支持（`\f` 章节 / `0x0e` 图片页）—— 目前没有（`grep 0x0c/0x0e` 无命中）。
-4. ZIP 侧：vendor `tinfl`（SDK 无 miniz，~400 行）+ `ZipArchive` 容器显式 PSRAM 分配器。
+3. ~~`txt_reader` 的 marker 支持（`\f` 章节 / `0x0e` 图片页）~~ —— **已实现**（`epub_marker` / `txt_reader`，有 `test_epub_marker`）。
+4. ~~ZIP 侧：vendor `tinfl` + `ZipArchive` 容器显式 PSRAM 分配器~~ —— **已实现**（`third_party/miniz` + `epub_zip`）。
 
 ---
 
-## 7. 已落地的代码（宿主已验，未接固件）
+## 7. 已落地的代码（宿主已验；现已接入固件）
 
 新增两个纯计算模块，固件与宿主单测共用同一份，**不需要屏、不需要测量**：
 
@@ -137,9 +142,9 @@ epd_display_image_gray4(frame16) → 5 次激活（擦白 + 4 桶）
 | `ap/reader/image_frame16.[ch]` | 16 级 Floyd–Steinberg / Atkinson 抖动 → frame16，同时产出 4 个灰阶桶位平面，并打包成 SSD1677 RAM 顺序 |
 | `tests/test_image_pipeline.cpp` | 36 项断言：几何、box 平均、抖动均值与桶互斥、转置往返 |
 
-`./tests/run_host_tests.sh` → **10 项全绿**（新增 test_image_pipeline）。固件 `make bk7258 PROJECT=reader` 通过，flash 占用不变（模块尚未被调用，`--gc-sections` 丢弃）。
+`./tests/run_host_tests.sh` → **10 项全绿**（当时新增 test_image_pipeline；当前 34 项全绿）。固件 `make bk7258 PROJECT=reader` 通过。
 
-下一步接线只需两处：① 解码后端把条带喂给 `scale_row_yuyv` + `dither16_row`；② 给 `epd_display_image_gray4` 加一个"直接吃 4 个桶平面"的入口，跳过它对 frame16 的 4 次全帧扫描。
+接线已完成（见 §9 P1）：BMP / baseline JPEG 已接入 `image_scale` + `dither16_row` → `frame16` → `epd_display_image_gray4`。仍待办的是给 `epd_display_image_gray4` 加桶平面直写入口（§9 P4）。
 
 ## 8. 时间数据从哪来（不再需要单独测）
 
@@ -151,15 +156,15 @@ epd_display_image_gray4(frame16) → 5 次激活（擦白 + 4 桶）
 
 - **P0 ✅** EPUB 文本链路（zip/xml/html/meta/marker/cache + `.etxt`/`.ridx`）。已实现于 `ap/reader/epub/`，
   宿主测试 9 项全绿（含真 tinfl 解 deflate、两本夹具端到端建缓存、5 个损坏样本的状态码）。
-- **P1 ✅** JPEG → frame16 → `image_gray4`：tjpgd 流式解码（IDCT scale 取“仍覆盖目标”
+- **P1 ✅（已接入固件）** JPEG → frame16 → `image_gray4`：tjpgd 流式解码（IDCT scale 取“仍覆盖目标”
   的最小档位；8 KB 预读 + 14 KB DTCM pool，
   不够回退 SRAM 16 KB；JD_FORMAT=2 直接输出 Y；源像素 crop 外的 Y block
   跳过 dequant/IDCT；JPEG 不整块驻留）→ `image_scale` 行内 box + 垂直平均 →
   `dither16_row` → 16 行 SRAM staging → 32-bit 连续写常驻 384 KB `frame16` →
   `epd_display_image_gray4()`；BMP 1/2/24-bit 也走同一出口。baseline 解码固定
   core0 worker，progressive / BMP 仍逐行写。
-  **实测（宿主）**：AP FLASH 891 376 → **978 436 B（87.82%，余 135 676 B）**，AP RAM 151 148 → 152 596 B；
-  `run_host_tests.sh` 10 → **19 项全绿**。
+  **当时实测（宿主）**：AP FLASH 891 376 → 978 436 B，AP RAM 151 148 → 152 596 B；
+  当前实测以 README 为准：AP FLASH 1 026 292 B（52.20%），AP RAM 200 740 B（58.34%），`run_host_tests.sh` **34 项全绿**。
 - **P2 ⬜** 硬件行模式解码替换 tjpgd（w ≤1200）。
 - **P3 ⬜** 波形优化（0x8f + 重标剂量，或单次激活多剂量）。
 - **P4 ⬜** 桶平面直写：`image_frame16` 已能产 4 个灰阶桶平面，但 `epd_display_image_gray4()` 仍在
@@ -167,8 +172,8 @@ epd_display_image_gray4(frame16) → 5 次激活（擦白 + 4 桶）
 
 ---
 
-## 10. 待你定的
+## 10. 当时待定项的现状
 
-1. 图片页默认 **4 级**（5 次激活）还是 **16 级**（校准矩阵，秒级）？建议 4 级默认、16 级作设置项。
-2. 波形优化（P3）是否纳入范围——改的是 LUT/帧率，风险在灰阶不准/残影，需要反复上屏调。
-3. 是否接受 `.reader_cache` 缓存目录（每本 3 MB 正文 + 插图原始 JPEG）。
+1. 图片页默认 **4 级**（`image_gray16` 默认 false），16 级作为设置项 —— **已定并实现**。
+2. 波形优化（P3）—— **仍未做，保留为待办**（改 LUT/帧率，风险在灰阶不准/残影，需反复上屏调）。
+3. `.reader_cache` 缓存目录 —— **已实现并默认使用**。

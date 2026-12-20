@@ -24,8 +24,9 @@ bool ends_with(const std::string& value, const char* suffix) {
   return value.size() >= tail.size() && value.compare(value.size() - tail.size(), tail.size(), tail) == 0;
 }
 
-bool hidden_or_index(const char* name) {
+bool hidden_or_index(const std::string& path, const char* name) {
   if (name == nullptr || name[0] == '.') return true;
+  if (path == SD_SYSTEM_DIR) return true;
   const std::string value(name);
   return ends_with(value, IDX_EXT) || ends_with(value, IDX_EXT IDX_TEMP_SUFFIX);
 }
@@ -105,12 +106,12 @@ reader_err_t Browser::refresh() {
   unsigned counts[5] = {};  // 按 EntryKind 下标统计
   size_t skipped = 0;
   while (struct dirent* item = bk_vfs_readdir(directory)) {
-    if (hidden_or_index(item->d_name)) continue;
+    const std::string raw_name(item->d_name);
+    const std::string full = path_ + "/" + raw_name;
+    if (hidden_or_index(full, item->d_name)) continue;
     /* FatFs（FF_CODE_PAGE=936）返回 GBK 文件名：path 原样保留给
      * bk_vfs_* 使用，name 只在显示/排序前转成 UTF-8。 */
-    const std::string raw_name(item->d_name);
     const std::string display_name = reader::text::gbk_to_utf8(raw_name);
-    std::string full = path_ + "/" + raw_name;
     struct stat info{};
     const bool stat_ok = bk_vfs_stat(full.c_str(), &info) == 0;
     bool is_dir = false;

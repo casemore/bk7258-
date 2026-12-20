@@ -29,7 +29,6 @@ struct SettingsLayout {
   int rule_y;
   int content_top;
   int row_step;
-  int section_step;
   int card_gap;
   int card_h;
   int row_limit;
@@ -37,9 +36,10 @@ struct SettingsLayout {
   int hint_baseline;
   int hint_max_width;
 };
+// 按设置页最大行数（图片分类 6 项）反算行距；分类列表和子页共用同一套
+// 行几何，触摸命中与渲染不会因为当前页行数不同而错位。
 SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_height);
-int settings_section_top(const SettingsLayout& layout, int section);  // 0..2
-int settings_row_top(const SettingsLayout& layout, int index);        // 0..7
+int settings_row_top(const SettingsLayout& layout, int index);  // 0..5
 
 struct WifiLayout {
   int card_x;

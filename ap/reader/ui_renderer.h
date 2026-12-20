@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "image_scale.h"
 #include "reader_font.h"
 
 namespace reader::ui {
@@ -40,8 +41,7 @@ reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view
 // costs one to three line starts and pushes real text past the bottom of the
 // page -- it is then silently dropped, because the page is only ever asked for
 // the bytes [offsets[N], offsets[N+1]) and nothing re-draws the overflow.
-reader_err_t render_reader_page(Frame frame, std::string_view path, std::string_view text, int page, int pages,
-                                bool epub_markers = false);
+// 阅读页只走 2bpp TextAA 灰阶渲染；1bpp 整页渲染路径已删除。
 reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
                                     std::string_view text, int page, int pages,
                                     bool epub_markers = false);
@@ -58,9 +58,13 @@ void set_ui_gray_target(GrayFrame* target);
 GrayFrame* ui_gray_target();
 reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t sd_total, uint64_t sd_free);
 reader_err_t render_jump_menu(Frame frame, const std::vector<std::string_view>& chapter_titles, int selected_item, int first_visible);
-reader_err_t render_settings_menu(Frame frame, int selected_item, font::Face current_face, uint8_t current_size,
+// category < 0 画分类列表（阅读/图片/显示）；0..2 画进入后的选项页。
+reader_err_t render_settings_menu(Frame frame, int category, int selected_item,
+                               font::Face current_face, uint8_t current_size,
                                bool inverted, bool show_progress_bar, bool show_separator,
-                               bool reader_gray_antialias, bool image_gray16,
+                               bool image_gray16, bool epub_image_gray16,
+                               image::ImageFit image_fit,
+                               image::ImageFit epub_image_fit,
                                bool image_floyd_dither, float image_gamma);
 
 }  // namespace reader::ui

@@ -1,12 +1,27 @@
 #pragma once
 
+#include "image_scale.h"
 #include "pal/pal_err.h"
 
 
 namespace reader::display {
 
+// 文件浏览器里打开的图片（JPEG / 24-bit BMP）的图片灰度。
 bool image_gray16();
 reader_err_t toggle_image_gray16();
+
+// 小说（EPUB）里的插图灰度，与文件浏览器图片独立设置。
+bool epub_image_gray16();
+reader_err_t toggle_epub_image_gray16();
+
+// 文件浏览器里打开的一般图片（JPEG / BMP）的显示方式。
+// 默认 Fill = 当前填充；Contain = 缩放保证整张图完整显示。
+reader::image::ImageFit image_fit();
+reader_err_t toggle_image_fit();
+
+// 小说（EPUB）内插图的显示方式，与文件浏览器图片独立设置。
+reader::image::ImageFit epub_image_fit();
+reader_err_t toggle_epub_image_fit();
 
 // Image error diffusion: false=Atkinson, true=Floyd-Steinberg.
 bool image_floyd_dither();
@@ -21,13 +36,7 @@ reader_err_t cycle_image_gamma();
 // black text on a white background when no preference has been saved.
 reader_err_t init();
 
-// Text antialiasing (the "灰度抗锯齿" switch). ON = TextAA: a 3-level text
-// waveform with per-pixel charge tracking, used for both the reading page and
-// all UI text. OFF = everything goes through the 1bpp mono path.
-// Requires a 2bpp SD font; the font rotation is restricted accordingly.
-bool reader_gray_antialias();
-reader_err_t set_reader_gray_antialias(bool enabled);
-reader_err_t toggle_reader_gray_antialias();
+// 灰度抗锯齿（TextAA）现在是唯一文字刷新路径，不再是可切换设置。
 
 bool inverted();
 reader_err_t set_inverted(bool enabled);

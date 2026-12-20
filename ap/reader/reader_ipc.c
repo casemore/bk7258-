@@ -44,8 +44,6 @@ typedef enum {
     READER_IPC_DOUBLE,
     READER_IPC_STATE,
     READER_IPC_DIR,
-    READER_IPC_AA_ON,
-    READER_IPC_AA_OFF,
     READER_IPC_BAT_REPORT,
     READER_IPC_BAT_RESET,
     READER_IPC_BAT_CALIBRATE,   /* 参数放在 s_calib_mv */
@@ -63,11 +61,6 @@ static volatile unsigned s_tail;
 
 static beken_semaphore_t s_wakeup;
 static beken_thread_t s_task;
-
-/* 「灰度抗锯齿」开关（app.cpp 里的 C 接口）。开启时分配 TextAA 的 13 个平面
- * （624 KB）+ UI 灰阶层（96 KB），放在这个 8 KB 栈的任务里做，不能在 IPC
- * 回调线程里做。 */
-int reader_app_set_aa(int enabled);
 
 /* 电池（app.cpp 里的 C 接口）。 */
 int reader_app_battery_calibrate(int actual_mv);
@@ -100,17 +93,6 @@ static void reader_ipc_execute(reader_ipc_cmd_t cmd)
         } else {
             BK_LOGE(TAG, "battery calibration failed\r\n");
         }
-        break;
-    case READER_IPC_AA_ON:
-        if (reader_app_set_aa(1) == 0) {
-            BK_LOGI(TAG, "aa on\r\n");
-        } else {
-            BK_LOGE(TAG, "aa on failed (allocation?)\r\n");
-        }
-        break;
-    case READER_IPC_AA_OFF:
-        reader_app_set_aa(0);
-        BK_LOGI(TAG, "aa off\r\n");
         break;
     default: break;
     }
@@ -177,10 +159,6 @@ static uint32_t reader_ipc_rx_cb(uint8_t *data, uint32_t size, void *param,
         reader_ipc_post(READER_IPC_STATE);
     } else if (strcmp(cmd, "dir") == 0) {
         reader_ipc_post(READER_IPC_DIR);
-    } else if (strcmp(cmd, "aa_on") == 0) {
-        reader_ipc_post(READER_IPC_AA_ON);
-    } else if (strcmp(cmd, "aa_off") == 0) {
-        reader_ipc_post(READER_IPC_AA_OFF);
     } else if (strcmp(cmd, "bat") == 0) {
         reader_ipc_post(READER_IPC_BAT_REPORT);
     } else if (strcmp(cmd, "batcal:reset") == 0) {

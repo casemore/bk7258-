@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "config.h"
 #include "pal/pal_log.h"
 #include "pal/pal_mem.h"
 #include "font_settings.h"
@@ -15,7 +16,7 @@
 namespace reader::font {
 namespace {
 constexpr char TAG[] = "font";
-constexpr char kFontDir[] = "/sdcard/reader/fonts";
+constexpr char kFontDir[] = SD_FONT_DIR;
 constexpr size_t kMaxFontBytes = 24U * 1024U * 1024U;
 
 static_assert(sizeof(Glyph) == sizeof(font_ui_32_glyph_t));
@@ -52,7 +53,6 @@ struct SdFontFile {
   uint8_t bpp = 0;
 };
 std::vector<SdFontFile> g_sd_fonts;
-uint8_t g_required_bpp = 0;
 std::string g_current_sd_name;
 char g_saved_sd_name[128] = {};
 PSRAMReclaimHook g_reclaim_hook = nullptr;
@@ -201,7 +201,7 @@ reader_err_t load_rfont(const std::string& name) {
   const uint64_t glyph_bytes = static_cast<uint64_t>(count) * sizeof(Glyph);
   const uint64_t glyph_end = static_cast<uint64_t>(glyphs_offset) + glyph_bytes;
   if (std::memcmp(header, magic, 8) != 0 || version != 1 ||
-      (bpp != 1 && bpp != 2) || count == 0 ||
+      bpp != 2 || count == 0 ||
       glyphs_offset < sizeof(header) || glyph_end != bitmap_offset ||
       static_cast<uint64_t>(bitmap_offset) + bitmap_size != size || file_size != size) {
     bk_vfs_close(fd);
@@ -265,9 +265,9 @@ reader_err_t load_rfont(const std::string& name) {
   g_current_font = &g_sd_font;
   g_current_size = g_sd_font.pixel_size;
   g_current_sd_name = name;
-  PAL_LOGI(TAG, "loaded SD %s font %s: %u glyphs, %u bitmap bytes (split storage)",
-           bpp == 2 ? "gray4/2bpp" : "mono/1bpp", name.c_str(),
-           static_cast<unsigned>(count), static_cast<unsigned>(bitmap_size));
+  PAL_LOGI(TAG, "loaded SD 3-level/2bpp font %s: %u glyphs, %u bitmap bytes (split storage)",
+           name.c_str(), static_cast<unsigned>(count),
+           static_cast<unsigned>(bitmap_size));
   return READER_OK;
 }
 
@@ -358,6 +358,13 @@ reader_err_t discover_sd_fonts() {
       PAL_LOGW(TAG, "ignoring invalid rfont: %s", name.c_str());
       continue;
     }
+    // TextAA 只有黑/一个中间灰/白 3 级；SD 字库必须是 packed 2bpp 的
+    // 3-gray 文件（fontconv --render gray3）。旧的 1bpp 字库不再参与轮换。
+    if (bpp != 2) {
+      PAL_LOGW(TAG, "ignoring %u bpp rfont (requires 3-gray/2bpp): %s",
+               static_cast<unsigned>(bpp), name.c_str());
+      continue;
+    }
     g_sd_fonts.push_back({name, bpp});
   }
   bk_vfs_closedir(dir);
@@ -367,23 +374,19 @@ reader_err_t discover_sd_fonts() {
             });
 
   if (g_saved_sd_name[0]) {
-    const SdFontFile* saved = find_font_entry(g_saved_sd_name);
-    if (saved == nullptr) {
-      PAL_LOGW(TAG, "saved SD font is unavailable: %s", g_saved_sd_name);
-      return READER_ERR_NOT_FOUND;
-    }
-    const SdFontFile* choice = saved;
-    if (g_required_bpp != 0 && saved->bpp != g_required_bpp) {
-      choice = find_variant(saved->name, g_required_bpp);
-      if (choice == nullptr) choice = find_first_with_bpp(g_required_bpp);
+    const SdFontFile* choice = find_font_entry(g_saved_sd_name);
+    if (choice == nullptr) {
+      // 升级前保存的可能是 1bpp 字库：同名 3gray 变体可用就自动切过去。
+      const std::string previous = g_saved_sd_name;
+      choice = find_variant(previous, 2);
+      if (choice == nullptr) choice = find_first_with_bpp(2);
       if (choice == nullptr) {
-        PAL_LOGW(TAG, "no %u bpp font available; keeping current selection",
-                 static_cast<unsigned>(g_required_bpp));
+        PAL_LOGW(TAG, "saved SD font %s unavailable and no 3-gray font found",
+                 previous.c_str());
         return READER_ERR_NOT_FOUND;
       }
-      PAL_LOGI(TAG, "saved font %s is %u bpp; using variant %s for %u bpp mode",
-               saved->name.c_str(), static_cast<unsigned>(saved->bpp),
-               choice->name.c_str(), static_cast<unsigned>(g_required_bpp));
+      PAL_LOGI(TAG, "saved font %s unavailable; using 3-gray font %s",
+               previous.c_str(), choice->name.c_str());
     }
     if (g_sd_bitmap_storage != nullptr && g_current_sd_name == choice->name) return READER_OK;
     return load_rfont(choice->name);
@@ -402,16 +405,10 @@ reader_err_t select_next_font() {
   }
   if (g_sd_fonts.empty()) return READER_ERR_NOT_FOUND;
 
-  // Cycle only fonts matching the current antialias mode: 1bpp and 2bpp
-  // variants of the same face are kept in separate rotation groups.
+  // g_sd_fonts 只收录 packed 2bpp 的 3-gray 字库。
   std::vector<const SdFontFile*> candidates;
-  for (const auto& entry : g_sd_fonts) {
-    if (g_required_bpp == 0 || entry.bpp == g_required_bpp) candidates.push_back(&entry);
-  }
-  if (candidates.empty()) {
-    PAL_LOGW(TAG, "no %u bpp fonts to cycle", static_cast<unsigned>(g_required_bpp));
-    return READER_ERR_NOT_FOUND;
-  }
+  for (const auto& entry : g_sd_fonts) candidates.push_back(&entry);
+  if (candidates.empty()) return READER_ERR_NOT_FOUND;
 
   // Drop every reconstructible PSRAM buffer owned by the app before the old
   // font is released and the new contiguous block is requested. This is the
@@ -445,43 +442,6 @@ reader_err_t select_next_font() {
   return result;
 }
 
-reader_err_t set_required_bpp(uint8_t bpp) {
-  if (bpp != 1 && bpp != 2) return READER_ERR_INVALID_ARG;
-  g_required_bpp = bpp;
-  if (!sd_font_loaded() || g_sd_bpp == bpp) return READER_OK;
-
-  /* 切换 bpp 需要字体表来决定候选；开机时 discover 只负责恢复保存的字体。 */
-  if (g_sd_fonts.empty()) {
-    const reader_err_t scan = discover_sd_fonts();
-    if (scan != READER_OK && scan != READER_ERR_NOT_FOUND) {
-      PAL_LOGW(TAG, "scan SD fonts failed: %s", reader_err_name(scan));
-    }
-  }
-
-  const std::string previous_name = g_current_sd_name;
-  const SdFontFile* choice = find_variant(previous_name, bpp);
-  if (choice == nullptr) choice = find_first_with_bpp(bpp);
-  if (choice == nullptr) {
-    PAL_LOGW(TAG, "no %u bpp font available; keeping %s",
-             static_cast<unsigned>(bpp), previous_name.c_str());
-    return READER_ERR_NOT_FOUND;
-  }
-  if (g_switch_prepare_hook != nullptr) g_switch_prepare_hook();
-  const reader_err_t result = load_rfont(choice->name);
-  if (result != READER_OK) {
-    PAL_LOGW(TAG, "cannot switch to %u bpp font %s: %s", static_cast<unsigned>(bpp),
-             choice->name.c_str(), reader_err_name(result));
-    // load_rfont() releases the old font before allocating the replacement.
-    // Put the previous variant back so a failed mode toggle does not leave the
-    // UI on the embedded fallback.
-    if (!previous_name.empty()) load_rfont(previous_name);
-    return result;
-  }
-  std::strncpy(g_saved_sd_name, choice->name.c_str(), sizeof(g_saved_sd_name) - 1);
-  g_saved_sd_name[sizeof(g_saved_sd_name) - 1] = 0;
-  settings::save_sd_font(g_saved_sd_name);
-  return READER_OK;
-}
 void set_psram_reclaim_hook(PSRAMReclaimHook hook) { g_reclaim_hook = hook; }
 void set_font_switch_prepare_hook(FontSwitchPrepareHook hook) { g_switch_prepare_hook = hook; }
 const FontInfo* available_fonts() { return kFonts; }

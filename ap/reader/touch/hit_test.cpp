@@ -170,10 +170,11 @@ int chapter_row_at_y(int y, int first, int item_count) {
   return index;
 }
 
-int settings_row_at_y(int y) {
+int settings_row_at_y(int y, int category) {
+  const int rows = reader::ui::settings_page_row_count(category);
   const auto layout =
       ui_metrics::settings_layout(reader::font::body_font(), EPD_WIDTH, EPD_HEIGHT);
-  for (int index = 0; index < 8; ++index) {
+  for (int index = 0; index < rows; ++index) {
     const int row_top = ui_metrics::settings_row_top(layout, index);
     if (y >= row_top && y < row_top + layout.row_step) return index;
   }

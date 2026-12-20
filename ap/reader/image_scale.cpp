@@ -162,6 +162,11 @@ Cover compute_fill(int src_w, int src_h, int page_w, int page_h) {
   return c;
 }
 
+Cover compute_fit(ImageFit fit, int src_w, int src_h, int page_w, int page_h) {
+  return fit == ImageFit::Contain ? compute_contain(src_w, src_h, page_w, page_h)
+                                  : compute_fill(src_w, src_h, page_w, page_h);
+}
+
 void build_bounds(int src_begin, int src_count, int dst_count, int* bounds) {
   if (bounds == nullptr) return;
   if (dst_count <= 0) {

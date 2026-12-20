@@ -16,7 +16,7 @@
 | MCU | BK7258（CP: Cortex-M33 ×1，AP: Cortex-M33 ×2 SMP） |
 | 构建 | Armino `make bk7258 PROJECT=reader` |
 | 存储 | 4 线 SDIO（GPIO14~19）+ GDMA，40 MHz |
-| 文件系统 | bk_vfs + FatFS（`FF_LFN_UNICODE=0`，注意中文名） |
+| 文件系统 | bk_vfs + FatFS（`FF_LFN_UNICODE=0`；显示层由 `filename_codec` 做 CP936↔UTF-8 转码） |
 | 输入 | **电容触摸屏（无按键）** |
 | 休眠 | **无**（无唤醒源，只有物理断电开关，见下文） |
 | 键值存储 | EasyFlash V4 / FlashDB KV |
@@ -28,39 +28,41 @@
 ```text
 projects/reader/
 ├── CMakeLists.txt / Makefile / pj_config.mk
-├── README.md
+├── README.md / PLAN_EPUB.md / NOTICE / LICENSE / 参赛资料.md
 ├── ap/
 │   ├── ap_main.c              # C 入口：bk_init() + A0 自检
 │   ├── CMakeLists.txt
-│   ├── board_pins.h           # ★ 唯一引脚来源（引脚未定前全为 -1）
+│   ├── board_pins.h           # ★ 唯一引脚来源（引脚已定案；可选项用 -1）
 │   ├── pal/                   # 平台抽象层（唯一允许调用 SDK 的地方）
-│   │   ├── pal_err.[ch]       # 错误码
-│   │   ├── pal_log.h          # 日志
-│   │   ├── pal_time.[ch]      # 时间/延时
-│   │   ├── pal_mem.[ch]       # PSRAM / SRAM 分配 + 回收钩子
-│   │   └── pal_rtos.[ch]      # 任务/队列/信号量/互斥量
+│   │   ├── pal_err.[ch] / pal_log.h / pal_time.[ch] / pal_rtos.[ch]
+│   │   ├── pal_mem.[ch] / pal_kv.[ch]
+│   │   └── pal_file.[ch] / pal_dir.[ch] / pal_wifi.[ch] / pal_net.[ch]
+│   ├── font/font_ui_32.[ch]   # 内置 32 px UI 字库（212 字形）
 │   ├── reader/                # ★ 平台无关阅读内核
-│   │   ├── txt_reader.*       # TXT 分页/索引/阅读会话
-│   │   ├── text_codec.* / text_layout.* / chapter_detector.*
-│   │   ├── reader_index.*     # .ridx 索引格式
-│   │   ├── reader_font.* / font_settings.* / ui_renderer.*
-│   │   ├── menu.* / file_browser.* / display_settings.*
-│   │   ├── image_scale.* / image_frame16.* / image_dither.*
-│   │   ├── bmp_decoder.*      # 独立 BMP 解码（1/2/24-bit）
-│   │   ├── epub/              # ZIP/deflate、XHTML→文本、缓存、插图（JPEG/BMP）
-│   │   ├── third_party/       # tjpgd（baseline JPEG）、stb（progressive 兜底）、miniz、u8g2（图形）
+│   │   ├── txt_reader.* / text_codec.* / text_layout.* / chapter_detector.*
+│   │   ├── reader_index.* / reading_session.* / reader_progress.*
+│   │   ├── reader_font.* / font_engine.* / font_settings.*
+│   │   ├── ui_renderer.* / ui_gfx.* / ui_icons.* / menu.*
+│   │   ├── file_browser.* / filename_codec.* / recent_files.* / display_settings.*
+│   │   ├── image_scale.* / image_frame16.* / image_dither.* / bmp_decoder.*
+│   │   ├── battery* / epd_driver.[ch] / config.h
+│   │   ├── epub/              # ZIP/deflate、XHTML→文本、标记、缓存、插图（JPEG/BMP/progressive）
+│   │   ├── third_party/       # tjpgd、stb_image、miniz、u8g2（图形）
 │   │   ├── touch/             # 驱动封装 + 手势 + 命中测试
-│   │   ├── wifi_*.cpp         # SoftAP + HTTP 传书
-│   │   └── reader_sdcard.[ch] # SD 挂载与目录枚举
+│   │   ├── reader_ipc.c / reader_cli.c / reader_sdcard.[ch] / touch_probe.[ch]
+│   │   └── wifi_*.cpp         # SoftAP + HTTP 传书 / 文件管理
 │   └── config/bk7258_ap/
 │       ├── config             # Kconfig 覆盖
 │       └── usr_gpio_cfg.h     # 开机 GPIO 复用表
-├── cp/                        # CP 侧（沿用 epd_jpeg_test）
-├── partitions/bk7258/
-│   ├── auto_partitions.csv
-│   └── ram_regions.csv
-├── tests/                     # 宿主单元测试
-└── tools/flash_table.py
+├── cp/                        # CP 侧（含 reader_ipc_cli.c 调试转发）
+├── fonts/                     # 随仓库分发的 3gray 字库 + 格式说明
+├── licenses/OFL-1.1.txt
+├── partitions/bk7258/{auto_partitions.csv, ram_regions.csv}
+├── patches/                   # 8 个 SDK 补丁 + apply.sh
+├── tests/                     # 宿主单元测试（当前 35 项）
+└── tools/
+    ├── flash_table.py
+    └── fontconv/              # .rfont 字库生成器源码（FreeType 2）
 ```
 
 ## 编译
@@ -210,15 +212,17 @@ python3 projects/reader/tools/flash_table.py
 ./projects/reader/tests/run_host_tests.sh
 ```
 
-当前 **34 项全绿**（`run_host_tests.sh` 的 `passed: 34`）：
+当前 **35 项全绿**（`run_host_tests.sh` 的 `passed: 35`）：
 
 - 基础内核：text_codec（UTF-8 / UTF-16 / **GBK** 检测与转码）/ chapter_detector /
-  dirty_rect / text_layout / reader_index / index_pipeline / **utf16_index** /
-  **gbk_index** / gesture / **chapter_rows**（章节跳转列表行几何，含"别压到
-  返回键"）/ image_pipeline / wifi_http /
+  dirty_rect / text_aa / text_layout / reader_index / index_pipeline /
+  **utf16_index** / **gbk_index** / **index_freshness** / **blank_line_chapter** /
+  **epub_block_boundary** / gesture / **chapter_rows**（章节跳转列表行几何，含"别压到
+  返回键"）/ image_pipeline / **tjpgd_scale** / wifi_http /
   **file_browser** / **ui_gfx**（u8g2 图形适配层）/ **battery_math**
   （分压换算、现场标定收敛、格式化）/ **battery_calibration_kv**
-  （标定持久化往返，并校验 KV stub 与真实现语义一致）；
+  （标定持久化往返，并校验 KV stub 与真实现语义一致）/ **ef_env_index**
+  （0 / 192 / 4 三规模各跑一遍）；
 - EPUB 提取：epub_xml / epub_marker / epub_zip / epub_meta / epub_html /
   epub_layout / epub_cache / epub_fixtures / **epub_image**；
 - pytest（Python 原型）。
@@ -226,8 +230,9 @@ python3 projects/reader/tools/flash_table.py
 其中 `test_epub_image` 用真实的 tjpgd / bmp_decoder 解码夹具里的
 baseline JPEG、BMP，以及 `progressive.jpg`（SOF2，走 stb_image 兜底），
 还覆盖 `upscale_baseline.jpg` / `upscale_progressive.jpg` 的 fill
-缩放（不能出现白行），以及 `progressive_large.jpg`（1374x2048，验证
-Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
+缩放（不能出现白行）、Contain（缩放完整显示）上下留白，以及
+`progressive_large.jpg`（1374x2048，验证 Y-only 低内存路径）和
+1/24-bit BMP 的 frame16 缩放路径，验证裁剪、缩放、抖动后确实落在 480x800 灰度帧里；
 `test_file_browser` 用假 VFS 验证 `.jpg/.jpeg/.JPG/.JPEG`（含尾随空格、
 8.3 短名和文件头嗅探）都会进入文件浏览的图片项。
 这些测试编译的是**同一份**固件源码，用来保证移植后排版、索引与图片
@@ -237,7 +242,7 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
 
 | 来源 | 支持情况 | 解码通路 |
 | --- | --- | --- |
-| 文件浏览里的 `.bmp` | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → 1bpp / 2bpp / `frame16` → 墨水屏 |
+| 文件浏览里的 `.bmp` | ✅ 未压缩 1 / 2 / 24-bit | 1-bit → `frame16`；2-bit → 2bpp TextAA 灰度帧；24-bit → `frame16` |
 | 文件浏览里的 `.jpg/.jpeg` | ✅ baseline + progressive | baseline: tjpgd 流式；progressive: stb_image → 灰度 → `render_gray` |
 | EPUB 内嵌 JPEG（`.jpg/.jpeg`） | ✅ baseline + progressive | 同上（缓存阶段接受 SOF2） |
 | EPUB 内嵌 BMP | ✅ 未压缩 1 / 2 / 24-bit | `bmp_decoder` → `frame16`（1/2-bit 展开） |
@@ -257,9 +262,14 @@ Y-only 低内存路径），验证裁剪、缩放、抖动后确实落在 480x80
   默认按 **4 级**直接误差扩散并走 `epd_display_image_gray4()`（单次激活
   X4 factory 绝对灰度波形），设置里可切 **16 级**直接误差扩散 +
   `epd_display_gray16()`（校准矩阵，很慢，照片质量优先）。
-- 几何：`compute_fill()`：
-  cover 到页面但**绝不放大**；能填满就居中裁掉超出部分，某一轴装不下
-  就留白。例如 1080x1919 → 480x800，640x480 → 480x480 居中。
+- 显示方式（设置 → 图片 → 浏览图片显示 / 小说插图显示，两项独立）：
+  - **填充**（默认，当前行为）：`compute_fill()` cover 到页面但**绝不放大**；
+    能填满就居中裁掉超出部分，某一轴装不下就留白。例如 1080x1919 →
+    480x800，640x480 → 480x480 居中。
+  - **缩放**：`compute_contain()` 只缩小不放大、居中留白，保证整张图完整
+    显示在页面内。例如 640x480 → 480x360 居中，1080x1600 → 480x711。
+  - 「浏览图片显示」管文件浏览器打开的 BMP / JPEG，「小说插图显示」管 EPUB
+    内嵌插图；JPEG（baseline/progressive）与 BMP（1/2/24-bit）都遵守该设置。
   JPEG 的 IDCT scale 从 1/8 往 1/1 选第一个仍覆盖目标尺寸的档位；不再
   强制 1.5x 超采样（该约束来自已排除的“像素撕裂”假设）。源图小于目标
   时保持 1/1、不放大；解码耗时和分辨率不再绑定，日志会打印
@@ -433,28 +443,25 @@ unreadable/oversized pages: 0/33735
 本板 EPD 没有 MISO 回读，读不到屏内温度计，默认按 25°C 选 `WS_20_80`；
 板上有温度传感器时调用 `epd_set_temperature_c()` 覆盖。
 
-**③ 三种刷新**：
+**③ 刷新方式（已移除 1bpp 单色刷新）**：
 
-| 模式 | 触发 | 用途 |
+应用层只保留 TextAA 灰度路径，不再有“关掉灰度抗锯齿”的 1bpp 模式：
+
+| 画面 | 入口 | 说明 |
 | --- | --- | --- |
-| `EPD_REFRESH_FULL` | 写 LUT + `0x22=0xC7` | 首次上屏、清残影 |
-| `EPD_REFRESH_FAST` | `WS_80_127` + `0x22=0xC7` | 翻页 |
-| `EPD_REFRESH_PARTIAL` | `0x22=0xFF`（OTP 波形） | 菜单/设置等小改动 |
+| 阅读页文字 | `epd_display_textaa(frame2bpp)` | 固定 2bpp 灰阶帧；内置 1bpp 保底字库也画成 0/3 两级走此入口 |
+| UI（菜单/列表/设置） | `epd_display_textaa_dual(frame1bpp, gray2bpp, inverted)` | 1bpp 图形层 + 2bpp 文字灰阶层合成 |
+| 图片页 | `epd_display_image_gray4()` / `epd_display_gray16()` | 4/16 级图片灰度波形 |
 
-局部刷新依赖 `0x26`（旧画面）作为基线。驱动在每次整屏刷新结束后会把同一帧
-补写进 `0x26`；每次局部刷新结束后再写一次，保证下一次比较的基线是“当前屏”。
-没有基线时 `epd_display(PARTIAL)` 自动退化为 FAST。
-应用层在 `app.cpp::present_frame()` 里连续 8 次非 FULL 后强制一次 FULL。
-触摸“点第 N 行”是靠注入 N-1 次 Down 事件实现的，`tap_*` 函数用
-`begin_present_batch()` 把这些中间渲染压住，只上屏最后一次（否则点第 5 行要刷 5 次）。
-同一波形连续刷新不会重复跑初始化（`EPD_HW_Init_Fast` 的 `0x22=0x91`
-会刷一次屏，板厂只在首次切快速模式时做）。
-
-> 本屏规格是 **1-bit 黑白**，但驱动已实现 4 级 / 16 级灰度图片波形：
-> `epd_display_image_gray4(frame16)`（单次激活 X4 factory 绝对灰度波形）用于
-> 图片页，`epd_display_gray16(frame16)`（校准矩阵，多次激活，很慢）用于
-> “照片质量”设置；阅读页的 2bpp 抗锯齿走 `epd_display_textaa(frame2bpp)`。
-> 灰度可辨性与残影仍需实机调 LUT（见 `PLAN_EPUB.md` 的 P3）。
+- `epd_display()` 这个 1bpp 单色整屏/局刷入口已从驱动与 `app.cpp` 删除；
+  `EPD_REFRESH_FULL/FAST/PARTIAL` 仅保留为应用层“强制重刷/清残影”的意图标记，
+  不再选择单色 LUT。
+- `epd_clear()` / `epd_selftest()` 仍保留例程的 1bpp 白/黑整屏作为硬件自检，
+  不参与正常界面刷新。
+- 每次 TextAA 刷新由驱动内部的电荷跟踪决定哪些像素驱动；应用层 `present_frame()`
+  对相同画面跳过重复刷新（显式清残影请求除外）。
+- 触摸“点第 N 行”是靠注入 N-1 次 Down 事件实现的，`tap_*` 函数用
+  `begin_present_batch()` 把这些中间渲染压住，只上屏最后一次（否则点第 5 行要刷 5 次）。
 
 **④ BUSY 等待要留 20ms 让屏先拉高**：硬件 SPI 发 `0x20` 只要几微秒，
 立刻读 BUSY 会读到低电平而提前返回。板厂是软 SPI、发完命令时 BUSY 已经起来了，
@@ -519,14 +526,14 @@ unreadable/oversized pages: 0/33735
 BK7258 用 `rtos_core0_create_thread()` / `rtos_core1_create_thread()`，
 已在 `pal_rtos.c` 里封装成 `pal_task_create_on_core(core, ...)`，语义与 ESP 一致。
 
-### 5. FatFS 不启用 Unicode LFN
+### 5. FatFS 不启用 Unicode LFN（显示层已做 GBK 转码）
 
 `ap/components/fatfs/ffconf.h`：`FF_USE_LFN=3`、`FF_MAX_LFN=255`，但
-**`FF_LFN_UNICODE=0`**（OEM 代码页，不是 UTF-8）。中文文件名能否正确显示
-必须在真机上验证。若乱码，方案有两种：
-
-- 改 `ffconf.h` 为 `FF_LFN_UNICODE=1`（需重编 FatFS，影响面大）；
-- 在文件浏览层做 OEM(GBK) → UTF-8 转换（SDK 自带 `cc936.c`）。
+**`FF_LFN_UNICODE=0`**（OEM 代码页，不是 UTF-8）。文件名按 CP936 存取，
+显示与网页路径由 `ap/reader/filename_codec.cpp` 做 GBK↔UTF-8 转换
+（`gbk_to_utf8` / `utf8_to_gbk`，文件浏览与 WiFi 文件服务共用，复用 FatFs
+的 CP936 表）。若将来要彻底去掉转换层，可改 `ffconf.h` 为
+`FF_LFN_UNICODE=1`（需重编 FatFS，影响面大）。
 
 ### 6. 触摸驱动默认抢 GPIO6 / GPIO9 / GPIO38
 
@@ -614,7 +621,7 @@ FT6336U 的板级接线为 SCL=GPIO42、SDA=GPIO43、INT=GPIO41、RST=GPIO40，
 [NOTICE](NOTICE)，字体许可全文见 [licenses/OFL-1.1.txt](licenses/OFL-1.1.txt)。
 
 选择 Apache-2.0 的理由：SDK 本身是 Apache-2.0，且本项目的全部依赖
-（FatFs / EasyFlash / FlashDB / tjpgd / stb_image / miniz）都是宽松许可，无一
+（FatFs / EasyFlash / FlashDB / tjpgd / stb_image / miniz / u8g2）都是宽松许可，无一
 GPL；Apache-2.0 的 §4(b) 修改声明机制正好用来标注下面这些 SDK 改动。
 
 > 硬件设计文件（原理图 / PCB / 外壳）建议单独授权：CERN-OHL-S v2 或 CC-BY-SA 4.0。
@@ -635,7 +642,7 @@ Apache-2.0 覆盖范围内，该目录下也没有任何许可文件。
 
 ```bash
 # 1. 从 Beken 官方下载 bk_avdk_smp-release-v3.0.1 并解压
-# 2. 一条命令：打 7 处补丁 + 安装本项目
+# 2. 一条命令：打 8 处补丁 + 安装本项目
 ./patches/apply.sh /path/to/bk_avdk_smp-release-v3.0.1
 
 # 3. 编译
@@ -680,10 +687,36 @@ magic / CRC32 / `ENV_WRITE` / 键名，校验失败就丢掉该条目并退回�
 `tests/test_ef_env_index.cpp` 会把 0 / 192 / 4 三种规模各跑一遍，要求读写结果
 完全一致。
 
-### 内置字库
+### 字库（内置保底 + SD 3gray 字库）
 
-`ap/font/font_ui_32.c`（212 字形）由 **Noto Serif CJK SC**（© 2017-2024 Adobe，
-SIL OFL 1.1）经 `tools/fontconv`（FreeType）转换而来，可逐字节复现：
+1. **内置保底字库** `ap/font/font_ui_32.c`（212 字形）由 **Noto Serif CJK SC**
+   （© 2017-2024 Adobe，SIL OFL 1.1）经 FreeType 转换生成（32 px、mono、
+   native hinting）。它只用于 UI 和没有 SD 字库时的保底；只有 1bpp 覆盖度，
+   没有中间灰，正常中文阅读效果需要加载 SD 卡上的 3gray 字库。
+2. **随仓库分发的可用字库**：
+   `fonts/Siyuan-Song-36-3gray.rfont`（30,847 字形，36 px，思源宋体，OFL 1.1）。
+   复制到 SD 卡的 `reader/fonts/`（设备路径 `/sdcard/reader/fonts/`）后，在
+   `设置 → 阅读 → 阅读字体` 中选中一次即可，之后自动恢复。
+
+> 这里的“3gray / 3 级灰度”是 **packed 2bpp（文件头 `bpp=2`）**
+> 每像素只使用覆盖度 `0/1/3`（黑/中间灰/白）三种值，不是 3bpp；
+> 旧 1bpp `.rfont` 已被固件拒绝。字库格式、来源许可、SHA-256 和可复现生成命令
+> 见 [`fonts/README.md`](fonts/README.md)。
+
+生成工具源码已随仓库放在 `tools/fontconv/`：
+
+```bash
+cmake -S tools/fontconv -B tools/fontconv/build
+cmake --build tools/fontconv/build
+tools/fontconv/build/fontconv \
+  --font /path/to/SourceHanSerifCN-Bold-2.otf \
+  --face-index 0 --size 36 --render gray3 --format rfont \
+  --name Siyuan-Song-36-3gray \
+  --output Siyuan-Song-36-3gray --all
+```
+
+内置 `font_ui_32` 的生成参数记录（`--render mono` 只用于内置小字库，不用于
+TextAA 阅读字库）：
 
 ```bash
 tools/fontconv/build/fontconv \
@@ -692,20 +725,18 @@ tools/fontconv/build/fontconv \
   --name font_ui_32 --output ap/font/font_ui_32 --format c --text <212 字符集>
 ```
 
-SD 卡上的可选 `.rfont` 字库不随仓库分发；放入思源（OFL）或文泉驿（GPL + 字体
-例外）之前请自行确认其许可。
-
 ## 当前进度
 
 - [x] **A0** 工程骨架、SD 挂载、目录枚举、编译与分区校验
 - [x] **A1** PAL 抽象层 + 平台无关内核迁移 + 宿主单测
-- [x] **A3** UI 层：`ui_renderer` / `reader_font` / `menu` / `file_browser` /
-      `display_settings` / `font_settings` / `recent_files`；**休眠已删除**（菜单 5 项）
+- [x] **A3** UI 层：`ui_renderer` / `reader_font` / `font_engine` / `menu` / `file_browser` /
+      `display_settings` / `font_settings` / `recent_files`；**休眠已删除**（主菜单 4 项）
 - [x] **A4** `txt_reader` 移植：fd I/O、双核索引流水线、章节扫描、`.ridx` 持久化；
       键值存储改用 EasyFlash；**阅读页/跳转菜单已接入状态机**
 - [x] **A5** 触摸：驱动封装 + 手势识别 + 命中测试；FT6336U 已接入、编译通过
 - [x] **A2** 墨水屏驱动：SSD1677 初始化 / 温补 LUT / 整屏 / 快速 / 局部刷新，
-      SPI1 + DMA，已接入 `app.cpp::present_frame()`（映射已用板厂位图验证，待实机）
+      SPI1 + DMA，已接入 `app.cpp::present_frame()`（映射已用板厂位图验证；
+      TextAA 通电策略与耗时已在 §2.1.1 实测）
 - [x] **A6a** 独立 BMP 图片查看：1/2/24-bit；24-bit 抖动为 16 级灰度，
       文件浏览可识别 `.bmp`，图片查看器支持上/下滑切换上一张/下一张
 - [x] **A6b** EPUB 内嵌 JPEG / BMP 插图：tjpgd 流式解码（1/1~1/8 IDCT 缩放）与
@@ -716,7 +747,11 @@ SD 卡上的可选 `.rfont` 字库不随仓库分发；放入思源（OFL）或�
       再走 `frame16` → 灰度波形；WiFi 上传白名单同步放行
 - [x] **EPUB**：ZIP/deflate（tinfl）、XHTML→文本与标记行、`.reader_cache`
       持久化、插图抽取与显示（详见 `PLAN_EPUB.md` P0/P1）
-- [ ] 实机联调（触摸坐标标定、UI 手感微调、灰度波形调参）
+- [x] **WiFi 传书**：SoftAP + HTTP 单连接服务、网页目录浏览/上传/下载/重命名/删除/新建目录
+- [x] **电池检测**：BAT_ADC/BAT_CTL 30s 采样、主菜单显示、`reader_bat` 现场标定落盘
+- [x] **TXT 编码**：UTF-8 / UTF-16 / GBK 自动识别；文件名 GBK↔UTF-8 转码；
+      章节标题去重/去前导空白/标点结尾规则与章节列表行距约束
+- [ ] 实机联调收尾（触摸坐标标定、UI 手感微调、灰度波形/LUT 调参）
 
 ## 交互设计（触摸）
 
@@ -734,7 +769,8 @@ SD 卡上的可选 `.rfont` 字库不随仓库分发；放入思源（OFL）或�
 | 阅读页 | 右划 | 返回文件浏览 |
 | 图片查看（BMP/JPEG） | 触摸左上角不可见热区 | 返回文件浏览 |
 | 图片查看（BMP/JPEG） | 上滑 / 下滑 | 下一张 / 上一张图片 |
-| 设置 | 点击选项 | 立即切换该项 |
+| 设置 | 点击分类（阅读/图片/显示） | 进入该分类后再展开选项 |
+| 设置（分类内） | 点击选项 | 立即切换该项；点击左下角返回或长按回到分类 |
 
 主菜单、文件和章节列表不显示常驻焦点高亮，触摸行直接执行操作。
 阅读页正文左右区域点击翻页，屏幕顶部向下滑打开章节列表，右划返回文件浏览。阅读页不显示按键或返回控件。其他子页面使用左下角返回框，图片查看页不叠加任何文字、图标或标签。
@@ -774,18 +810,20 @@ reader_bat reset        恢复出厂默认（1/2 分压、无偏移）
 `reader_bat 4120` 会立刻采样一次、按 `新比例 = 旧比例 × 实际 / 显示`
 反算并写入 EasyFlash，随即刷新主菜单上的电压显示。
 
-## 资源占用（A6a / A6b / A6c 完成时实测）
+## 资源占用（当前构建实测）
 
 `make bk7258 PROJECT=reader` 成功后 `build_summary.txt`：
 
 | 区域 | 大小 | 已用 | 占比 |
 | --- | --- | --- | --- |
-| AP FLASH（链接区） | 1920 KB（0x1E0000） | 1 002 616 B（约 979 KB） | **51.00%** |
-| AP RAM | 336 KB（0x54000） | 152 604 B | 44.35% |
+| AP FLASH（链接区） | 1920 KB（0x1E0000） | 1 045 552 B（约 1021 KB） | **53.18%** |
+| AP RAM | 336 KB（0x54000） | 164 108 B | 47.70% |
 | AP PSRAM heap | 14.93 MB（0xEEE000） | 运行时分配 | - |
 
-AP FLASH 还剩约 **941 KB**（`primary_ap_app` 分区 2040 KB，code 分区链接区 = 分区×32/34）。
-`ota` 分区同步扩到 2040 KB（0x363000），覆盖 AP 写满时的压缩 OTA 包（当前 1 383 312 B）。
+AP FLASH 还剩 **920 528 B（约 899 KiB）**（`primary_ap_app` 分区 2040 KB，code 分区链接区 = 分区×32/34）。
+`ota` 分区同步扩到 2040 KB（0x363000），覆盖 AP 写满时的压缩 OTA 包（当前 1 403 312 B）。
+当前产物：`build/bk7258/reader/package/all-app.bin`（2,573,248 B）与
+`app_pack.rbl`（1,403,312 B），由 `make bk7258 PROJECT=reader` 在 SDK 根目录生成。
 改分区表后必须整片烧 `all-app.bin`，旧 `easyflash_ap`（阅读进度）位于旧地址，会被重新格式化。
 图片页的 `frame16`（384 KB）和解码暂存是运行时从 PSRAM/SRAM 分配的，不占静态 RAM。
 索引构建的 64 KiB `bmp_advances` 码点宽度表优先放内部 SRAM（逐字形随机查表），

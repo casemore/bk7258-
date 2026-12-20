@@ -42,12 +42,22 @@ void copy_out_stage(uint8_t* dst, const uint8_t* src, size_t bytes) {
 reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_height,
                          uint8_t* frame16, int frame_width, int frame_height,
                          int levels, bool floyd_steinberg, float gamma,
-                         bool clear_output) {
+                         bool clear_output, const Cover* cover) {
   if (source.load == nullptr || frame16 == nullptr) return READER_ERR_INVALID_ARG;
   if (src_width <= 0 || src_height <= 0) return READER_ERR_INVALID_ARG;
   if (frame_width <= 0 || frame_height <= 0) return READER_ERR_INVALID_ARG;
   if (levels != 4 && levels != 16) return READER_ERR_INVALID_ARG;
   if (gamma <= 0.0f) return READER_ERR_INVALID_ARG;
+  if (cover != nullptr &&
+      (cover->dst_w <= 0 || cover->dst_h <= 0 || cover->src_w <= 0 ||
+       cover->src_h <= 0 || cover->src_x0 < 0 || cover->src_y0 < 0 ||
+       cover->src_x0 + cover->src_w > src_width ||
+       cover->src_y0 + cover->src_h > src_height ||
+       cover->offset_x < 0 || cover->offset_y < 0 ||
+       cover->offset_x + cover->dst_w > frame_width ||
+       cover->offset_y + cover->dst_h > frame_height)) {
+    return READER_ERR_INVALID_ARG;
+  }
 
   const int max_level = levels - 1;
 
@@ -56,13 +66,26 @@ reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_hei
     std::memset(frame16, 15, static_cast<size_t>(frame_width) * frame_height);
   }
 
-  // 居中裁剪。
-  const int offset_x = std::max(0, (frame_width - src_width) / 2);
-  const int offset_y = std::max(0, (frame_height - src_height) / 2);
-  const int crop_x = std::max(0, (src_width - frame_width) / 2);
-  const int crop_y = std::max(0, (src_height - frame_height) / 2);
-  const int copy_w = std::min(src_width, frame_width);
-  const int copy_h = std::min(src_height, frame_height);
+  int offset_x = 0;
+  int offset_y = 0;
+  int crop_x = 0;
+  int crop_y = 0;
+  int copy_w = 0;
+  int copy_h = 0;
+  if (cover != nullptr) {
+    offset_x = cover->offset_x;
+    offset_y = cover->offset_y;
+    copy_w = cover->dst_w;
+    copy_h = cover->dst_h;
+  } else {
+    // 旧路径：居中裁剪，不缩放。
+    offset_x = std::max(0, (frame_width - src_width) / 2);
+    offset_y = std::max(0, (frame_height - src_height) / 2);
+    crop_x = std::max(0, (src_width - frame_width) / 2);
+    crop_y = std::max(0, (src_height - frame_height) / 2);
+    copy_w = std::min(src_width, frame_width);
+    copy_h = std::min(src_height, frame_height);
+  }
 
   // 只保留当前行和接收扩散误差的两行：480x802 的整幅 float 图约
   // 1.5 MiB，在 SD 字库占用 PSRAM 后经常分配失败。
@@ -83,10 +106,50 @@ reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_hei
     out_stage = static_cast<uint8_t*>(pal_internal_malloc(
         static_cast<size_t>(frame_width) * kOutStageRows));
   }
-  if (luminance == nullptr) {
+  // cover 路径的 2D box 缩放工作区：hbounds/vbounds + 垂直累加 + 源行缓存。
+  // 一次分配，内部 SRAM 优先，失败回退 PSRAM。
+  void* cover_buf = nullptr;
+  bool cover_buf_in_psram = false;
+  int* hbounds = nullptr;
+  int* vbounds = nullptr;
+  float* acc = nullptr;
+  float* src_row = nullptr;
+  if (cover != nullptr) {
+    const size_t bytes =
+        (static_cast<size_t>(copy_w) + 1 +
+         static_cast<size_t>(copy_h) + 1) * sizeof(int) +
+        static_cast<size_t>(copy_w) * sizeof(float) +
+        static_cast<size_t>(cover->src_w) * sizeof(float);
+    cover_buf = pal_internal_malloc(bytes);
+    if (cover_buf == nullptr) {
+      cover_buf = pal_psram_malloc(bytes);
+      cover_buf_in_psram = true;
+    }
+  }
+  if (luminance == nullptr || (cover != nullptr && cover_buf == nullptr)) {
+    if (cover_buf != nullptr) {
+      if (cover_buf_in_psram) pal_psram_free(cover_buf);
+      else pal_internal_free(cover_buf);
+    }
+    if (luminance != nullptr) {
+      if (luminance_in_psram) pal_psram_free(luminance);
+      else pal_internal_free(luminance);
+    }
     if (out_stage != nullptr) pal_internal_free(out_stage);
-    PAL_LOGE(TAG, "cannot allocate luminance rows (%d x %d floats)", buf_w, buf_rows);
+    PAL_LOGE(TAG, "cannot allocate raster buffers (%d x %d floats)", buf_w, buf_rows);
     return READER_ERR_NO_MEM;
+  }
+  if (cover != nullptr) {
+    char* cursor = static_cast<char*>(cover_buf);
+    hbounds = reinterpret_cast<int*>(cursor);
+    cursor += sizeof(int) * (static_cast<size_t>(copy_w) + 1);
+    vbounds = reinterpret_cast<int*>(cursor);
+    cursor += sizeof(int) * (static_cast<size_t>(copy_h) + 1);
+    acc = reinterpret_cast<float*>(cursor);
+    cursor += sizeof(float) * static_cast<size_t>(copy_w);
+    src_row = reinterpret_cast<float*>(cursor);
+    build_bounds(cover->src_x0, cover->src_w, copy_w, hbounds);
+    build_bounds(cover->src_y0, cover->src_h, copy_h, vbounds);
   }
   std::memset(luminance, 0, luminance_bytes);
 
@@ -99,9 +162,39 @@ reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_hei
   auto load_row = [&](int y, float* dst) {
     std::memset(dst, 0, static_cast<size_t>(buf_w) * sizeof(float));
     if (y >= copy_h) return;
-    source.load(source.ctx, crop_x, crop_y + y, copy_w, dst);
+    if (cover == nullptr) {
+      source.load(source.ctx, crop_x, crop_y + y, copy_w, dst);
+      for (int x = 0; x < copy_w; ++x) {
+        dst[x] = gamma_lut[static_cast<int>(clamp_float(dst[x]))];
+      }
+      return;
+    }
+    int sy0 = vbounds[y];
+    int sy1 = vbounds[y + 1];
+    if (sy1 <= sy0) {
+      sy0 = std::clamp(sy0, cover->src_y0,
+                       cover->src_y0 + cover->src_h - 1);
+      sy1 = sy0 + 1;
+    }
+    std::memset(acc, 0, static_cast<size_t>(copy_w) * sizeof(float));
+    int loaded = 0;
+    for (int sy = sy0; sy < sy1; ++sy) {
+      if (sy < 0 || sy >= src_height) continue;
+      source.load(source.ctx, cover->src_x0, sy, cover->src_w, src_row);
+      ++loaded;
+      for (int x = 0; x < copy_w; ++x) {
+        int x0 = hbounds[x] - cover->src_x0;
+        int x1 = hbounds[x + 1] - cover->src_x0;
+        x0 = std::clamp(x0, 0, cover->src_w - 1);
+        x1 = std::clamp(x1, x0 + 1, cover->src_w);
+        float sum = 0.0f;
+        for (int sx = x0; sx < x1; ++sx) sum += src_row[sx];
+        acc[x] += sum / static_cast<float>(x1 - x0);
+      }
+    }
+    const float inv = loaded > 0 ? 1.0f / static_cast<float>(loaded) : 0.0f;
     for (int x = 0; x < copy_w; ++x) {
-      dst[x] = gamma_lut[static_cast<int>(clamp_float(dst[x]))];
+      dst[x] = gamma_lut[static_cast<int>(clamp_float(acc[x] * inv))];
     }
   };
 
@@ -167,6 +260,10 @@ reader_err_t render_gray(const LumaRowSource& source, int src_width, int src_hei
     pal_psram_free(luminance);
   } else {
     pal_internal_free(luminance);
+  }
+  if (cover_buf != nullptr) {
+    if (cover_buf_in_psram) pal_psram_free(cover_buf);
+    else pal_internal_free(cover_buf);
   }
   if (out_stage != nullptr) pal_internal_free(out_stage);
   return READER_OK;

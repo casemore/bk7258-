@@ -7,7 +7,9 @@
 //   例程 SPI_Write / EPD_W21_WriteCMD / WriteDATA / ReadDATA / READBUSY
 //   -> BK7258 SPI1（大块数据走 DMA）
 //
-// 帧缓冲转换见 epd_frame_to_ram()：逻辑竖屏 480x800 -> 控制器 RAM
+// 1bpp 画面自检/清屏仍保留例程的整帧数据；正常刷新只走 TextAA 与图片灰度。
+// 原 epd_frame_to_ram() 逻辑竖屏转置随 epd_display() 一并删除。
+// 逻辑竖屏 480x800 -> 控制器 RAM
 // （RAM-X = 逻辑 y，RAM-Y = 逻辑 x，100 字节/行）。
 
 #include "epd_driver.h"
@@ -189,7 +191,6 @@ static bool s_ready = false;
 static bool s_bus_stuck = false;    /* init 期间 BUSY 一直高：屏没响应 */
 static bool s_dma_fail_logged = false;
 static reader_mutex_t s_lock = NULL;
-static epd_partial_busy_hook_t s_partial_busy_hook = NULL;
 
 /* 面板当前是否带电。TextAA 和图片通路用 0x22=0xCC 刷新，低两位不带
  * ANALOG_OFF|CLOCK_OFF，刷完保持上电；单色通路的 0xC7/0xFF 每次都自带下电。
@@ -706,8 +707,6 @@ void EPD_Part_Update(void)
     EPD_W21_WriteCMD(0x22);
     EPD_W21_WriteDATA(0xFF);
     EPD_W21_WriteCMD(0x20);
-    if (s_partial_busy_hook != NULL)
-        s_partial_busy_hook();
     Epaper_READBUSY("part_update");
 }
 
@@ -842,32 +841,6 @@ void EPD_DeepSleep(void)
 }
 
 /* ===============================================================
- * 逻辑帧 -> 控制器 RAM 顺序
- *
- * 逻辑帧：480 列 x 800 行，1bpp，MSB 在左，1=白。
- * 控制器：RAM-X = 逻辑 y（0..799，每 8 个 y 打包成一字节），
- *         RAM-Y = 逻辑 x（0..479），一行 100 字节。
- * 例程的 demo 图像本身就是这个顺序；本工程必须在入口转置。
- * =============================================================== */
-
-static void epd_frame_to_ram(const uint8_t *frame, uint8_t *ram)
-{
-    const int src_stride = EPD_WIDTH / 8;   /* 60 字节/行 */
-
-    for (int x = 0; x < EPD_WIDTH; x++) {
-        const uint8_t mask = (uint8_t)(0x80u >> (x & 7));
-        for (int y = 0; y < EPD_HEIGHT; y += 8) {
-            uint8_t value = 0;
-            for (int i = 0; i < 8; i++) {
-                if (frame[(y + i) * src_stride + (x >> 3)] & mask)
-                    value |= (uint8_t)(0x80u >> i);
-            }
-            *ram++ = value;
-        }
-    }
-}
-
-/* ===============================================================
  * 4/16 级灰度
  *
  * 数据约定：
@@ -876,10 +849,6 @@ static void epd_frame_to_ram(const uint8_t *frame, uint8_t *ram)
  * 灰度的 RAM1/RAM2 平面与单色帧一样是控制器顺序：
  *   RAM-X = 逻辑 y（100 字节/行），RAM-Y = 逻辑 x。
  * =============================================================== */
-/* 单色局刷基线：0x24/0x26 必须都是同一幅单色图。灰度刷新会破坏它，
- * 之后第一次 PARTIAL 自动升级成 FAST（见 epd_display）。 */
-static bool s_mono_baseline_valid = false;
-
 static uint8_t pack_phases(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
 {
     return (uint8_t)((a << 6) | (b << 4) | (c << 2) | d);
@@ -1083,7 +1052,6 @@ int epd_display_image_gray4(const uint8_t *frame16)
     ram_red = planes + EPD_ARRAY;
 
     leave_textaa(false);
-    s_mono_baseline_valid = false;
 
     prepare_custom_gray();
     load_gray_absolute_lut(kWaveImageGray4);
@@ -1136,10 +1104,7 @@ int epd_display_image_gray4(const uint8_t *frame16)
  * ── 为什么需要 ────────────────────────────────────────────────────
  *
  * 灰度矩阵的每一级都靠绝对剂量序列得到灰阶，它假设起点是"完全擦白"。
- * 关掉 TextAA 时这个前提天然成立：进图片通路前最后一次刷新是 1bpp 局刷
- * （EPD_Dis_PartAll 走 OTP 波形），屏上只有纯白和纯黑。
- *
- * 开了 TextAA 之后屏上有真正的中间灰 —— "保持"编码让上一屏已是目标状态的
+ * TextAA 屏上有真正的中间灰 —— "保持"编码让上一屏已是目标状态的
  * 像素完全不驱动，墨量取决于历史，各像素不一致。矩阵的 6 帧 lead-in 从"灰"
  * 起跑压不平，浅色区起点偏灰，净剂量算得对但起点错了，结果发脏/残影。
  *
@@ -1265,7 +1230,6 @@ int epd_display_gray16(const uint8_t *frame16)
     /* 先作废 TextAA 的面板/电荷历史，再开始任何控制器复位或擦屏。
      * 此后每一步都可能改变面板状态；不能等清屏完成后才宣布旧历史失效。 */
     leave_textaa(false);
-    s_mono_baseline_valid = false;
 
     /* 矩阵剂量前先走一次 1bpp FAST 白屏，建立绝对波形起点。 */
     mono_fast_clear_white();
@@ -1598,8 +1562,6 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
         return -1;
     }
 
-    s_mono_baseline_valid = false;
-
     /* 上电：只有面板确实下过电才升压（约 82ms）。
      *
      * TextAA 和图片刷新完都保持上电（s_power_on 保持 true），所以连续翻页、
@@ -1757,8 +1719,8 @@ int epd_textaa_enable(bool enabled)
     return 0;
 }
 
-/* TextAA 上屏（阅读页：2bpp 绝对灰度帧）。
- * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
+/* TextAA 上屏（阅读页：2bpp 灰度帧）。
+ * 失败返回 -1，调用方记录错误（不再有 1bpp 单色回退）。 */
 int epd_display_textaa(const uint8_t *frame2bpp)
 {
     int result;
@@ -1779,7 +1741,7 @@ int epd_display_textaa(const uint8_t *frame2bpp)
 }
 
 /* TextAA 上屏（UI：1bpp 图形层 + 2bpp 文字灰阶层）。
- * 失败返回 -1，调用方应回退到 epd_display() 单色整屏。 */
+ * 失败返回 -1，调用方记录错误（不再有 1bpp 单色回退）。 */
 int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
                             bool inverted)
 {
@@ -1819,7 +1781,6 @@ int epd_init(void)
      * FAST 波形用到的 LUT 由 EPD_Update_Fast() 自己写，不依赖
      * EPD_HW_Init_Fast()（它尾部 0x22=0x91 会额外触发一次刷屏）。 */
     s_bus_stuck = false;
-    s_mono_baseline_valid = false;
     /* 硬复位后控制器 RAM 回到默认，TextAA 记的屏上状态全部作废；
      * 电源轨也随复位回到未知，按"已下电"处理。 */
     s_power_on = false;
@@ -1843,11 +1804,6 @@ int epd_is_ready(void)
     return (s_ready && !s_bus_stuck) ? 1 : 0;
 }
 
-void epd_set_partial_busy_hook(epd_partial_busy_hook_t hook)
-{
-    s_partial_busy_hook = hook;
-}
-
 /* 显式下电（应用层用）。图片通路和 TextAA 刷新完都保持上电，只有进入图片
  * 通路时 prepare_custom_gray() 内部会先下电冷复位；这个入口保留给调试/未来
  * 休眠使用。面板没带电时是空操作。 */
@@ -1861,60 +1817,6 @@ int epd_power_down(void)
         epd_power_off(1);
     unlock();
     return 0;
-}
-
-int epd_display(const uint8_t *frame, epd_refresh_mode_t mode)
-{
-    if (!s_ready || s_bus_stuck || frame == NULL)
-        return -1;
-    if (!lock())
-        return -1;
-
-    /* 灰度刷新改写了 0x24/0x26，单色局刷基线已经不可信。此时把
-     * PARTIAL 升级成 FAST：FAST 会把同一幅图同时写进两个平面，
-     * 顺便重建基线（只多一次整屏波形）。 */
-    if (mode == EPD_REFRESH_PARTIAL && !s_mono_baseline_valid) {
-        PAL_LOGI(TAG, "no mono baseline (gray refresh); partial upgraded to fast");
-        mode = EPD_REFRESH_FAST;
-    }
-
-    /* 离开 TextAA：ink[]/charge[] 记的是"屏上实际状态"，任何别的波形刷完
-     * 就过期了。局刷（EPD_Dis_PartAll）靠 0x26 做差分，必须先把 ink 写回
-     * 0x26；FULL/FAST 自己把同一幅图写进两个平面，不需要。 */
-    leave_textaa(mode == EPD_REFRESH_PARTIAL);
-
-    /* 灰度/窗口刷新会把 0x44/0x45 改成小窗口。单色整帧波形自己不做
-     * 复位，必须先恢复全屏窗口，否则 48000 字节会写错位置。
-     * PARTIAL 的 EPD_Dis_PartAll 会硬件复位，寄存器回到默认值。 */
-    if (mode != EPD_REFRESH_PARTIAL)
-        write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
-
-    epd_frame_to_ram(frame, s_ram);
-
-    switch (mode) {
-    case EPD_REFRESH_FULL:
-        EPD_SetRAMValue_BaseMap(s_ram);         /* 0x24 + 0x26 + EPD_Update */
-        break;
-    case EPD_REFRESH_FAST:
-        EPD_SetRAMValue_BaseMap_Fast(s_ram);    /* 0x24 + 0x26 + EPD_Update_Fast */
-        break;
-    case EPD_REFRESH_PARTIAL:
-        EPD_Dis_PartAll(s_ram);                 /* 0x22 = 0xFF */
-        break;
-    default:
-        unlock();
-        return -1;
-    }
-
-    const bool failed = s_bus_stuck;
-    if (!failed) {
-        /* 0xC7 / 0xFF 都带 ANALOG_OFF|CLOCK_OFF，刷完是下电状态。 */
-        s_power_on = false;
-        if (mode != EPD_REFRESH_PARTIAL)
-            s_mono_baseline_valid = true;
-    }
-    unlock();
-    return failed ? -1 : 0;
 }
 
 int epd_clear(uint8_t value)
@@ -1931,8 +1833,6 @@ int epd_clear(uint8_t value)
         EPD_WhiteScreen_White();
     else
         EPD_WhiteScreen_Black();
-    /* 清屏只写 0x24，0x26 还是旧内容，不能当单色局刷基线。 */
-    s_mono_baseline_valid = false;
     s_power_on = false;   /* 0xC7 自带 ANALOG_OFF|CLOCK_OFF */
 
     unlock();
@@ -1974,7 +1874,6 @@ void epd_selftest(void)
 
     PAL_LOGI(TAG, "selftest: white again");
     EPD_WhiteScreen_White();
-    s_mono_baseline_valid = false;
     s_power_on = false;
 
     unlock();

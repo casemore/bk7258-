@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "image_scale.h"
 #include "pal/pal_err.h"
 
 namespace reader::bmp {
@@ -23,19 +24,23 @@ struct ImageInfo {
 // 解析头。只接受未压缩的 1/2/24-bit BMP，其它返回 READER_ERR_NOT_SUPPORTED。
 reader_err_t parse_header(const uint8_t* data, size_t size, ImageInfo& info);
 
-// 1-bit BMP -> 1bpp 逻辑帧（480x800，stride = frame_width / 8）。
+// 1-bit BMP -> 灰度帧 frame16（每像素 1 字节，0=黑 15=白）。
+// 不再输出 1bpp 逻辑帧：所有图像统一走灰度波形通路。
 reader_err_t render_1bit(const uint8_t* file, size_t file_size, const ImageInfo& info,
-                         uint8_t* frame, int frame_width, int frame_height);
+                         uint8_t* frame16, int frame_width, int frame_height,
+                         image::ImageFit fit = image::ImageFit::Fill);
 
 // 2-bit BMP -> 2bpp 灰度帧（4 像素/字节，MSB 在前，0=黑 3=白）。
 reader_err_t render_2bit(const uint8_t* file, size_t file_size, const ImageInfo& info,
-                         uint8_t* frame2, int frame_width, int frame_height);
+                         uint8_t* frame2, int frame_width, int frame_height,
+                         image::ImageFit fit = image::ImageFit::Fill);
 
 // 24-bit BMP -> 按 levels（4/16）直接误差扩散的灰度帧（每像素 1 字节；
 // 0=黑 15=白，4 级值域为 0/5/10/15）。
 reader_err_t render_24bit_gray(const uint8_t* file, size_t file_size,
                                const ImageInfo& info, uint8_t* frame16,
                                int frame_width, int frame_height, int levels,
-                               bool floyd_steinberg, float gamma);
+                               bool floyd_steinberg, float gamma,
+                               image::ImageFit fit = image::ImageFit::Fill);
 
 }  // namespace reader::bmp

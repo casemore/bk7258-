@@ -70,7 +70,9 @@ int chapter_row_pitch();     // 行距（行高 + 行间距）
 int chapter_content_bottom();
 int chapter_row_at_y(int y, int first, int item_count);
 
-int settings_row_at_y(int y);
+// category < 0 命中分类列表（阅读/图片/显示）；0..2 命中进入后的选项行。
+// 返回的是当前页内的行号，越界/空白区域返回 -1。
+int settings_row_at_y(int y, int category);
 
 int reader_top_bar_height();
 int reader_bottom_bar_height();

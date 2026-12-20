@@ -23,6 +23,7 @@ reader_err_t StateMachine::start() {
   state_ = State::MainMenu;
   menu_item_ = MenuItem::TxtReading;
   settings_selected_ = 0;
+  settings_category_ = -1;
   PAL_LOGI(TAG, "state=main menu");
   browser_.open(SD_MOUNT_POINT);
   return READER_OK;
@@ -34,6 +35,10 @@ void StateMachine::enter(State state) {
     jump_target_chapter_ = -1;
     jump_selected_ = 0;
     jump_first_ = 0;
+  }
+  if (state == State::Settings) {
+    settings_category_ = -1;
+    settings_selected_ = 0;
   }
   PAL_LOGI(TAG, "state=%u", static_cast<unsigned>(state));
 }
@@ -79,106 +84,123 @@ void StateMachine::handle_main_menu(const input::Event& event) {
 }
 
 void StateMachine::handle_settings(const input::Event& event) {
-  constexpr int kItemCount = 9;  // Face, GrayAA, Image16, Dither, Gamma, Invert, Progress, Separator, Back
+  const int row_count = settings_page_row_count(settings_category_);
   if (is(input::Button::Up, input::EventType::Release, event)) {
-    settings_selected_ = ((settings_selected_ + kItemCount) - 1) % kItemCount;
+    settings_selected_ = ((settings_selected_ + row_count) - 1) % row_count;
     PAL_LOGI(TAG, "settings selection=%d", settings_selected_);
   } else if (is(input::Button::Down, input::EventType::Release, event)) {
-    settings_selected_ = (settings_selected_ + 1) % kItemCount;
+    settings_selected_ = (settings_selected_ + 1) % row_count;
     PAL_LOGI(TAG, "settings selection=%d", settings_selected_);
   } else if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
-    settings_selected_ = 0;
-    enter(State::MainMenu);
-  } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
-    if (settings_selected_ == 0) {
-      // Cycle SD fonts; retain embedded serif/sans fallback if none are installed.
-      reader_err_t result = font::select_next_font();
-      if (result == READER_ERR_NOT_FOUND)
-        result = font::set_font(font::Face::Serif, 32);
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: selected font %s (%u bpp)", font::current_font_name(),
-                 static_cast<unsigned>(font::body_font_bpp()));
-        if (display::reader_gray_antialias() && !font::body_font_is_gray4()) {
-          PAL_LOGW(TAG, "reader gray antialias is enabled but the selected font is 1bpp");
-        }
-      } else {
-        PAL_LOGW(TAG, "settings: failed to select next font: %s", reader_err_name(result));
-      }
-    } else if (settings_selected_ == 1) {
-      const reader_err_t result = display::toggle_reader_gray_antialias();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        const uint8_t required_bpp = display::reader_gray_antialias() ? 2 : 1;
-        const reader_err_t font_result = font::set_required_bpp(required_bpp);
-        PAL_LOGI(TAG, "settings: reader gray antialias=%d (font rotation: %u bpp)",
-                 display::reader_gray_antialias(), static_cast<unsigned>(required_bpp));
-        if (font_result == READER_ERR_NOT_FOUND) {
-          PAL_LOGW(TAG, "no %u bpp font installed; current font remains active",
-                   static_cast<unsigned>(required_bpp));
-        } else if (font_result != READER_OK) {
-          PAL_LOGW(TAG, "cannot switch to %u bpp font: %s",
-                   static_cast<unsigned>(required_bpp), reader_err_name(font_result));
-        }
-      } else {
-        PAL_LOGW(TAG, "settings: failed to toggle gray antialias: %s",
-                 reader_err_name(result));
-      }
-    } else if (settings_selected_ == 2) {
-      const reader_err_t result = display::toggle_image_gray16();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: image_gray16=%d", display::image_gray16());
-      }
-    } else if (settings_selected_ == 3) {
-      const reader_err_t result = display::toggle_image_floyd_dither();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: image dither=%s",
-                 display::image_floyd_dither() ? "Floyd-Steinberg" : "Atkinson");
-      } else {
-        PAL_LOGW(TAG, "settings: failed to toggle image dither: %s",
-                 reader_err_name(result));
-      }
-    } else if (settings_selected_ == 4) {
-      // Cycle image gamma 1.0 -> 3.0 in 0.2 steps, wrapping back to 1.0.
-      const reader_err_t result = display::cycle_image_gamma();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: image gamma=%.1f", display::image_gamma());
-      } else {
-        PAL_LOGW(TAG, "settings: failed to cycle image gamma: %s", reader_err_name(result));
-      }
-    } else if (settings_selected_ == 5) {
-      const reader_err_t result = display::toggle_inverted();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: inverted=%d", display::inverted());
-      } else {
-        PAL_LOGW(TAG, "settings: failed to toggle inversion: %s", reader_err_name(result));
-      }
-    } else if (settings_selected_ == 6) {
-      // Toggle progress bar
-      const reader_err_t result = display::toggle_show_progress_bar();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: progress_bar=%d", display::show_progress_bar());
-      } else {
-        PAL_LOGW(TAG, "settings: failed to toggle progress bar: %s", reader_err_name(result));
-      }
-    } else if (settings_selected_ == 7) {
-      // Toggle separator
-      const reader_err_t result = display::toggle_show_separator();
-      if (result == READER_OK) {
-        settings_changed_ = true;
-        PAL_LOGI(TAG, "settings: separator=%d", display::show_separator());
-      } else {
-        PAL_LOGW(TAG, "settings: failed to toggle separator: %s", reader_err_name(result));
-      }
-    } else if (settings_selected_ == 8) {
-      // Back
+    if (settings_category_ >= 0) {
+      // 子页返回分类列表，光标停在刚退出的分类上。
+      settings_selected_ = settings_category_;
+      settings_category_ = -1;
+      PAL_LOGI(TAG, "settings back to categories");
+    } else {
       settings_selected_ = 0;
       enter(State::MainMenu);
+    }
+  } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
+    if (settings_category_ < 0) {
+      if (settings_selected_ >= 0 && settings_selected_ < settings_category_count()) {
+        settings_category_ = settings_selected_;
+        settings_selected_ = 0;
+        PAL_LOGI(TAG, "settings enter category=%d", settings_category_);
+      }
+      return;
+    }
+    const SettingsCategory category =
+        static_cast<SettingsCategory>(settings_category_);
+    if (category == SettingsCategory::Reading) {
+      if (settings_selected_ == 0) {
+        // Cycle SD fonts; retain embedded serif/sans fallback if none installed.
+        reader_err_t result = font::select_next_font();
+        if (result == READER_ERR_NOT_FOUND)
+          result = font::set_font(font::Face::Serif, 32);
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: selected font %s (%u bpp)", font::current_font_name(),
+                   static_cast<unsigned>(font::body_font_bpp()));
+          if (!font::body_font_is_gray4()) {
+            PAL_LOGW(TAG, "selected font has no gray coverage; TextAA will render it as mono");
+          }
+        } else {
+          PAL_LOGW(TAG, "settings: failed to select next font: %s", reader_err_name(result));
+        }
+      }
+    } else if (category == SettingsCategory::Image) {
+      if (settings_selected_ == 0) {
+        const reader_err_t result = display::toggle_image_gray16();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: image_gray16=%d", display::image_gray16());
+        }
+      } else if (settings_selected_ == 1) {
+        const reader_err_t result = display::toggle_epub_image_gray16();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: epub_image_gray16=%d",
+                   display::epub_image_gray16());
+        }
+      } else if (settings_selected_ == 2) {
+        const reader_err_t result = display::toggle_image_fit();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: image_fit=%s",
+                   display::image_fit() == reader::image::ImageFit::Contain
+                       ? "contain" : "fill");
+        } else {
+          PAL_LOGW(TAG, "settings: failed to toggle image fit: %s",
+                   reader_err_name(result));
+        }
+      } else if (settings_selected_ == 3) {
+        const reader_err_t result = display::toggle_epub_image_fit();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: epub_image_fit=%s",
+                   display::epub_image_fit() == reader::image::ImageFit::Contain
+                       ? "contain" : "fill");
+        } else {
+          PAL_LOGW(TAG, "settings: failed to toggle epub image fit: %s",
+                   reader_err_name(result));
+        }
+      } else if (settings_selected_ == 4) {
+        const reader_err_t result = display::toggle_image_floyd_dither();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: image dither=%s",
+                   display::image_floyd_dither() ? "Floyd-Steinberg" : "Atkinson");
+        } else {
+          PAL_LOGW(TAG, "settings: failed to toggle image dither: %s",
+                   reader_err_name(result));
+        }
+      } else if (settings_selected_ == 5) {
+        // Cycle image gamma 1.0 -> 3.0 in 0.2 steps, wrapping back to 1.0.
+        const reader_err_t result = display::cycle_image_gamma();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: image gamma=%.1f", display::image_gamma());
+        } else {
+          PAL_LOGW(TAG, "settings: failed to cycle image gamma: %s", reader_err_name(result));
+        }
+      }
+    } else if (category == SettingsCategory::Display) {
+      if (settings_selected_ == 0) {
+        const reader_err_t result = display::toggle_inverted();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: inverted=%d", display::inverted());
+        } else {
+          PAL_LOGW(TAG, "settings: failed to toggle inversion: %s", reader_err_name(result));
+        }
+      } else if (settings_selected_ == 1) {
+        const reader_err_t result = display::toggle_show_progress_bar();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: progress_bar=%d", display::show_progress_bar());
+        } else {
+          PAL_LOGW(TAG, "settings: failed to toggle progress bar: %s", reader_err_name(result));
+        }
+      } else if (settings_selected_ == 2) {
+        const reader_err_t result = display::toggle_show_separator();
+        if (result == READER_OK) {
+          PAL_LOGI(TAG, "settings: separator=%d", display::show_separator());
+        } else {
+          PAL_LOGW(TAG, "settings: failed to toggle separator: %s", reader_err_name(result));
+        }
+      }
     }
   }
 }

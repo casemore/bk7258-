@@ -10,6 +10,10 @@
 
 namespace reader::image {
 
+// 图片显示方式：Fill = 当前填充（cover 到页面、居中裁剪、绝不放大）；
+// Contain = 缩放完整显示（只缩小不放大、居中留白，整张图都在页面内）。
+enum class ImageFit : uint8_t { Fill = 0, Contain = 1 };
+
 // cover 几何：填满页面后居中裁剪；两边都装得下时 1:1 不放大、居中留白。
 // 只有一轴溢出时按较大的缩放比贴合
 // （此时另一轴可能被放大，例如 400x2000 的竖长图进 480x800）。
@@ -36,6 +40,9 @@ Cover compute_contain(int src_w, int src_h, int page_w, int page_h);
 // 但绝不放大。能填满就居中裁掉超出部分；某一轴装不下就留白。
 // 与 compute_cover 的区别：不会为了填满而把小图/窄图放大。
 Cover compute_fill(int src_w, int src_h, int page_w, int page_h);
+
+// 按显示方式选择几何（Fill -> compute_fill，Contain -> compute_contain）。
+Cover compute_fit(ImageFit fit, int src_w, int src_h, int page_w, int page_h);
 
 // bounds[i] = src_begin + i * src_count / dst_count，长度 dst_count + 1。
 // 目标像素 i 取源区间 [bounds[i], bounds[i+1]) 的 box 平均；

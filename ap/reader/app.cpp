@@ -67,23 +67,20 @@ uint8_t* g_gray_frame = nullptr;
  * 文字的灰阶信息单独画到这里。上屏时两层合成 TextAA 输入：
  *   base = g_frame（1bpp，含图形 + 阈值化文字）
  *   gray = 本层（文字的完整灰阶）
- * 只有 AA 开启时才分配。 */
+ * TextAA 现在是唯一显示刷新路径，始终分配。 */
 uint8_t* g_ui_gray = nullptr;
 
 /* 图片查看器当前显示的文件，避免每次按键都重解码同一张图。 */
 std::string g_image_path;
 
-/* 灰度/单色两套“已上屏”记录。只有一种模式有效：另一种上屏后前一套
- * 记录作废，否则内容没变会被误判成可以跳过刷新。
+/* 两种 TextAA 画面的“已上屏”记录：UI 双平面画面（g_frame + g_ui_gray）与
+ * 阅读页 2bpp 画面（g_gray_frame）。切换到另一种画面时另一套记录作废，
+ * 否则内容没变会被误判成可以跳过刷新。
  * g_presented / g_presented_hash 定义在下面"上屏策略"段。 */
 bool g_gray_presented = false;
 uint32_t g_gray_presented_hash = 0;
 extern bool g_presented;
 extern uint32_t g_presented_hash;
-
-/* reclaim_gray_buffers() 为了给大字体腾出连续块，释放过 TextAA 平面和
- * UI 灰阶层。字体加载完之后要按当前设置补回来。 */
-bool g_aa_buffers_reclaimed = false;
 
 reader_err_t ensure_gray_frame() {
   if (g_gray_frame != nullptr) return READER_OK;
@@ -124,33 +121,26 @@ void release_ui_gray() {
   }
 }
 
-/* AA 是否真的可用：设置开了，且两层缓冲都分配成功。
- * 分配失败时 apply_aa_setting() 会把设置关掉，这里只是二次确认。 */
-bool aa_buffers_ready() {
-  return reader::display::reader_gray_antialias() && g_ui_gray != nullptr;
-}
-
-/* 「灰度抗锯齿」= TextAA 开关。开启时分配 TextAA 的 13 个平面（624 KB）+
- * UI 灰阶层（96 KB），关闭时全部释放。分配失败则保持 AA 关闭（回退 1bpp
- * 单色），绝不影响阅读。 */
-bool apply_aa_setting(bool enabled) {
-  if (enabled) {
-    if (epd_textaa_enable(true) != 0 || ensure_ui_gray() != READER_OK) {
-      PAL_LOGE(TAG, "cannot allocate AA buffers; AA stays off");
-      epd_textaa_enable(false);
-      release_ui_gray();
-      reader::display::set_reader_gray_antialias(false);
-      return false;
-    }
-  } else {
-    epd_textaa_enable(false);
-    release_ui_gray();
+/* TextAA 是唯一刷新路径。确保 13 个 TextAA 平面（624 KB）与 UI 灰阶层
+ * （96 KB）已分配；字体加载/切换时的 reclaim_gray_buffers() 可能释放过。 */
+bool ensure_textaa_active() {
+  const bool was_inactive = (g_ui_gray == nullptr);
+  if (epd_textaa_enable(true) != 0) {
+    PAL_LOGE(TAG, "cannot allocate TextAA planes");
+    return false;
   }
-  g_presented = false;      /* 波形换了，屏上内容与缓存记录无关 */
-  g_presented_hash = 0;
-  g_gray_presented = false;
-  g_gray_presented_hash = 0;
-  return reader::display::set_reader_gray_antialias(enabled) == READER_OK;
+  if (ensure_ui_gray() != READER_OK) {
+    PAL_LOGE(TAG, "cannot allocate UI gray layer");
+    epd_textaa_enable(false);
+    return false;
+  }
+  if (was_inactive) {
+    g_presented = false;
+    g_presented_hash = 0;
+    g_gray_presented = false;
+    g_gray_presented_hash = 0;
+  }
+  return true;
 }
 
 /* 可安全回收的大块。给字体 PSRAM 分配失败时使用；不碰阅读会话/索引。
@@ -166,7 +156,7 @@ bool apply_aa_setting(bool enabled) {
  * 卡在堆中间的就是这三个常驻块：TextAA 平面 624 KB + UI 灰阶层 96 KB
  * + u8g2 tile 48 KB = 768 KB（与 free 的差值 773 KB 精确吻合，差 5 KB
  * 是块头）。tile 缓冲是 u8g2 后端常驻的，动不了；另外两个是纯派生状态，
- * 释放后由 apply_pending_actions() 里的 apply_aa_setting() 重建。
+ * 释放后由 render_current() 的 ensure_textaa_active() 重建。
  *
  * 字体切换发生在设置页（屏幕上是 UI 画面，不是阅读页），此刻释放 TextAA
  * 平面不会丢任何东西：textaa_invalidate() 本来就在每次非 TextAA 刷屏后
@@ -175,8 +165,6 @@ void reclaim_gray_buffers() {
   release_gray_frame();
   release_ui_gray();
   epd_textaa_enable(false);
-  /* 记下来：字体加载完之后 apply_pending_actions() 要把 AA 缓冲补回来。 */
-  g_aa_buffers_reclaimed = true;
 }
 
 uint32_t gray_frame_checksum() {
@@ -206,15 +194,9 @@ void release_reader_working_set() {
  * 启动期间必须挡住，否则会和首屏刷新并发操作 g_ui / EPD。 */
 bool g_ui_ready = false;
 
-/* 1bpp 帧缓冲：480x800 / 8 = 48000 字节。放静态区，避免 PSRAM 碎片影响。
- * ESP 版用 std::array，这里保留同样的写法。 */
+/* UI 的 1bpp 图形/阈值层：480x800 / 8 = 48000 字节。TextAA UI 上屏时与
+ * g_ui_gray 合成两个输入平面；普通阅读页不再使用它。 */
 uint8_t g_frame[EPD_BUFFER_SIZE];
-/* 预渲染的下一页 1bpp 帧；只在 Reader 纯文本页使用。 */
-uint8_t g_prefetch_frame[EPD_BUFFER_SIZE];
-bool g_prefetch_valid = false;
-bool g_use_prefetch_frame = false;
-uint32_t g_prefetch_page = 0;
-std::string g_prefetch_text;
 
 reader::ui::Frame frame_view() {
   return reader::ui::Frame{g_frame, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 8};
@@ -314,29 +296,27 @@ void present_frame() {
   epd_refresh_mode_t mode = g_next_refresh;
   g_next_refresh = EPD_REFRESH_PARTIAL;  /* 后续界面小改动默认走局部刷新 */
 
-  /* 内容没变就跳过——但只对局刷成立：FAST 是用户显式清残影，即使画面
+   /* 内容没变就跳过——但只对局刷成立：FAST 是用户显式清残影，即使画面
    * 一个像素都没变也必须真的刷一次，否则残影清不掉。
-   * AA 开启时也一样：TextAA 靠电荷跟踪决定哪些像素不驱动，跳过一次就少
-   * 一次放电荷的机会，所以同样只在 PARTIAL 下跳过。 */
+   * TextAA 靠电荷跟踪决定哪些像素不驱动，跳过一次就少一次放电荷的机会，
+   * 所以同样只在 PARTIAL 下跳过。 */
   if (g_presented && hash == g_presented_hash && mode == EPD_REFRESH_PARTIAL) {
     PAL_LOGI(TAG, "frame unchanged; skipping EPD refresh");
     end_input_timing();   /* 没有实际刷屏，但这次输入到此结束 */
     return;
   }
 
-  int ret;
-  if (aa_buffers_ready()) {
-    /* AA 开启：UI 文字也走 TextAA。1bpp 图形层 + 2bpp 文字灰阶层合成。 */
-    ret = epd_display_textaa_dual(g_frame, g_ui_gray, reader::display::inverted());
-    if (ret != 0) {
-      PAL_LOGW(TAG, "text aa (ui) failed (%d); falling back to mono", ret);
-      ret = epd_display(g_frame, mode);
-    }
-  } else {
-    ret = epd_display(g_frame, mode);
+  if (g_ui_gray == nullptr) {
+    PAL_LOGE(TAG, "UI gray layer missing; cannot refresh");
+    end_input_timing();
+    return;
   }
+  /* UI 文字固定走 TextAA：1bpp 图形层 + 2bpp 文字灰阶层合成。 */
+  const int ret =
+      epd_display_textaa_dual(g_frame, g_ui_gray, reader::display::inverted());
   if (ret != 0) {
-    PAL_LOGE(TAG, "epd_display(mode=%d) failed: %d", static_cast<int>(mode), ret);
+    PAL_LOGE(TAG, "epd_display_textaa_dual failed: %d (mode=%d)", ret,
+             static_cast<int>(mode));
     end_input_timing();
     return;
   }
@@ -347,8 +327,7 @@ void present_frame() {
   end_input_timing();
 }
 
-/* 阅读页上屏：TextAA 是唯一的文字抗锯齿路径（4 级灰度阅读路径已删除）。
- * 失败不静默吞掉——回退到 1bpp 单色整屏，保证用户至少能看清字。 */
+/* 阅读页上屏：TextAA 是唯一的文字刷新路径（1bpp 单色回退已删除）。 */
 void present_gray(bool cleanup) {
   if (!epd_is_ready() || g_gray_frame == nullptr) return;
   if (g_present_batch_depth > 0) return;
@@ -363,27 +342,23 @@ void present_gray(bool cleanup) {
     return;
   }
 
-  int ret = epd_display_textaa(g_gray_frame);
+  const int ret = epd_display_textaa(g_gray_frame);
   if (ret != 0) {
-    PAL_LOGE(TAG, "text aa refresh failed (%d); falling back to mono", ret);
-    ret = epd_display(g_frame, EPD_REFRESH_FAST);
-    if (ret != 0) {
-      PAL_LOGE(TAG, "mono fallback failed: %d", ret);
-      end_input_timing();
-      return;
-    }
+    PAL_LOGE(TAG, "text aa refresh failed: %d", ret);
+    end_input_timing();
+    return;
   }
   g_gray_presented = true;
   g_gray_presented_hash = hash;
-  g_presented = false;  /* 单色基线已失效，下一次单色刷新由驱动升级为 FAST */
+  g_presented = false;  /* UI 双平面画面已不在屏上 */
   end_input_timing();
 }
 
 /* ── EPUB 缓存 / 插图 ─────────────────────────────────────────
  *
  * 打开 .epub 时把正文和插图解到 SD 的 .reader_cache 里，之后按普通文本
- * 阅读；图片页按设置走 4/16 级灰度帧，直接 epd_display_image_gray4() /
- * epd_display_gray16()。
+ * 阅读；插图页按“小说插图”设置走 4/16 级灰度帧，直接
+ * epd_display_image_gray4() / epd_display_gray16()。
  * frame16 384 KB 常驻 PSRAM：翻回上一张图不用重新解码，也不参与字体
  * 回收（回收钩子只清 2bpp 灰度帧和驱动 shadow）。
  */
@@ -457,7 +432,7 @@ std::string epub_image_path(uint32_t index, uint8_t& kind) {
 bool show_epub_image_page(uint32_t index, bool force) {
   const reader_err_t frame_result = ensure_frame16();
   if (frame_result != READER_OK) return false;
-  const int levels = reader::display::image_gray16() ? 16 : 4;
+  const int levels = reader::display::epub_image_gray16() ? 16 : 4;
 
   if (g_epub_image_shown == index && g_epub_image_levels == levels && !force)
     return true;
@@ -476,7 +451,8 @@ bool show_epub_image_page(uint32_t index, bool force) {
   const std::string path = epub_image_path(index, kind);
   const reader_err_t result = reader::epub::render_image_file(
       path.c_str(), kind, g_frame16, EPD_WIDTH, EPD_HEIGHT, levels,
-      reader::display::image_floyd_dither(), reader::display::image_gamma());
+      reader::display::image_floyd_dither(), reader::display::image_gamma(),
+      reader::display::epub_image_fit());
   if (result != READER_OK) {
     PAL_LOGW(TAG, "cannot render EPUB image %u (%s): %s",
              static_cast<unsigned>(index), path.c_str(), reader_err_name(result));
@@ -492,7 +468,7 @@ bool show_epub_image_page(uint32_t index, bool force) {
     }
   }
   g_next_refresh = EPD_REFRESH_PARTIAL;
-  g_presented = false;      /* 单色基线已失效 */
+  g_presented = false;      /* UI 双平面画面已不在屏上 */
   g_gray_presented = false; /* 2bpp 帧不再在屏上 */
   g_epub_image_levels = levels;
   g_epub_image_shown = index;
@@ -535,13 +511,11 @@ std::vector<std::string_view> browser_names(reader::ui::StateMachine& ui) {
  * render_current() 会照常把正文画进帧缓冲并上屏，提示页自然被替换掉。 */
 void show_busy_dialog() {
   const reader::ui::Frame frame = frame_view();
-  /* AA 开启时 UI 文字也画在灰阶层上，否则提示页会缺字。
-   * 这里保存并恢复原指针：本函数是在 render_current() 的 UiGrayScope
-   * 作用域里被调用的，无条件置 nullptr 会让外层作用域析构时留下的状态
-   * 与预期不符，AA 开启时正文文字会丢。 */
+  /* 提示页文字也画在 UI 灰阶层上。本函数在 render_current() 的
+   * UiGrayScope 作用域里调用，绘制完恢复外层指针。 */
   reader::ui::GrayFrame ui_gray{g_ui_gray, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 4};
   reader::ui::GrayFrame* const previous = reader::ui::ui_gray_target();
-  reader::ui::set_ui_gray_target(aa_buffers_ready() ? &ui_gray : nullptr);
+  reader::ui::set_ui_gray_target(g_ui_gray != nullptr ? &ui_gray : nullptr);
   reader::ui::render_indexing_dialog(frame);
   reader::ui::set_ui_gray_target(previous);
 
@@ -660,8 +634,8 @@ bool open_selected_book(reader::ui::StateMachine& ui) {
 
 /* 解码并显示一张 BMP（1/2/24-bit）。
  *
- * 1-bit  -> 单色帧，FAST 整屏刷新。
- * 2-bit  -> 原生 4 级灰度帧，直接走阅读页的 4 级灰度波形。
+ * 1-bit  -> 转为 frame16（0/15），与 JPEG 一样走图片灰度波形。
+ * 2-bit  -> 原生 2bpp 灰度帧，走 TextAA 灰度波形。
  * 24-bit -> 按设置直接误差扩散到 4 或 16 级；4 级走 X4 单次激活波形，
  *           16 级走校准矩阵波形（慢，质量最好）。 */
 reader_err_t show_bmp_image(const std::string& path) {
@@ -702,18 +676,25 @@ reader_err_t show_bmp_image(const std::string& path) {
            info.width, info.height, static_cast<unsigned>(info.bpp), info.bottom_up);
 
   if (info.bpp == 1) {
-    reader::ui::clear(frame_view(), true);
-    err = reader::bmp::render_1bit(data, file_size, info, g_frame,
-                                   EPD_WIDTH, EPD_HEIGHT);
+    err = ensure_frame16();
+    const int levels = reader::display::image_gray16() ? 16 : 4;
     if (err == READER_OK) {
-      g_next_refresh = EPD_REFRESH_FAST;
-      present_frame();
+      err = reader::bmp::render_1bit(data, file_size, info, g_frame16,
+                                     EPD_WIDTH, EPD_HEIGHT,
+                                     reader::display::image_fit());
     }
+    if (err == READER_OK) {
+      const int ret = display_gray_frame(g_frame16, levels);
+      err = (ret == 0) ? READER_OK : READER_FAIL;
+    }
+    g_presented = false;
+    g_gray_presented = false;
   } else if (info.bpp == 2) {
     err = ensure_gray_frame();
     if (err == READER_OK) {
       err = reader::bmp::render_2bit(data, file_size, info, g_gray_frame,
-                                     EPD_WIDTH, EPD_HEIGHT);
+                                     EPD_WIDTH, EPD_HEIGHT,
+                                     reader::display::image_fit());
     }
     if (err == READER_OK) {
       /* 强制整屏灰度：图片和上一页文字没有任何可复用的基线。 */
@@ -729,7 +710,8 @@ reader_err_t show_bmp_image(const std::string& path) {
     const int levels = reader::display::image_gray16() ? 16 : 4;
     err = reader::bmp::render_24bit_gray(
         data, file_size, info, frame16, EPD_WIDTH, EPD_HEIGHT, levels,
-        reader::display::image_floyd_dither(), reader::display::image_gamma());
+        reader::display::image_floyd_dither(), reader::display::image_gamma(),
+        reader::display::image_fit());
     if (err == READER_OK) {
       const int ret = display_gray_frame(frame16, levels);
       err = (ret == 0) ? READER_OK : READER_FAIL;
@@ -766,7 +748,7 @@ reader_err_t show_jpeg_image(const std::string& path) {
   const reader_err_t err = reader::epub::render_image_file(
       path.c_str(), reader::epub::kImageJpeg, g_frame16, EPD_WIDTH, EPD_HEIGHT,
       levels, reader::display::image_floyd_dither(),
-      reader::display::image_gamma());
+      reader::display::image_gamma(), reader::display::image_fit());
   if (err != READER_OK) {
     PAL_LOGE(TAG, "cannot render JPEG %s: %s", path.c_str(),
              reader_err_name(err));
@@ -793,71 +775,6 @@ reader_err_t show_image_file(const std::string& path,
   return show_bmp_image(path);
 }
 
-void invalidate_prefetch() {
-  g_prefetch_valid = false;
-  g_use_prefetch_frame = false;
-  g_prefetch_text.clear();
-}
-
-/* 空闲时预读并预渲染下一页。只处理 1bpp 纯文本页；灰度抗锯齿、
- * EPUB 插图页和边界页都跳过。这样下一次 +1 翻页可直接提交正文 +
- * 复用帧，省掉 read_page + layout + 画字的时间。 */
-void prefetch_next_reader_page() {
-  if (!g_ui_ready || g_present_batch_depth > 0 ||
-      g_ui.state() != reader::ui::State::Reader || !g_session.is_open()) {
-    return;
-  }
-  if (reader::display::reader_gray_antialias()) return;
-
-  if (g_session.explicit_markers()) {
-    uint32_t image_index = 0;
-    if (reader::epub::page_image_index(g_session.text(), image_index)) {
-      invalidate_prefetch();
-      return;
-    }
-  }
-
-  const uint32_t next = g_session.page() + 1;
-  if (next >= g_session.page_count()) {
-    invalidate_prefetch();
-    return;
-  }
-  if (g_prefetch_valid && g_prefetch_page == next) return;
-
-  const uint32_t prefetch_start = pal_now_ms();
-  std::string next_text;
-  if (g_session.preview_page(next, next_text) != READER_OK) return;
-
-  if (g_session.explicit_markers()) {
-    uint32_t image_index = 0;
-    if (reader::epub::page_image_index(next_text, image_index)) {
-      invalidate_prefetch();
-      return;
-    }
-  }
-
-  reader::ui::Frame prefetch{g_prefetch_frame, EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 8};
-  reader::ui::clear(prefetch);
-  if (reader::ui::render_reader_page(prefetch, g_session.path(), next_text, next,
-                                     g_session.page_count(),
-                                     g_session.explicit_markers()) != READER_OK) {
-    invalidate_prefetch();
-    return;
-  }
-
-  g_prefetch_text = std::move(next_text);
-  g_prefetch_page = next;
-  g_prefetch_valid = true;
-  PAL_LOGI(TAG, "prefetched reader page %u/%u in %u ms", (unsigned)(next + 1),
-           (unsigned)g_session.page_count(),
-           (unsigned)(pal_now_ms() - prefetch_start));
-}
-
-/* EPD 局刷在 BUSY 等待期间回调：把预渲染塞进这段本来空闲的 500ms。 */
-extern "C" void reader_prefetch_busy_hook() {
-  prefetch_next_reader_page();
-}
-
 /* render_current() 期间挂上 UI 灰阶层。无论从哪条路径返回（正常上屏、
  * 图片页直接上屏、渲染失败、状态没有渲染器…）都必须在析构时清掉，否则
  * ui_renderer.cpp 里的全局指针会指向已经出作用域的栈对象。 */
@@ -872,26 +789,15 @@ struct UiGrayScope {
 
 /* 把当前状态渲染进帧缓冲，打印校验和。 */
 void render_current(reader::ui::StateMachine& ui) {
-  if (g_use_prefetch_frame) {
-    g_use_prefetch_frame = false;
-    if (ui.state() == reader::ui::State::Reader && !aa_buffers_ready()) {
-      /* 预渲染帧只有 1bpp 图形层，没有配对的灰阶层：AA 开启时不能直接提交
-       * （prefetch_next_reader_page() 在 AA 开启时本来就不预渲染，这里只是
-       * 防御设置中途切换的情况），退回正常渲染。 */
-      std::memcpy(g_frame, g_prefetch_frame, sizeof(g_frame));
-      present_frame();
-      prefetch_next_reader_page();
-      return;
-    }
-    invalidate_prefetch();
-  }
+  /* TextAA 是唯一刷新路径；字体加载/切换后这里负责补回被回收的缓冲。 */
+  if (!ensure_textaa_active()) return;
   const reader::ui::Frame frame = frame_view();
 
-  /* UI 灰阶层：AA 开启时文字额外画一份 2bpp 灰阶，图形仍只进 1bpp 层。
+  /* UI 灰阶层：文字额外画一份 2bpp 灰阶，图形仍只进 1bpp 层。
    * 必须在 clear() 之前挂上 —— clear() 要同步清两层。 */
   reader::ui::GrayFrame ui_gray{g_ui_gray, EPD_WIDTH, EPD_HEIGHT,
                                  EPD_WIDTH / 4};
-  const UiGrayScope gray_scope(aa_buffers_ready() ? &ui_gray : nullptr);
+  const UiGrayScope gray_scope(&ui_gray);
 
   reader::ui::clear(frame);
 
@@ -943,34 +849,31 @@ void render_current(reader::ui::StateMachine& ui) {
         }
         g_epub_image_shown = 0xffffffffu;
       }
-      /* 阅读页走 2bpp TextAA 路径。1bpp 字库没有灰度覆盖，直接走单色。 */
-      if (reader::display::reader_gray_antialias() &&
-          reader::font::body_font_is_gray4()) {
-        if (ensure_gray_frame() == READER_OK) {
-          const reader::ui::GrayFrame gray_frame{g_gray_frame, EPD_WIDTH, EPD_HEIGHT,
-                                                 EPD_WIDTH / 4};
-          result = reader::ui::render_reader_page_gray4(
-              gray_frame, g_session.path(), g_session.text(),
-              static_cast<int>(g_session.page()),
-              static_cast<int>(g_session.page_count()),
-              g_session.explicit_markers());
-          if (result == READER_OK) {
-            PAL_LOGI(TAG, "rendered reader (textaa) page %u/%u",
-                     static_cast<unsigned>(g_session.page()),
-                     static_cast<unsigned>(g_session.page_count()));
-            present_gray(false);
-            return;
-          }
-          PAL_LOGW(TAG, "textaa render failed: %s; using mono page",
-                   reader_err_name(result));
+      /* 阅读页固定走 2bpp TextAA 灰阶渲染。内置 1bpp 保底字库也在这条
+       * 路径里按 0/3 两级画进灰度帧，不再回退到 1bpp 阅读页。 */
+      {
+        const reader_err_t frame_ready = ensure_gray_frame();
+        if (frame_ready != READER_OK) {
+          result = frame_ready;
+          break;
         }
+        const reader::ui::GrayFrame gray_frame{g_gray_frame, EPD_WIDTH, EPD_HEIGHT,
+                                               EPD_WIDTH / 4};
+        result = reader::ui::render_reader_page_gray4(
+            gray_frame, g_session.path(), g_session.text(),
+            static_cast<int>(g_session.page()),
+            static_cast<int>(g_session.page_count()),
+            g_session.explicit_markers());
+        if (result != READER_OK) {
+          PAL_LOGE(TAG, "textaa render failed: %s", reader_err_name(result));
+          break;
+        }
+        PAL_LOGI(TAG, "rendered reader (textaa) page %u/%u",
+                 static_cast<unsigned>(g_session.page()),
+                 static_cast<unsigned>(g_session.page_count()));
+        present_gray(false);
+        return;
       }
-      result = reader::ui::render_reader_page(frame, g_session.path(),
-                                              g_session.text(),
-                                              static_cast<int>(g_session.page()),
-                                              static_cast<int>(g_session.page_count()),
-                                              g_session.explicit_markers());
-      break;
 
     case reader::ui::State::JumpMenu: {
       const auto& chapters = g_session.chapters();
@@ -983,12 +886,13 @@ void render_current(reader::ui::StateMachine& ui) {
 
     case reader::ui::State::Settings:
       result = reader::ui::render_settings_menu(
-          frame, ui.settings_selected(),
+          frame, ui.settings_category(), ui.settings_selected(),
           reader::font::current_face(), reader::font::current_size(),
           reader::display::inverted(), reader::display::show_progress_bar(),
-          reader::display::show_separator(), reader::display::reader_gray_antialias(),
-          reader::display::image_gray16(), reader::display::image_floyd_dither(),
-          reader::display::image_gamma());
+          reader::display::show_separator(),
+          reader::display::image_gray16(), reader::display::epub_image_gray16(),
+          reader::display::image_fit(), reader::display::epub_image_fit(),
+          reader::display::image_floyd_dither(), reader::display::image_gamma());
       break;
 
     case reader::ui::State::About:
@@ -1048,7 +952,7 @@ void render_current(reader::ui::StateMachine& ui) {
         g_image_path = entry->path;
         return;
       }
-      /* 显示失败：把原因画进帧缓冲，走单色 FAST。用 name（UTF-8），
+      /* 显示失败：把原因画进 UI 帧缓冲，走 TextAA。用 name（UTF-8），
        * 不要用 path（FatFs 的 GBK 字节，界面字体按 UTF-8 渲染）。 */
       reader::ui::clear(frame, true);
       reader::ui::draw_text(frame, 24, 56, "CANNOT OPEN IMAGE");
@@ -1073,9 +977,6 @@ void render_current(reader::ui::StateMachine& ui) {
   PAL_LOGD(TAG, "rendered %s", state_name(ui.state()));
 
   present_frame();
-  if (ui.state() == reader::ui::State::Reader) {
-    prefetch_next_reader_page();
-  }
 }
 
 /* 状态机消费完输入后，把"待执行的阅读动作"落实到 Session 上。 */
@@ -1083,27 +984,14 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
   /* 翻页：状态机只记录 delta，真正的读页在这里做。 */
   const int delta = ui.take_reader_page_delta();
   if (delta != 0) {
-    bool used_prefetch = false;
-    if (delta == 1 && g_prefetch_valid &&
-        g_prefetch_page == g_session.page() + 1 &&
-        g_session.commit_preview(g_prefetch_page, std::move(g_prefetch_text))) {
-      g_prefetch_valid = false;
-      g_use_prefetch_frame = true;
-      used_prefetch = true;
-      PAL_LOGI(TAG, "page %u/%u (prefetched)", (unsigned)g_session.page(),
-               (unsigned)g_session.page_count());
-      g_session.maybe_save_progress(pal_now_ms());
-      g_next_refresh = EPD_REFRESH_PARTIAL;
-    } else if (g_session.turn(delta)) {
+    if (g_session.turn(delta)) {
       PAL_LOGI(TAG, "page %u/%u", (unsigned)g_session.page(),
                (unsigned)g_session.page_count());
       g_session.maybe_save_progress(pal_now_ms());
-      /* 翻页常走局刷；残影由用户显式触发 FAST 清理。 */
       g_next_refresh = EPD_REFRESH_PARTIAL;
     } else {
       PAL_LOGI(TAG, "page turn at boundary (delta=%d)", delta);
     }
-    if (!used_prefetch) invalidate_prefetch();
   }
 
   /* 跳转菜单里选中的章节。状态机里存的是**章节下标**，不是页码：
@@ -1112,7 +1000,6 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
    * 第一章碰巧正确，所以章节跳转看起来完全不能用。 */
   const int target = ui.take_jump_target_chapter();
   if (target >= 0 && g_session.is_open()) {
-    invalidate_prefetch();
     if (g_session.go_to_chapter(static_cast<size_t>(target)) == READER_OK) {
       PAL_LOGI(TAG, "jumped to chapter %d -> page %u/%u", target,
                (unsigned)g_session.page(), (unsigned)g_session.page_count());
@@ -1129,21 +1016,6 @@ void apply_pending_actions(reader::ui::StateMachine& ui) {
   if (ui.take_reader_fast_refresh()) {
     PAL_LOGI(TAG, "reader cleanup refresh requested");
     g_next_refresh = EPD_REFRESH_FAST;
-  }
-
-  if (ui.take_settings_changed() || g_aa_buffers_reclaimed) {
-    PAL_LOGI(TAG, "display/font settings changed");
-    invalidate_prefetch();
-    /* 「灰度抗锯齿」在 menu.cpp 里只翻了持久化开关；TextAA 平面和 UI 灰阶层
-     * 的分配/释放在这里跟上。字体切换已经在 on_input() 里做完了，所以这里
-     * 拿到的是最终状态。
-     *
-     * g_aa_buffers_reclaimed：reclaim_gray_buffers() 为了让大字体拿到连续块
-     * 释放过 AA 缓冲（设置没变也要补回来），否则 AA 会在字体切换后静默失效。 */
-    g_aa_buffers_reclaimed = false;
-    if (!apply_aa_setting(reader::display::reader_gray_antialias())) {
-      PAL_LOGE(TAG, "cannot apply AA setting; staying on mono path");
-    }
   }
 }
 
@@ -1190,7 +1062,6 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
   /* 换界面也走局刷：FAST 只留给上电首屏和阅读界面的显式清残影请求。 */
   if (ui.state() != before) {
     g_next_refresh = EPD_REFRESH_PARTIAL;
-    invalidate_prefetch();
     /* 屏上已经不是插图页（跳转菜单/列表/设置…）：回到同一页要重新上屏。 */
     if (ui.state() != reader::ui::State::Reader) {
       g_epub_image_shown = 0xffffffffu;
@@ -1369,8 +1240,8 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
     }
 
     case reader::ui::State::Settings: {
-      const int row = reader::touch::settings_row_at_y(y);
-      if (row >= 0 && row < 8) tap_settings_row(ui, row);
+      const int row = reader::touch::settings_row_at_y(y, ui.settings_category());
+      if (row >= 0) tap_settings_row(ui, row);
       return true;
     }
 
@@ -1487,17 +1358,6 @@ extern "C" void reader_ui_rescan(void) {
   render_current(g_ui);
 }
 
-/* 「灰度抗锯齿」开关（给 reader_cli.c / reader_ipc.c 的 C 接口）。
- * 开启时分配 TextAA 的 13 个平面（624 KB）+ UI 灰阶层（96 KB），分配失败
- * 就保持关闭并返回 -1，不影响单色阅读路径。 */
-extern "C" int reader_app_aa(void) {
-  return reader::display::reader_gray_antialias() ? 1 : 0;
-}
-
-extern "C" int reader_app_set_aa(int enabled) {
-  return apply_aa_setting(enabled != 0) ? 0 : -1;
-}
-
 /* ── 电池现场标定（给 C 侧 CLI / IPC 用）────────────────────────────
  *
  * 用法：先用万用表量电池实际电压，再把这个数告诉固件。
@@ -1543,7 +1403,6 @@ extern "C" int reader_app_start(void) {
 
   /* 墨水屏优先：它是唯一的输出设备，起不来后面全白搭。 */
   if (epd_init() == 0) {
-    epd_set_partial_busy_hook(reader_prefetch_busy_hook);
     PAL_LOGI(TAG, "EPD ready");
   } else {
     PAL_LOGE(TAG, "EPD init failed; check board_pins.h pins and SPI1 wiring");
@@ -1558,24 +1417,13 @@ extern "C" int reader_app_start(void) {
     return -1;
   }
 
-  /* 字体轮换按 bpp 分组：AA 关 → 只用 1bpp 字库，开 → 只用 2bpp。
-   * 在扫描/恢复字体之前设定，discover_sd_fonts() 才能挑对变体。
-   *
-   * 钩子必须在分配 AA 缓冲**之前**挂上：set_required_bpp() 加载字体时会先
-   * 调 release_reader_working_set() 把 TextAA 平面和 UI 灰阶层释放掉（给大
-   * 字体腾出连续块），所以 AA 缓冲要在字体确定之后再分配。 */
+  /* 字库只轮换 packed 2bpp 的 3-gray 文件（见 reader_font.cpp）。
+   * 钩子必须在 TextAA 缓冲分配之前挂上：字体切换的 prepare 钩子会先释放
+   * TextAA 平面和 UI 灰阶层，给大字体腾出连续 PSRAM。 */
   reader::font::set_font_switch_prepare_hook(release_reader_working_set);
   /* 字库分配失败时的兜底回收：灰度帧 + UI 灰阶层 + TextAA 平面都是纯派生
    * 状态，能量建；阅读会话和索引不能动。 */
   reader::font::set_psram_reclaim_hook(reclaim_gray_buffers);
-
-  reader::font::set_required_bpp(reader::display::reader_gray_antialias() ? 2 : 1);
-
-  /* 「灰度抗锯齿」= TextAA：按保存的设置分配 TextAA 平面（624 KB）+
-   * UI 灰阶层（96 KB）。放在字体之后 —— 上面的钩子可能已经把它们释放过。
-   * 分配失败时 apply_aa_setting() 会把设置改回关闭并落盘。 */
-  g_aa_buffers_reclaimed = false;
-  apply_aa_setting(reader::display::reader_gray_antialias());
 
   if (reader_sdcard_mount() != 0) {
     PAL_LOGW(TAG, "SD not mounted; browser will be empty");

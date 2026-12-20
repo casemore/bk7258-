@@ -24,6 +24,9 @@
 // SD card mount point（与 reader_sdcard.c 里保持一致）
 // ============================================================
 #define SD_MOUNT_POINT      "/sdcard"
+// 系统保留目录（字库等），文件浏览不展示。
+#define SD_SYSTEM_DIR       SD_MOUNT_POINT "/reader"
+#define SD_FONT_DIR         SD_SYSTEM_DIR "/fonts"
 
 // ============================================================
 // Paths and directory limits

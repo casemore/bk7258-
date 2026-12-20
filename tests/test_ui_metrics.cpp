@@ -56,27 +56,29 @@ void test_settings_layout() {
   const SettingsLayout l = settings_layout(f, EPD_WIDTH, EPD_HEIGHT);
 
   assert(l.card_h >= text_height(f));
-  for (int s = 0; s < 3; ++s) {
-    const int top = settings_section_top(l, s);
-    assert(top + text_height(f) <= top + l.section_step);
-  }
-  const int last_bottom = settings_row_top(l, 7) + l.card_h;
+  const int last_bottom = settings_row_top(l, 5) + l.card_h;
   assert(last_bottom <= l.row_limit);
   assert(last_bottom <= l.hint_baseline - static_cast<int>(f.ascender) - 6);
   assert(last_bottom <= TOUCH_BACK_BUTTON_Y - 8);
 
-  // 触摸命中：每行卡片中心必须命中该行；分组标题与底部提示不能命中任何行。
-  for (int i = 0; i < 8; ++i) {
-    const int top = settings_row_top(l, i);
-    assert(reader::touch::settings_row_at_y(top + l.card_h / 2) == i);
-    assert(reader::touch::settings_row_at_y(top) == i);
-    assert(reader::touch::settings_row_at_y(top + l.card_h - 1) == i);
+  // 触摸命中：分类列表 3 行；进入各分类后只命中该分类的选项行。
+  for (int category = -1; category < 3; ++category) {
+    const int rows = reader::ui::settings_page_row_count(category);
+    for (int i = 0; i < rows; ++i) {
+      const int top = settings_row_top(l, i);
+      assert(reader::touch::settings_row_at_y(top + l.card_h / 2, category) == i);
+      assert(reader::touch::settings_row_at_y(top, category) == i);
+      assert(reader::touch::settings_row_at_y(top + l.card_h - 1, category) == i);
+    }
+    // 该页不存在的行（包括最大 6 行布局留下的空白）不能命中。
+    for (int i = rows; i < 6; ++i) {
+      const int top = settings_row_top(l, i);
+      assert(reader::touch::settings_row_at_y(top + l.card_h / 2, category) == -1);
+    }
   }
-  for (int s = 0; s < 3; ++s) {
-    const int top = settings_section_top(l, s);
-    assert(reader::touch::settings_row_at_y(top + text_height(f) / 2) == -1);
-  }
-  assert(reader::touch::settings_row_at_y(EPD_HEIGHT - 1) == -1);
+  // 分类列表只有 3 行：第 4 个布局槽位不能命中。
+  assert(reader::touch::settings_row_at_y(settings_row_top(l, 3) + l.card_h / 2, -1) == -1);
+  assert(reader::touch::settings_row_at_y(EPD_HEIGHT - 1, -1) == -1);
 }
 
 void test_wifi_layout() {
@@ -115,10 +117,12 @@ void test_large_font_no_back_overlap() {
   const Font f = font36();
   const SettingsLayout s = settings_layout(f, EPD_WIDTH, EPD_HEIGHT);
   assert(s.card_h >= text_height(f));
-  const int last_bottom = settings_row_top(s, 7) + s.card_h;
+  const int last_bottom = settings_row_top(s, 5) + s.card_h;
   assert(last_bottom <= TOUCH_BACK_BUTTON_Y - 4);
   assert(last_bottom <= s.hint_baseline - static_cast<int>(f.ascender) - 4);
-  assert(reader::touch::settings_row_at_y(settings_row_top(s, 7) + s.card_h / 2) == 7);
+  // 命中测试固定用运行时的 body_font() 布局；这里用同一套几何验证第 5 行。
+  const SettingsLayout body = settings_layout(reader::font::body_font(), EPD_WIDTH, EPD_HEIGHT);
+  assert(reader::touch::settings_row_at_y(settings_row_top(body, 5) + body.card_h / 2, 1) == 5);
 
   const AboutLayout a = about_layout(f, EPD_WIDTH, EPD_HEIGHT, true);
   assert(a.footer_lines >= 3);

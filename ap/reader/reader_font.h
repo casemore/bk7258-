@@ -50,14 +50,13 @@ struct FontInfo {
   const Font& (*get_font)(); // factory function pointer
 };
 
-// Returns the currently selected body font. The SD font may be packed 1bpp
-// (one bit per pixel, MSB first) or packed 2bpp gray4 (four coverage levels per
-// byte, MSB first). The embedded fallback is 1bpp.
+// Returns the currently selected body font. SD fonts are packed 2bpp with
+// three coverage levels (0/1/3, fontconv --render gray3). The embedded
+// fallback remains 1bpp and is drawn through the same TextAA API as 0/3.
 const Font& body_font();
 
-// Font used by the four-gray reader renderer. It is the same object as
-// body_font(); when the selected SD font is 1bpp the renderer promotes each set
-// pixel to coverage 3 instead of silently switching to the embedded fallback.
+// Font used by the TextAA reader renderer. It is the same object as
+// body_font(); the embedded 1bpp fallback is promoted to coverage 0/3.
 const Font& gray4_body_font();
 
 // True only when `font` is the loaded SD font and its bitmap is packed 2bpp.
@@ -70,7 +69,7 @@ bool body_font_is_gray4();
 // this to decide whether the large font storage must be released temporarily.
 bool sd_font_loaded();
 
-// 1 or 2 for the current body font, depending on the loaded .rfont header.
+// 2 when a packed-2bpp SD font is loaded; 1 only for the embedded fallback.
 uint8_t body_font_bpp();
 
 // Hash of the metrics that affect pagination (glyph codepoints and advances).
@@ -79,19 +78,11 @@ uint8_t body_font_bpp();
 // page boundaries were computed for the other font.
 uint32_t body_font_layout_hash();
 
-// Discover binary fonts after the SD card is mounted. The entry list records
-// each file's actual bpp (read from the file header) so the settings UI can
-// keep 1bpp and 2bpp variants in separate rotation groups.
+// Discover binary fonts after the SD card is mounted. Only packed 2bpp
+// 3-gray files are accepted for the TextAA reading path.
 reader_err_t discover_sd_fonts();
 const char* current_font_name();
 reader_err_t select_next_font();
-
-// Restrict font selection to one pixel format: 1 = mono, 2 = gray4.
-// 0 disables filtering. If a font is already loaded and its bpp differs, this
-// tries to load the same-family variant first, then the first available font
-// with the requested bpp. Returns READER_ERR_NOT_FOUND when no matching font
-// exists; in that case the previous filter and font are kept.
-reader_err_t set_required_bpp(uint8_t bpp);
 
 // Release the SD font before large image operations. The next boot will reload
 // the persisted selection after the SD card is mounted.

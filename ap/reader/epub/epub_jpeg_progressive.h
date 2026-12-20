@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "image_scale.h"
 #include "pal/pal_err.h"
 
 namespace reader::epub {
@@ -11,6 +12,7 @@ namespace reader::epub {
 // 调用方必须已经分配好 frame16（page_width * page_height）。
 reader_err_t render_progressive_jpeg(const char* path, uint8_t* frame16,
                                      int page_width, int page_height, int levels,
-                                     bool floyd, float gamma);
+                                     bool floyd, float gamma,
+                                     image::ImageFit fit = image::ImageFit::Fill);
 
 }  // namespace reader::epub

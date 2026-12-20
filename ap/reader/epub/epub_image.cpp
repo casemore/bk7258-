@@ -315,7 +315,8 @@ void release_jpeg(JpegCtx& ctx, void* pool, bool pool_owned) {
 
 reader_err_t render_jpeg_local(const char* path, uint8_t* frame16,
                                int page_width, int page_height, int levels,
-                               bool floyd, float gamma, bool use_dtcm) {
+                               bool floyd, float gamma, bool use_dtcm,
+                               image::ImageFit fit) {
   (void)use_dtcm;  // 宿主测试的日志宏是空实现
 #if READER_JPEG_DTCM
   const int core = reader_current_core();
@@ -395,7 +396,7 @@ reader_err_t render_jpeg_local(const char* path, uint8_t* frame16,
     return READER_ERR_INVALID_SIZE;
   }
   const image::Cover cover =
-      image::compute_fill(src_w, src_h, page_width, page_height);
+      image::compute_fit(fit, src_w, src_h, page_width, page_height);
   if (cover.dst_w <= 0 || cover.dst_h <= 0 || cover.src_w <= 0 || cover.src_h <= 0) {
     release_jpeg(ctx, pool, pool_owned);
     return READER_ERR_INVALID_SIZE;
@@ -403,7 +404,7 @@ reader_err_t render_jpeg_local(const char* path, uint8_t* frame16,
 
   /* tjpgd 的源像素裁剪：JD_FORMAT=2 时，crop 外的 Y block 不做
    * dequant/IDCT，crop 外的整个 MCU 也不构建输出。坐标必须是源图坐标，
-   * 由 compute_fill() 给出，不能直接拿 scale 后的 dx0/dx1。 */
+   * 由 compute_fit() 给出，不能直接拿 scale 后的 dx0/dx1。 */
   jd.crop_x0 = static_cast<uint16_t>(std::max(0, cover.src_x0));
   jd.crop_y0 = static_cast<uint16_t>(std::max(0, cover.src_y0));
   jd.crop_x1 = static_cast<uint16_t>(
@@ -568,6 +569,7 @@ struct DecodeJob {
   int levels = 16;
   bool floyd = false;
   float gamma = 1.0f;
+  image::ImageFit fit = image::ImageFit::Fill;
   reader_err_t result = READER_FAIL;
 };
 
@@ -583,7 +585,7 @@ void jpeg_worker(void*) {
     const DecodeJob job = s_job;  // 调用方持 mutex 并阻塞等待，拷贝安全
     s_job.result = render_jpeg_local(job.path, job.frame16, job.page_w,
                                      job.page_h, job.levels, job.floyd,
-                                     job.gamma, true);
+                                     job.gamma, true, job.fit);
     reader_sem_give(s_job_done);
   }
 }
@@ -625,12 +627,12 @@ reader_err_t start_jpeg_worker() {
 
 reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
                          int page_height, int levels, bool floyd,
-                         float gamma) {
+                         float gamma, image::ImageFit fit) {
 #if READER_JPEG_DTCM
   if (s_worker_ready) {
     if (!reader_mutex_lock(s_job_mutex)) {
       return render_jpeg_local(path, frame16, page_width, page_height, levels,
-                               floyd, gamma, false);
+                               floyd, gamma, false, fit);
     }
     s_job.path = path;
     s_job.frame16 = frame16;
@@ -639,6 +641,7 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
     s_job.levels = levels;
     s_job.floyd = floyd;
     s_job.gamma = gamma;
+    s_job.fit = fit;
     s_job.result = READER_FAIL;
     reader_sem_give(s_job_ready);
     if (!reader_sem_take(s_job_done, PAL_WAIT_FOREVER)) {
@@ -650,11 +653,12 @@ reader_err_t render_jpeg(const char* path, uint8_t* frame16, int page_width,
   }
 #endif
   return render_jpeg_local(path, frame16, page_width, page_height, levels,
-                           floyd, gamma, false);
+                           floyd, gamma, false, fit);
 }
 
 reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
-                        int page_height, int levels, bool floyd, float gamma) {
+                        int page_height, int levels, bool floyd, float gamma,
+                        image::ImageFit fit) {
   pal_file_t* file = pal_file_open_read(path);
   if (file == nullptr) return READER_ERR_NOT_FOUND;
   const int64_t size64 = pal_file_size(file);
@@ -683,7 +687,7 @@ reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
     if (info.bpp == 24) {
       err = reader::bmp::render_24bit_gray(data, size, info, frame16,
                                            page_width, page_height, levels,
-                                           floyd, gamma);
+                                           floyd, gamma, fit);
     } else if (info.bpp == 2) {
       const size_t frame2_size =
           static_cast<size_t>(page_width) * page_height / 4;
@@ -693,7 +697,7 @@ reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
       } else {
         std::memset(frame2, 0, frame2_size);
         err = reader::bmp::render_2bit(data, size, info, frame2, page_width,
-                                       page_height);
+                                       page_height, fit);
         if (err == READER_OK) {
           for (size_t i = 0; i < static_cast<size_t>(page_width) * page_height; ++i) {
             const int shift = 6 - 2 * static_cast<int>(i & 3);
@@ -703,22 +707,8 @@ reader_err_t render_bmp(const char* path, uint8_t* frame16, int page_width,
         pal_psram_free(frame2);
       }
     } else if (info.bpp == 1) {
-      const size_t frame1_size = static_cast<size_t>(page_width) * page_height / 8;
-      uint8_t* frame1 = static_cast<uint8_t*>(pal_psram_malloc(frame1_size));
-      if (frame1 == nullptr) {
-        err = READER_ERR_NO_MEM;
-      } else {
-        std::memset(frame1, 0, frame1_size);
-        err = reader::bmp::render_1bit(data, size, info, frame1, page_width,
-                                       page_height);
-        if (err == READER_OK) {
-          for (size_t i = 0; i < static_cast<size_t>(page_width) * page_height; ++i) {
-            const uint8_t mask = static_cast<uint8_t>(0x80u >> (i & 7));
-            frame16[i] = (frame1[i / 8] & mask) != 0 ? 15 : 0;
-          }
-        }
-        pal_psram_free(frame1);
-      }
+      err = reader::bmp::render_1bit(data, size, info, frame16, page_width,
+                                     page_height, fit);
     } else {
       err = READER_ERR_NOT_SUPPORTED;
     }
@@ -739,7 +729,7 @@ reader_err_t image_worker_init() {
 
 reader_err_t render_image_file(const char* path, uint8_t kind, uint8_t* frame16,
                                int page_width, int page_height, int levels,
-                               bool floyd, float gamma) {
+                               bool floyd, float gamma, image::ImageFit fit) {
   if (path == nullptr || frame16 == nullptr || page_width <= 0 ||
       page_height <= 0 || (levels != 4 && levels != 16)) {
     return READER_ERR_INVALID_ARG;
@@ -747,17 +737,17 @@ reader_err_t render_image_file(const char* path, uint8_t kind, uint8_t* frame16,
   if (kind == kImageJpeg) {
     const reader_err_t result =
         render_jpeg(path, frame16, page_width, page_height, levels, floyd,
-                    gamma);
+                    gamma, fit);
     if (result != READER_ERR_NOT_SUPPORTED) return result;
     // tjpgd 只支持 baseline（SOF0/SOF1）。progressive（SOF2）等格式
     // 交给 stb_image 兜底；它解码成灰度后再走同一条 render_gray。
     PAL_LOGW(TAG, "tjpgd unsupported, trying progressive decoder: %s", path);
     return render_progressive_jpeg(path, frame16, page_width, page_height,
-                                   levels, floyd, gamma);
+                                   levels, floyd, gamma, fit);
   }
   if (kind == kImageBmp) {
     return render_bmp(path, frame16, page_width, page_height, levels, floyd,
-                      gamma);
+                      gamma, fit);
   }
   return READER_ERR_NOT_SUPPORTED;
 }
