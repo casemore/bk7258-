@@ -315,19 +315,33 @@ std::string format_bytes(uint64_t bytes) {
 // （SD 字体文件名可以任意长）。现在无人调用；留在匿名命名空间里会在
 // -Werror 下触发 -Wunused-function。
 
-// 画一行"左标签 + 右值"。两侧都按可用宽度 fit_utf8() 截断，任何长度组合都
-// 不会重叠：标签最多占一半，值拿剩余部分，中间恒留 kLabelValueGap。
-//
-// 标签优先满足、值拿剩余（而不是固定对半）：设置页和关于页的标签都很短
-// （2~4 个汉字），这样值能拿到远多于一半的宽度，长值不至于过早被截断。
+// 画一行"左标签 + 右值"。先按两侧实际宽度判断；只有总宽度不够时才截断，
+// 且保留完整标签（6 个汉字的设置项不再被固定半宽误截），值拿剩余宽度。
+// 若标签自身就超过整行，则优先保留值、截断标签，保证任何长度组合都不重叠。
 constexpr int kLabelValueGap = 12;
 void draw_label_value_row(Frame frame, const font::Font& font, int baseline,
                           int text_left, int text_right,
                           std::string_view label, std::string_view value) {
   if (text_right <= text_left) return;
   const int inner = text_right - text_left;
-  const int label_w = std::min(utf8_width(font, label), std::max(inner / 2, 0));
-  const int value_w = std::max(inner - label_w - kLabelValueGap, 0);
+  const int label_natural = utf8_width(font, label);
+  const int value_natural = utf8_width(font, value);
+  int label_w;
+  int value_w;
+  if (label_natural + kLabelValueGap + value_natural <= inner) {
+    label_w = label_natural;
+    value_w = value_natural;
+  } else {
+    // 至少给值保留其自然宽度与三分之一行宽中的较小者；标签放得下时优先完整。
+    const int value_keep = std::min(value_natural, inner / 3);
+    if (label_natural + kLabelValueGap + value_keep <= inner) {
+      label_w = label_natural;
+      value_w = inner - label_w - kLabelValueGap;
+    } else {
+      value_w = value_keep;
+      label_w = std::max(inner - kLabelValueGap - value_w, 0);
+    }
+  }
 
   draw_utf8(frame, text_left, baseline, font, fit_utf8(font, label, label_w));
   // 值贴右边：按截断后的实际宽度右对齐，而不是按分配值，否则短值会飘离右边。

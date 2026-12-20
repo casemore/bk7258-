@@ -192,14 +192,15 @@ static bool s_bus_stuck = false;    /* init 期间 BUSY 一直高：屏没响应
 static bool s_dma_fail_logged = false;
 static reader_mutex_t s_lock = NULL;
 
-/* 面板当前是否带电。TextAA 和图片通路用 0x22=0xCC 刷新，低两位不带
- * ANALOG_OFF|CLOCK_OFF，刷完保持上电；单色通路的 0xC7/0xFF 每次都自带下电。
+/* 面板当前是否带电。TextAA 用 0x22=0xCC 刷新后保持上电；单色通路的
+ * 0xC7/0xFF 自带下电；图片灰度最后一次激活后会显式 0x22=0x03 下电。
  * 放在这里是因为图片灰度通路（prepare_custom_gray）也要读它。
  *
  * ── 下电策略 ────────────────────────────────────────────────────────
- * TextAA 和图片刷新完保持上电，跳过下一次刷新的 0x22=0xC0 升压（82ms）。
+ * TextAA 刷新后保持上电，跳过下一次刷新的 0x22=0xC0 升压（82ms）。
  * 进入图片通路前先下电、再硬件复位，拿到 OTP 冷启动起点（热复位拉不回
- * 校准值）。 */
+ * 校准值）；灰度图片最后一次激活后再显式下电，防止用户直接断主电源时
+ * 高压残电泄放到面板产生线状残影。 */
 static bool s_power_on = false;
 
 static void busy_probe(void);
@@ -893,7 +894,7 @@ static void prepare_custom_gray(void)
 
     /* ★ 先下电，再做硬件复位。
      *
-     * TextAA 和图片通路刷完都保持上电，所以进图片通路时面板多半是带电的。而
+     * TextAA 刷新完保持上电（图片通路末尾虽然会下电，但进来前也可能带电）。而
      * hardware_reset_pulse() 在带电状态下是"热复位"：RST 拉低只复位数字
      * 逻辑，模拟电源轨（VGH/VGL）和内部振荡器还在跑，OTP 里的电压校准值
      * 拉不回来。灰度矩阵每一级都靠绝对剂量算灰阶，剂量基准漂了整幅就会
@@ -907,7 +908,7 @@ static void prepare_custom_gray(void)
 
     hardware_reset_pulse();
     /* 硬复位后电源轨状态不再可知，按"已下电"处理，让下一次 TextAA 刷新
-     * 照常升压。图片刷新结束保持上电，由下一次 prepare_custom_gray 先下电。 */
+     * 照常升压。图片最后一次激活后 trigger_custom_gray() 会显式下电。 */
     s_power_on = false;
 
     EPD_W21_WriteCMD(0x12);     /* SWRESET */
@@ -985,12 +986,14 @@ static void write_gray_precomputed_plane(const uint8_t *plane, bool ram1_plane)
     EPD_W21_WriteDATAS(s_ram, EPD_ARRAY);
 }
 
-/* 灰度激活：0x22=0xCC 只驱动显示，不自带关断位。
+/* 灰度激活：0x22=0xCC 只驱动显示，不自带 ANALOG_OFF|CLOCK_OFF。
  *
- * power_off=false：4 级图片和 16 级多包都保持上电，省掉每包 200ms 下电和
- * 下一次冷启动复位；进入图片通路前 prepare_custom_gray() 会先显式下电再做
- * 硬件复位冷启动。
- * power_off=true：保留给需要单次独立下电的调用。 */
+ * power_off=false：16 级多包中间包保持上电，省掉每包 200ms 下电；下一次
+ * 激活前 prepare_custom_gray() 只在首包前做一次冷启动。
+ * power_off=true：灰度图片最后一次激活后显式下电。尤其是 16 级自定义多包
+ * 波形，最后状态仍是带电的高压轨+VSH1=0x4B；用户直接关整机开关时若面板
+ * 仍带电，残余电荷会在断电瞬间经 TFT/栅线泄放，几秒后出现线条状残影。
+ * 先用 0x22=0x03 关闭 ANALOG/CLOCK 并等 BUSY 落稳，再让外面断主电源。 */
 static void trigger_custom_gray(const char *step, uint8_t option,
                                 uint32_t timeout_ms, bool power_off)
 {
@@ -1086,7 +1089,7 @@ int epd_display_image_gray4(const uint8_t *frame16)
 
     started = pal_now_ms();
     trigger_custom_gray("image 4-gray", 0xcc, EPD_GRAY16_MAX_TIMEOUT_MS,
-                        false);
+                        true);
 
     pal_psram_free(planes);
     if (!s_bus_stuck) {
@@ -1380,8 +1383,10 @@ int epd_display_gray16(const uint8_t *frame16)
             load_custom_gray_lut(lut);
             write_gray_precomputed_plane(ram1, true);
             write_gray_precomputed_plane(ram2, false);
+            /* 只在最后一个灰度包后下电；中间包保持供电，省掉重复升压。 */
+            const bool last_pack = (first + count >= level_count);
             trigger_custom_gray("16-gray pack", 0xcc,
-                                EPD_GRAY16_MAX_TIMEOUT_MS, false);
+                                EPD_GRAY16_MAX_TIMEOUT_MS, last_pack);
         }
 
         PAL_LOGI(TAG, "16-gray pack: %d level(s), first=%d", count, levels[first]);
@@ -1490,9 +1495,10 @@ static void epd_power_off(uint32_t settle_ms);
  * TextAA 用的 0xCC 低两位是 00，是唯一一条刷新后还带电的通路。
  *
  * ── 现在由谁调用 ────────────────────────────────────────────────────
- * 只在进入图片通路时由 prepare_custom_gray() 调用：先下电再做硬件复位，让
- * 绝对灰度刷新从冷启动开始（热复位拉不回 OTP 校准值）。TextAA 和图片刷新
- * 完都保持上电，下一次刷新跳过升压。
+ * 进入图片通路时由 prepare_custom_gray() 调用：先下电再做硬件复位，让绝对
+ * 灰度刷新从冷启动开始（热复位拉不回 OTP 校准值）；图片最后一次激活后由
+ * trigger_custom_gray(..., power_off=true) 调用，确保用户切断整机电源前面板
+ * 已关掉高压轨，避免残电在面板上泄放成线状残影。TextAA 刷新仍保持上电。
  */
 static void epd_power_off(uint32_t settle_ms)
 {
@@ -1564,9 +1570,9 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
 
     /* 上电：只有面板确实下过电才升压（约 82ms）。
      *
-     * TextAA 和图片刷新完都保持上电（s_power_on 保持 true），所以连续翻页、
-     * 翻菜单都能跳过这一步。进入图片通路前的 prepare_custom_gray() 会先下电
-     * 再复位，但刷新结束仍保持带电。 */
+     * TextAA 刷新完保持上电（s_power_on 保持 true），所以连续翻页、翻菜单
+     * 都能跳过这一步；图片灰度最后一次激活后会在 trigger_custom_gray() 里
+     * 显式下电，下次 TextAA 刷新再从这里升压。 */
     if (!s_power_on) {
         EPD_W21_WriteCMD(0x22);
         EPD_W21_WriteDATA(0xC0);   /* CLOCK_ON | ANALOG_ON */
@@ -1631,7 +1637,8 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
          * 保持 true，后续刷新直接跳过升压。
          *
          * 下一次进入图片通路时 prepare_custom_gray 会先下电再复位做冷启动；
-         * 图片刷新结束后同样保持上电。
+         * 图片灰度最后一次激活后会显式下电，避免外部直接切断电源时残留高压
+         * 在面板上泄放成线条残影。
          *
          * 控制器 RAM 保留（0x22=0xCC 不是 0x10 深睡），局刷的 0x26 基线不受
          * 影响；长时间带电不影响电荷追踪（median 稳定、无残影，实测）。 */
@@ -1804,8 +1811,8 @@ int epd_is_ready(void)
     return (s_ready && !s_bus_stuck) ? 1 : 0;
 }
 
-/* 显式下电（应用层用）。图片通路和 TextAA 刷新完都保持上电，只有进入图片
- * 通路时 prepare_custom_gray() 内部会先下电冷复位；这个入口保留给调试/未来
+/* 显式下电（应用层/调试用）。TextAA 刷新完保持上电，图片灰度最后一次激活
+ * 后由 trigger_custom_gray() 调用 epd_power_off()；这个入口保留给调试/未来
  * 休眠使用。面板没带电时是空操作。 */
 int epd_power_down(void)
 {
