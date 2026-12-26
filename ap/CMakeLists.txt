@@ -10,10 +10,9 @@ set(incs
     font
     )
 
-# font_ui_32 是纯 C 的 const 数据表（212 字形 / 约 116 KB），直接编进本组件。
 set(srcs
     ap_main.c
-    font/font_ui_32.c
+    font/rikka.S
 
     reader/reader_sdcard.c
     reader/reader_cli.c
@@ -42,6 +41,7 @@ set(srcs
     reader/file_browser.cpp
     reader/filename_codec.cpp
     reader/recent_files.cpp
+    reader/shelf.cpp
     reader/reader_progress.cpp
     reader/reader_font.cpp
     reader/font_settings.cpp
@@ -118,3 +118,4 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:C>:-O3>
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
     )
+set_source_files_properties(font/rikka.S PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/font/rikka.bin;${CMAKE_CURRENT_LIST_DIR}/font/ui_gray3.bin" COMPILE_FLAGS "-Wa,-I${CMAKE_CURRENT_LIST_DIR}/font")

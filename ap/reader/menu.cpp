@@ -7,7 +7,6 @@
 #include "pal/pal_log.h"
 #include "font_settings.h"
 #include "reader_font.h"
-#include "recent_files.h"
 #include "touch/hit_test.h"
 
 namespace reader::ui {
@@ -44,6 +43,26 @@ void StateMachine::enter(State state) {
 }
 
 void StateMachine::on_input(const input::Event& event) {
+  // Only top-level pages have tabs. All transitions still pass through
+  // app::dispatch, including stopping the AP before scanning uploaded files.
+  if (state_ == State::MainMenu || state_ == State::FileBrowser ||
+      state_ == State::WiFiFileMgr || (state_ == State::Settings && settings_category_ < 0)) {
+    switch (event.type) {
+      case input::EventType::TouchHome: enter(State::MainMenu); return;
+      case input::EventType::TouchShelf:
+        browser_.open(SD_MOUNT_POINT);
+        enter(State::FileBrowser);
+        return;
+      case input::EventType::TouchWifi: enter(State::WiFiFileMgr); return;
+      case input::EventType::TouchSettings: enter(State::Settings); return;
+      case input::EventType::TouchResume:
+        if (state_ == State::MainMenu && selected_file() &&
+            (selected_file()->kind == browser::EntryKind::TextFile ||
+             selected_file()->kind == browser::EntryKind::EpubFile)) enter(State::Reader);
+        return;
+      default: break;
+    }
+  }
   switch (state_) {
     case State::MainMenu: handle_main_menu(event); break;
     case State::FileBrowser: handle_file_browser(event); break;
@@ -103,6 +122,10 @@ void StateMachine::handle_settings(const input::Event& event) {
     }
   } else if (is(input::Button::Confirm, input::EventType::Release, event)) {
     if (settings_category_ < 0) {
+      if (settings_selected_ == static_cast<int>(SettingsCategory::About)) {
+        enter(State::About);
+        return;
+      }
       if (settings_selected_ >= 0 && settings_selected_ < settings_category_count()) {
         settings_category_ = settings_selected_;
         settings_selected_ = 0;
@@ -113,11 +136,12 @@ void StateMachine::handle_settings(const input::Event& event) {
     const SettingsCategory category =
         static_cast<SettingsCategory>(settings_category_);
     if (category == SettingsCategory::Reading) {
-      if (settings_selected_ == 0) {
-        // Cycle SD fonts; retain embedded serif/sans fallback if none installed.
-        reader_err_t result = font::select_next_font();
-        if (result == READER_ERR_NOT_FOUND)
-          result = font::set_font(font::Face::Serif, 32);
+      if (settings_selected_ == 1) {
+        const auto result = font::cycle_size();
+        if (result != READER_OK && result != READER_ERR_NOT_FOUND)
+          PAL_LOGW(TAG, "cannot load native reading size: %s", reader_err_name(result));
+      } else if (settings_selected_ == 0) {
+        const auto result = font::select_next_font();
         if (result == READER_OK) {
           PAL_LOGI(TAG, "settings: selected font %s (%u bpp)", font::current_font_name(),
                    static_cast<unsigned>(font::body_font_bpp()));
@@ -221,7 +245,6 @@ void StateMachine::handle_file_browser(const input::Event& event) {
     if (selected != nullptr && selected->kind == browser::EntryKind::Directory) {
       if (browser_.enter_selected() != READER_OK) PAL_LOGW(TAG, "cannot enter selected directory");
     } else if (selected != nullptr) {
-      reader::recent::record(selected->path);
       if (selected->kind == browser::EntryKind::TextFile) {
         /* name 是 UTF-8；path 是 FatFs 的 GBK 字节，只用于实际打开。 */
         PAL_LOGI(TAG, "selected TXT file: %s", selected->name.c_str());
@@ -296,7 +319,7 @@ void StateMachine::handle_jump_menu(const input::Event& event) {
 
 void StateMachine::jump_page_previous(int rows, int item_count) {
   if (rows <= 0 || item_count <= 0) return;
-  const int max_first = std::max(0, item_count - rows);
+  const int max_first = (item_count - 1) / rows * rows;
   jump_first_ = std::max(0, jump_first_ - rows);
   if (jump_first_ > max_first) jump_first_ = max_first;
   jump_selected_ = jump_first_;
@@ -305,7 +328,7 @@ void StateMachine::jump_page_previous(int rows, int item_count) {
 
 void StateMachine::jump_page_next(int rows, int item_count) {
   if (rows <= 0 || item_count <= 0) return;
-  const int max_first = std::max(0, item_count - rows);
+  const int max_first = (item_count - 1) / rows * rows;
   jump_first_ = std::min(max_first, jump_first_ + rows);
   jump_selected_ = jump_first_;
   PAL_LOGI(TAG, "jump menu page down: first=%d", jump_first_);
@@ -328,7 +351,7 @@ void StateMachine::handle_image_viewer(const input::Event& event) {
 void StateMachine::handle_about(const input::Event& event) {
   if (is(input::Button::Confirm, input::EventType::LongPress, event)) {
     PAL_LOGI(TAG, "exiting about screen");
-    enter(State::MainMenu);
+    enter(State::Settings);
   }
 }
 

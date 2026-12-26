@@ -89,6 +89,7 @@ reader_err_t record(const std::string& path) {
   reader_err_t result = load_locked(paths);
   if (result != READER_OK) return result;
 
+  if (!paths.empty() && paths.front() == path) return READER_OK;
   // Move to the front (most recently used); drop an existing duplicate first.
   paths.erase(std::remove(paths.begin(), paths.end(), path), paths.end());
   paths.insert(paths.begin(), path);

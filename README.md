@@ -37,7 +37,7 @@ projects/reader/
 │   │   ├── pal_err.[ch] / pal_log.h / pal_time.[ch] / pal_rtos.[ch]
 │   │   ├── pal_mem.[ch] / pal_kv.[ch]
 │   │   └── pal_file.[ch] / pal_dir.[ch] / pal_wifi.[ch] / pal_net.[ch]
-│   ├── font/font_ui_32.[ch]   # 内置 32 px UI 字库（212 字形）
+│   ├── font/                  # 原生 UI 三灰度字形和内置 24 px 黑体
 │   ├── reader/                # ★ 平台无关阅读内核
 │   │   ├── txt_reader.* / text_codec.* / text_layout.* / chapter_detector.*
 │   │   ├── reader_index.* / reading_session.* / reader_progress.*
@@ -690,43 +690,11 @@ magic / CRC32 / `ENV_WRITE` / 键名，校验失败就丢掉该条目并退回�
 `tests/test_ef_env_index.cpp` 会把 0 / 192 / 4 三种规模各跑一遍，要求读写结果
 完全一致。
 
-### 字库（内置保底 + SD 3gray 字库）
+### 正文字库
 
-1. **内置保底字库** `ap/font/font_ui_32.c`（212 字形）由 **Noto Serif CJK SC**
-   （© 2017-2024 Adobe，SIL OFL 1.1）经 FreeType 转换生成（32 px、mono、
-   native hinting）。它只用于 UI 和没有 SD 字库时的保底；只有 1bpp 覆盖度，
-   没有中间灰，正常中文阅读效果需要加载 SD 卡上的 3gray 字库。
-2. **随仓库分发的可用字库**：
-   `fonts/Siyuan-Song-36-3gray.rfont`（30,847 字形，36 px，思源宋体，OFL 1.1）。
-   复制到 SD 卡的 `reader/fonts/`（设备路径 `/sdcard/reader/fonts/`）后，在
-   `设置 → 阅读 → 阅读字体` 中选中一次即可，之后自动恢复。
+将 `fonts/` 中的五个 `.rfont` 文件复制到 SD 卡的 `reader/fonts/`，在「设置 → 阅读排版」中选择思源宋体和字号。26、28、30、32、36 px 均为原生三灰度点阵，固件只加载当前字号。首次使用默认 32 px，之后恢复上次选择。没有可用 SD 字库时使用内置 24 px 黑体。
 
-> 这里的“3gray / 3 级灰度”是 **packed 2bpp（文件头 `bpp=2`）**
-> 每像素只使用覆盖度 `0/1/3`（黑/中间灰/白）三种值，不是 3bpp；
-> 旧 1bpp `.rfont` 已被固件拒绝。字库格式、来源许可、SHA-256 和可复现生成命令
-> 见 [`fonts/README.md`](fonts/README.md)。
-
-生成工具源码已随仓库放在 `tools/fontconv/`：
-
-```bash
-cmake -S tools/fontconv -B tools/fontconv/build
-cmake --build tools/fontconv/build
-tools/fontconv/build/fontconv \
-  --font /path/to/SourceHanSerifCN-Bold-2.otf \
-  --face-index 0 --size 36 --render gray3 --format rfont \
-  --name Siyuan-Song-36-3gray \
-  --output Siyuan-Song-36-3gray --all
-```
-
-内置 `font_ui_32` 的生成参数记录（`--render mono` 只用于内置小字库，不用于
-TextAA 阅读字库）：
-
-```bash
-tools/fontconv/build/fontconv \
-  --font /usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc \
-  --face-index 2 --size 32 --render mono --hinting native --minimal \
-  --name font_ui_32 --output ap/font/font_ui_32 --format c --text <212 字符集>
-```
+字库命名、文件格式、许可、校验值和生成命令见 [字库说明](fonts/README.md)。
 
 ## 当前进度
 

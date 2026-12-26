@@ -1,15 +1,4 @@
-// READER 应用核心
-//
-//
-// 本阶段的职责（A3）：
-//   * 初始化字体/显示设置
-//   * 挂载 SD 卡
-//   * 把主菜单 / 文件浏览 / 关于 三个界面渲染进 1bpp 帧缓冲
-//   * 用串口 CLI 注入输入事件驱动状态机（触摸在 A5 接入）
-//
-// 尚未接入：墨水屏驱动（A2）、阅读页正文与索引（A4）。
-// 渲染结果目前只做校验和打印，等 A2 完成后直接送屏。
-
+// READER 应用核心：SD、阅读会话、触摸导航与墨水屏上屏。
 #include "app.h"
 
 #include <algorithm>
@@ -43,6 +32,7 @@
 #include "reader_sdcard.h"
 #include "reader_ui_bridge.h"
 #include "ui_renderer.h"
+#include "shelf.h"
 #include "wifi_file_service.h"
 #include "touch/gesture.h"
 #include "touch/hit_test.h"
@@ -75,12 +65,11 @@ std::string g_image_path;
 
 /* 两种 TextAA 画面的“已上屏”记录：UI 双平面画面（g_frame + g_ui_gray）与
  * 阅读页 2bpp 画面（g_gray_frame）。切换到另一种画面时另一套记录作废，
- * 否则内容没变会被误判成可以跳过刷新。
- * g_presented / g_presented_hash 定义在下面"上屏策略"段。 */
+ * 否则内容没变会被误判成可以跳过刷新。 */
 bool g_gray_presented = false;
 uint32_t g_gray_presented_hash = 0;
-extern bool g_presented;
-extern uint32_t g_presented_hash;
+bool g_presented = false;
+uint32_t g_presented_hash = 0;
 
 reader_err_t ensure_gray_frame() {
   if (g_gray_frame != nullptr) return READER_OK;
@@ -136,7 +125,6 @@ bool ensure_textaa_active() {
   }
   if (was_inactive) {
     g_presented = false;
-    g_presented_hash = 0;
     g_gray_presented = false;
     g_gray_presented_hash = 0;
   }
@@ -209,26 +197,18 @@ uint32_t frame_checksum() {
     hash ^= g_frame[i];
     hash *= 16777619u;
   }
+  if (g_ui_gray) {
+    for (size_t i = 0; i < EPD_GRAY_BYTES; ++i) {
+      hash ^= g_ui_gray[i];
+      hash *= 16777619u;
+    }
+  }
   return hash;
 }
 
-/* ── 上屏策略 ──────────────────────────────────────────────────
- *
- * 墨水屏的三种波形见 epd_driver.h：
- *   FULL     温度曲线整屏刷新，最慢但最干净；
- *   FAST     80~127 曲线整屏刷新；
- *   PARTIAL  局刷，最快且不闪。
- *
- * 策略：上电首屏只刷这一次 FAST（同时把 0x24/0x26 写成同一幅图，
- * 给后续局刷留下基线），之后换界面 / 翻页 / 改设置一律 PARTIAL，
- * 不再自动插入 FULL。残影由用户在阅读界面显式触发一次 FAST 清理
- * （见 apply_pending_actions）。帧内容没变时跳过刷新（比如在页边界
- * 上继续翻页）。
- */
-/* 首屏用 FAST：epd_init() 不再清屏/预刷，开机只靠这一次快刷上电点亮。 */
+/* UI 每次只提交一次 TextAA。FAST 表示即使内容相同也强制重绘，
+ * 首页壁纸在资源生成时已转成黑白网点，不需要额外擦屏。 */
 epd_refresh_mode_t g_next_refresh = EPD_REFRESH_FAST;
-uint32_t g_presented_hash = 0;
-bool g_presented = false;
 
 /* 触摸“点第 N 行”目前是靠连续注入 Down 事件实现的（见 tap_* 函数）。
  * 每注入一次都会重绘并上屏；墨水屏一次局部刷新要几百毫秒，点第 5 行
@@ -296,10 +276,6 @@ void present_frame() {
   epd_refresh_mode_t mode = g_next_refresh;
   g_next_refresh = EPD_REFRESH_PARTIAL;  /* 后续界面小改动默认走局部刷新 */
 
-   /* 内容没变就跳过——但只对局刷成立：FAST 是用户显式清残影，即使画面
-   * 一个像素都没变也必须真的刷一次，否则残影清不掉。
-   * TextAA 靠电荷跟踪决定哪些像素不驱动，跳过一次就少一次放电荷的机会，
-   * 所以同样只在 PARTIAL 下跳过。 */
   if (g_presented && hash == g_presented_hash && mode == EPD_REFRESH_PARTIAL) {
     PAL_LOGI(TAG, "frame unchanged; skipping EPD refresh");
     end_input_timing();   /* 没有实际刷屏，但这次输入到此结束 */
@@ -315,6 +291,8 @@ void present_frame() {
   const int ret =
       epd_display_textaa_dual(g_frame, g_ui_gray, reader::display::inverted());
   if (ret != 0) {
+    g_presented = false;
+    g_gray_presented = false;
     PAL_LOGE(TAG, "epd_display_textaa_dual failed: %d (mode=%d)", ret,
              static_cast<int>(mode));
     end_input_timing();
@@ -491,12 +469,17 @@ const char* state_name(reader::ui::State state) {
   return "?";
 }
 
-std::vector<std::string_view> browser_names(reader::ui::StateMachine& ui) {
-  std::vector<std::string_view> names;
-  const auto& entries = ui.browser().entries();
-  names.reserve(entries.size());
-  for (const auto& entry : entries) names.push_back(entry.name);
-  return names;
+// Keep the exact rows shown on-screen for touch dispatch. Never re-open files
+// or read KV on the 30-second voltage update.
+std::vector<reader::shelf::Item> g_home_books;
+std::string g_home_notice;
+std::string g_book_title;
+bool g_home_dirty = true;
+
+std::string_view current_chapter_title() {
+  const int index = g_session.current_chapter();
+  if (index < 0) return {};
+  return g_session.chapters()[index].title;
 }
 
 /* 立刻在屏上显示"索引建立中"，并同步刷出去。
@@ -543,7 +526,11 @@ bool book_needs_indexing(const reader::browser::Entry& entry) {
     /* inspect 返回非 Ok 表示源文件/IO 有问题，交给 ensure_cache() 去报错；
      * 这里按"需要处理"返回，让提示页盖住这段等待。 */
     if (status != reader::epub::Status::Ok) return true;
-    return !fresh;
+    if (!fresh) return true;
+    reader::text::Reader probe;
+    reader::text::OpenOptions options;
+    options.explicit_markers = true;
+    return probe.open(paths.text.c_str(), options) != READER_OK || !probe.index_is_fresh();
   }
 
   /* TXT：不能只看 .ridx 是否存在。文件存在但内容过期（文件被换过、字号/页边距
@@ -599,7 +586,11 @@ bool open_selected_book(reader::ui::StateMachine& ui) {
     g_epub_cache = info.paths;
     g_epub_meta_valid = false;
     g_epub_image_shown = 0xffffffffu;
-    load_epub_meta();
+    if (load_epub_meta() && !g_epub_meta.images.empty()) {
+      uint8_t kind = 0;
+      const auto cover = epub_image_path(0, kind);
+      reader::shelf::cache_cover(info.paths.dir, cover, kind);
+    }
 
     reader::text::OpenOptions options;
     options.explicit_markers = true;
@@ -626,6 +617,7 @@ bool open_selected_book(reader::ui::StateMachine& ui) {
     }
   }
 
+  g_book_title = reader::shelf::describe(*entry).title;
   PAL_LOGI(TAG, "%u pages, %u chapters",
            (unsigned)g_session.page_count(),
            (unsigned)g_session.chapters().size());
@@ -793,37 +785,41 @@ void render_current(reader::ui::StateMachine& ui) {
   if (!ensure_textaa_active()) return;
   const reader::ui::Frame frame = frame_view();
 
-  /* UI 灰阶层：文字额外画一份 2bpp 灰阶，图形仍只进 1bpp 层。
-   * 必须在 clear() 之前挂上 —— clear() 要同步清两层。 */
+  /* UI 的图文都写入 TextAA 灰阶层，并同步保留单色帧。 */
   reader::ui::GrayFrame ui_gray{g_ui_gray, EPD_WIDTH, EPD_HEIGHT,
                                  EPD_WIDTH / 4};
   const UiGrayScope gray_scope(&ui_gray);
 
-  reader::ui::clear(frame);
-
   reader_err_t result = READER_OK;
 
   switch (ui.state()) {
-    case reader::ui::State::MainMenu:
-      result = reader::ui::render_main_menu(frame, static_cast<int>(ui.menu_item()),
-                                            reader::battery::label());
-      break;
-
-    case reader::ui::State::FileBrowser: {
-      std::vector<std::string_view> names;
-      const auto& entries = ui.browser().entries();
-      names.reserve(entries.size());
-      for (const auto& entry : entries) names.push_back(entry.name);
-      result = reader::ui::render_file_browser(frame, names, static_cast<int>(ui.browser().first()));
+    case reader::ui::State::MainMenu: {
+      if (g_home_dirty) {
+        g_home_books = reader::shelf::recent_books();
+        if (!reader_sdcard_is_mounted()) g_home_notice = "未检测到 SD 卡";
+        g_home_dirty = false;
+      }
+      uint16_t mv = 0;
+      reader::battery::last_mv(&mv);
+      result = reader::ui::render_main_menu(frame, g_home_books, reader::battery::label(),
+                                            mv, g_home_notice);
       break;
     }
+    case reader::ui::State::FileBrowser:
+      result = reader::ui::render_file_browser(frame, ui.browser());
+      break;
 
     case reader::ui::State::Reader:
       if (!g_session.is_open()) {
         /* 文件浏览里选中书后需要先打开；打不开就画错误页（长按返回列表）。 */
-        if (!open_selected_book(ui)) {
+        const bool opened = open_selected_book(ui);
+        // Loading or restoring a large SD font may have reclaimed the UI layer.
+        if (!ensure_textaa_active()) return;
+        ui_gray.pixels = g_ui_gray;
+        if (!opened) {
           reader::ui::clear(frame, true);
-          reader::ui::draw_text(frame, 24, 56, "CANNOT OPEN BOOK");
+          reader::ui::draw_text(frame, 24, 56, "无法打开书籍");
+          reader::ui::draw_text(frame, 24, 654, "向右滑动返回书架");
           if (!g_epub_error.empty()) {
             reader::ui::draw_text(frame, 24, 110, g_epub_error);
           }
@@ -841,7 +837,7 @@ void render_current(reader::ui::StateMachine& ui) {
             return;  /* 已经直接上屏 */
           }
           reader::ui::clear(frame, true);
-          reader::ui::draw_text(frame, 24, 56, "CANNOT SHOW IMAGE");
+          reader::ui::draw_text(frame, 24, 56, "无法显示插图");
           std::string label = "img_" + std::to_string(image_index);
           reader::ui::draw_text(frame, 24, 110, label);
           g_next_refresh = EPD_REFRESH_FAST;
@@ -860,10 +856,10 @@ void render_current(reader::ui::StateMachine& ui) {
         const reader::ui::GrayFrame gray_frame{g_gray_frame, EPD_WIDTH, EPD_HEIGHT,
                                                EPD_WIDTH / 4};
         result = reader::ui::render_reader_page_gray4(
-            gray_frame, g_session.path(), g_session.text(),
+            gray_frame, g_book_title, g_session.text(),
             static_cast<int>(g_session.page()),
             static_cast<int>(g_session.page_count()),
-            g_session.explicit_markers());
+            g_session.explicit_markers(), current_chapter_title());
         if (result != READER_OK) {
           PAL_LOGE(TAG, "textaa render failed: %s", reader_err_name(result));
           break;
@@ -875,24 +871,13 @@ void render_current(reader::ui::StateMachine& ui) {
         return;
       }
 
-    case reader::ui::State::JumpMenu: {
-      const auto& chapters = g_session.chapters();
-      std::vector<std::string_view> titles;
-      titles.reserve(chapters.size());
-      for (const auto& chapter : chapters) titles.push_back(chapter.title);
-      result = reader::ui::render_jump_menu(frame, titles, ui.jump_selected(), ui.jump_first());
+    case reader::ui::State::JumpMenu:
+      result = reader::ui::render_jump_menu(frame, g_session.chapters(),
+          g_session.current_chapter(), ui.jump_first(), g_book_title);
       break;
-    }
 
     case reader::ui::State::Settings:
-      result = reader::ui::render_settings_menu(
-          frame, ui.settings_category(), ui.settings_selected(),
-          reader::font::current_face(), reader::font::current_size(),
-          reader::display::inverted(), reader::display::show_progress_bar(),
-          reader::display::show_separator(),
-          reader::display::image_gray16(), reader::display::epub_image_gray16(),
-          reader::display::image_fit(), reader::display::epub_image_fit(),
-          reader::display::image_floyd_dither(), reader::display::image_gamma());
+      result = reader::ui::render_settings_menu(frame, ui.settings_category());
       break;
 
     case reader::ui::State::About:
@@ -906,7 +891,7 @@ void render_current(reader::ui::StateMachine& ui) {
       reader::wifi::service_status(&status);
       result = reader::ui::render_wifi_file_mgr(
           frame, status.ssid, status.password, status.ip,
-          status.client_connected, status.message);
+          status.client_connected, status.message, status.active);
       break;
     }
 
@@ -939,8 +924,7 @@ void render_current(reader::ui::StateMachine& ui) {
 
       const reader::browser::Entry* entry = ui.selected_file();
       if (entry == nullptr || !is_image_entry(entry->kind)) {
-        result = reader::ui::render_file_browser(frame, browser_names(ui),
-                                                 static_cast<int>(ui.browser().first()));
+        result = reader::ui::render_file_browser(frame, ui.browser());
         break;
       }
       if (g_image_path == entry->path) {
@@ -955,7 +939,7 @@ void render_current(reader::ui::StateMachine& ui) {
       /* 显示失败：把原因画进 UI 帧缓冲，走 TextAA。用 name（UTF-8），
        * 不要用 path（FatFs 的 GBK 字节，界面字体按 UTF-8 渲染）。 */
       reader::ui::clear(frame, true);
-      reader::ui::draw_text(frame, 24, 56, "CANNOT OPEN IMAGE");
+      reader::ui::draw_text(frame, 24, 56, "无法打开图片");
       reader::ui::draw_text(frame, 24, 110, entry->name);
       g_next_refresh = EPD_REFRESH_FAST;
       break;
@@ -1025,7 +1009,20 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
   const reader::ui::State before = ui.state();
   const int item_before = static_cast<int>(ui.menu_item());
 
+  // Finish pending file operations before the shelf reads the SD directory.
+  if (before == reader::ui::State::WiFiFileMgr && type == reader::input::EventType::TouchShelf)
+    reader::wifi::stop_service();
   ui.on_input(reader::input::Event{button, type});
+  if (before == reader::ui::State::Reader && ui.state() == reader::ui::State::JumpMenu) {
+    const int current = std::max(g_session.current_chapter(), 0);
+    ui.set_jump_selected(current);
+    ui.set_jump_first(current / CHAPTER_VISIBLE_ROWS * CHAPTER_VISIBLE_ROWS);
+  }
+  if (ui.state() != before || type == reader::input::EventType::TouchHome) {
+    g_home_dirty = true;
+    g_home_notice.clear();
+    if (before == reader::ui::State::MainMenu) g_home_books.clear();
+  }
 
   /* WiFi 传书：进入 WiFi 文件管理时启动 SoftAP + HTTP，离开时全部停掉。
    * 这两个调用都在 UI 任务里做；socket 收发由服务自己的任务处理。 */
@@ -1037,7 +1034,8 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
                reader_err_name(wifi_result));
     }
   } else if (before == reader::ui::State::WiFiFileMgr &&
-             ui.state() != reader::ui::State::WiFiFileMgr) {
+             ui.state() != reader::ui::State::WiFiFileMgr &&
+             type != reader::input::EventType::TouchShelf) {
     reader::wifi::stop_service();
   }
 
@@ -1059,7 +1057,6 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
     PAL_LOGI(TAG, "state %s -> %s", state_name(before), state_name(ui.state()));
   }
 
-  /* 换界面也走局刷：FAST 只留给上电首屏和阅读界面的显式清残影请求。 */
   if (ui.state() != before) {
     g_next_refresh = EPD_REFRESH_PARTIAL;
     /* 屏上已经不是插图页（跳转菜单/列表/设置…）：回到同一页要重新上屏。 */
@@ -1084,16 +1081,23 @@ void dispatch(reader::ui::StateMachine& ui, reader::input::Button button,
  * 只有"能复用现有按键语义"的地方才走这条路；需要坐标信息的
  * （点哪一行直接进）走 tap_* 系列函数。 */
 
-void tap_main_menu(reader::ui::StateMachine& ui, int row) {
-  if (row < 0 || row >= reader::touch::menu_rows()) return;
-  /* 直接设定选中项，再发确认。
-   *
-   * 原来这里是循环发 Down 事件把选中项"拨"到目标行，每次 dispatch 都会
-   * 走完整的 render_current（clear 整帧 + 重画所有行）。点第 5 行就要
-   * 重绘 4 次，虽然 present_frame 被批处理压住不刷屏，但那 4 遍渲染纯属
-   * 浪费 —— 实测一次 480x800 全屏重绘约 220ms。 */
-  ui.set_menu_item(static_cast<reader::ui::MenuItem>(row));
-  dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::Release);
+void tap_home(reader::ui::StateMachine& ui, int x, int y) {
+  using namespace reader;
+  const int index = touch::recent_at(y);
+  if ((g_home_notice.empty() && y >= touch::kHeroBottom && y < touch::kRecentTop && x >= 260) ||
+      (index == 0 && g_home_books.empty())) {
+    dispatch(ui, input::Button::Confirm, input::EventType::TouchShelf);
+    return;
+  }
+  if (index < 0 || static_cast<size_t>(index) >= g_home_books.size()) return;
+  const auto& path = g_home_books[index].entry.path;
+  if (ui.browser().locate(path, touch::list_rows()) != READER_OK) {
+    g_home_dirty = true;
+    g_home_notice = "找不到书籍，请检查 SD 卡";
+    render_current(ui);
+    return;
+  }
+  dispatch(ui, input::Button::Confirm, input::EventType::TouchResume);
 }
 
 void tap_list_row(reader::ui::StateMachine& ui, int index) {
@@ -1127,8 +1131,8 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
   using reader::touch::SwipeDir;
 
   if (gesture.type == GestureType::Swipe) {
-    if (ui.state() == reader::ui::State::ImageViewer &&
-        gesture.swipe == SwipeDir::Right) {
+    if (gesture.swipe == SwipeDir::Right &&
+        ui.state() != reader::ui::State::Reader && ui.state() != reader::ui::State::MainMenu) {
       dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
       return true;
     }
@@ -1200,7 +1204,18 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
     dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
     return true;
   }
-  if (ui.state() != reader::ui::State::MainMenu &&
+  const bool tabs = ui.state() == reader::ui::State::MainMenu ||
+                    ui.state() == reader::ui::State::FileBrowser ||
+                    ui.state() == reader::ui::State::WiFiFileMgr ||
+                    (ui.state() == reader::ui::State::Settings && ui.settings_category() < 0);
+  const int tab = reader::touch::tab_at(x, y);
+  if (tabs && tab >= 0) {
+    using Event = reader::input::EventType;
+    constexpr Event actions[] = {Event::TouchHome, Event::TouchShelf, Event::TouchWifi, Event::TouchSettings};
+    dispatch(ui, reader::input::Button::Confirm, actions[tab]);
+    return true;
+  }
+  if (!tabs && ui.state() != reader::ui::State::ImageViewer &&
       ui.state() != reader::ui::State::Reader &&
       x >= TOUCH_BACK_BUTTON_X &&
       x < TOUCH_BACK_BUTTON_X + TOUCH_BACK_BUTTON_W &&
@@ -1212,11 +1227,15 @@ bool handle_gesture(reader::ui::StateMachine& ui, const reader::touch::Gesture& 
 
   switch (ui.state()) {
     case reader::ui::State::MainMenu:
-      tap_main_menu(ui, reader::touch::menu_row_at_y(y));
+      tap_home(ui, x, y);
       return true;
 
     case reader::ui::State::FileBrowser: {
-      if (y < reader::touch::submenu_header_height()) return true;
+      if (y < reader::touch::submenu_header_height()) {
+        if (x < 220 && ui.browser().path() != SD_MOUNT_POINT)
+          dispatch(ui, reader::input::Button::Confirm, reader::input::EventType::LongPress);
+        return true;
+      }
       const int count = static_cast<int>(ui.browser().entries().size());
       const int rows = reader::touch::list_rows();
       const int first = std::max(
@@ -1289,6 +1308,12 @@ void touch_task(void* arg) {
       gesture = g_recognizer.poll();
     }
 
+    // A page may stay on screen until power-off. Check the pending save
+    // without requiring another page turn or causing a display refresh.
+    if (g_ui_ready && (g_ui.state() == reader::ui::State::Reader ||
+                       g_ui.state() == reader::ui::State::JumpMenu))
+      g_session.maybe_save_progress(pal_now_ms());
+
     /* WiFi 传书页的连接/上传状态由网络任务更新；只在真正变化时重绘。
      * 放在触摸任务里是为了和 dispatch/render_current 串行，避免两路
      * 并发操作 g_ui 和 EPD。 */
@@ -1352,6 +1377,7 @@ extern "C" void reader_ui_rescan(void) {
     PAL_LOGW(TAG, "rescan ignored: UI not started yet");
     return;
   }
+  g_home_dirty = true;
   const reader_err_t result = g_ui.browser().refresh();
   PAL_LOGI(TAG, "rescan: %s (%d entries)", reader_err_name(result),
            static_cast<int>(g_ui.browser().entries().size()));
@@ -1470,7 +1496,7 @@ extern "C" int reader_app_start(void) {
   reader_touch_probe();
   if (reader::touch::driver_init(EPD_WIDTH, EPD_HEIGHT) == READER_OK) {
     PAL_LOGI(TAG, "touch input active (panel %s)", reader::touch::driver_panel_name());
-    if (reader_task_create(touch_task, "reader_touch", 4096, nullptr, 5) != 0) {
+    if (reader_task_create(touch_task, "reader_touch", 12288, nullptr, 5) != 0) {
       PAL_LOGE(TAG, "cannot start touch task");
     }
   } else {

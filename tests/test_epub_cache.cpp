@@ -173,6 +173,7 @@ std::string opf_xml() {
          "<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\">"
          "<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
          "<dc:title>Test Book</dc:title>"
+         "<dc:creator>Author</dc:creator>"
          "<meta name=\"cover\" content=\"cover-img\"/>"
          "</metadata>"
          "<manifest>"
@@ -317,6 +318,10 @@ int main() {
   assert(reader::epub::inspect_cache(paths, fresh) == Status::Ok);
   assert(!fresh);
   assert(reader::epub::build_cache(paths, detail) == Status::Ok);
+
+  std::string listing;
+  assert(read_file(paths.dir + "/listing", listing));
+  assert(listing == "1\nTest Book\nAuthor\n");
 
   // Extracted text: cover image first, invisible chapter markers, inline image
   // markers at their positions, a placeholder for PNG, nothing for the tiny

@@ -99,10 +99,37 @@ reader_err_t Browser::open(const char* path) {
   return refresh();
 }
 
+bool book_entry(const std::string& path, Entry& entry) {
+  if (path.compare(0, sizeof(SD_MOUNT_POINT), SD_MOUNT_POINT "/") != 0 ||
+      path.find("/../") != std::string::npos || (!is_txt(path) && !is_epub(path))) return false;
+  struct stat info{};
+  if (bk_vfs_stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
+  entry = {text::gbk_to_utf8(path.substr(path.rfind('/') + 1)), path,
+           is_txt(path) ? EntryKind::TextFile : EntryKind::EpubFile};
+  return true;
+}
+
+reader_err_t Browser::locate(const std::string& path, size_t rows) {
+  const size_t slash = path.rfind('/');
+  if (slash == std::string::npos || !rows) return READER_ERR_INVALID_ARG;
+  const auto result = open(path.substr(0, slash).c_str());
+  if (result != READER_OK) return result;
+  for (size_t i = 0; i < entries_.size(); ++i) {
+    if (entries_[i].path == path) {
+      selected_ = i;
+      first_ = i / rows * rows;
+      ensure_selected_visible(rows);
+      return READER_OK;
+    }
+  }
+  return READER_ERR_NOT_FOUND;
+}
+
 reader_err_t Browser::refresh() {
   entries_.clear();
   DIR* directory = bk_vfs_opendir(path_.c_str());
-  if (directory == nullptr) return READER_ERR_NOT_FOUND;
+  available_ = directory != nullptr;
+  if (!available_) return READER_ERR_NOT_FOUND;
   unsigned counts[5] = {};  // 按 EntryKind 下标统计
   size_t skipped = 0;
   while (struct dirent* item = bk_vfs_readdir(directory)) {

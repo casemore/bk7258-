@@ -50,7 +50,7 @@ SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_h
   SettingsLayout l{};
   l.title_baseline = 26 + static_cast<int>(f.ascender);
   l.rule_y = l.title_baseline + static_cast<int>(f.descender) + 2;
-  l.content_top = l.rule_y + 4;
+  l.content_top = 96;
   const BackHint hint = back_hint(f, frame_width);
   l.hint_left = hint.left;
   l.hint_baseline = std::min(hint.baseline,
@@ -60,7 +60,7 @@ SettingsLayout settings_layout(const font::Font& f, int frame_width, int frame_h
   l.row_limit = std::min(hint_top - 6, TOUCH_BACK_BUTTON_Y - 8);
   const int h = text_height(f);
   const int row_min = h;
-  int row_step = std::max(h + 14, 56);
+  int row_step = 100;
   const auto card_gap_for = [&](int rs) {
     const int gap = std::max(2, rs / 24);
     return std::min(gap, std::max(0, rs - h));

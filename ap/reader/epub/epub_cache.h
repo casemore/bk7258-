@@ -34,6 +34,14 @@ Status inspect_cache(const CachePaths& paths, bool& fresh);
 // paths.dir. On failure the old cache is kept and temp_dir is removed.
 Status build_cache(const CachePaths& paths, std::string& detail);
 
+// Read only OPF and the declared cover. Does not rebuild the text or modify
+// its RIDX. The caller removes the temporary cover after making a thumbnail.
+struct ListingCover {
+  std::string path;
+  uint8_t kind = 0;
+};
+Status prepare_listing(const CachePaths& paths, ListingCover& cover);
+
 // cache_paths + inspect + build. `info.fresh` reports whether an existing
 // cache was reused.
 Status ensure_cache(const char* epub, CacheInfo& info, std::string& detail);

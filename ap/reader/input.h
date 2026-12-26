@@ -27,6 +27,11 @@ enum class EventType : unsigned char {
   TouchPageNext,
   TouchOpenJump,
   TouchExit,
+  TouchHome,
+  TouchShelf,
+  TouchWifi,
+  TouchSettings,
+  TouchResume,
 };
 
 struct Event {

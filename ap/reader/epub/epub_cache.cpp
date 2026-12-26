@@ -242,6 +242,7 @@ struct SpineRef {
 
 struct Package {
   String title;
+  String author;
   String cover_id;
   String toc_id;
   std::vector<ManifestItem, PsramAllocator<ManifestItem>> items;
@@ -724,6 +725,7 @@ Status parse_opf(std::string_view xml, std::string_view opf_path, Package& packa
   bool in_manifest = false;
   bool in_spine = false;
   bool in_title = false;
+  bool in_author = false;
   for (;;) {
     const XmlToken token = reader.next();
     if (token == XmlToken::Eof) break;
@@ -737,7 +739,9 @@ Status parse_opf(std::string_view xml, std::string_view opf_path, Package& packa
         in_spine = true;
         if (const XmlAttribute* toc = reader.attribute("toc")) package.toc_id = toc->value.c_str();
       } else if (in_metadata && name == "title") {
-        in_title = true;
+        in_title = package.title.empty() && !reader.self_closing();
+      } else if (in_metadata && name == "creator") {
+        in_author = package.author.empty() && !reader.self_closing();
       } else if (in_metadata && name == "meta") {
         const XmlAttribute* meta_name = reader.attribute("name");
         const XmlAttribute* content = reader.attribute("content");
@@ -774,6 +778,8 @@ Status parse_opf(std::string_view xml, std::string_view opf_path, Package& packa
       const std::string_view name = reader.name();
       if (name == "title") {
         in_title = false;
+      } else if (name == "creator") {
+        in_author = false;
       } else if (name == "metadata") {
         in_metadata = false;
       } else if (name == "manifest") {
@@ -783,9 +789,29 @@ Status parse_opf(std::string_view xml, std::string_view opf_path, Package& packa
       }
     } else if (token == XmlToken::Text && in_title) {
       package.title.append(reader.text().data(), reader.text().size());
+    } else if (token == XmlToken::Text && in_author) {
+      package.author.append(reader.text().data(), reader.text().size());
     }
   }
   return Status::Ok;
+}
+
+void write_listing(const std::string& dir, const Package& package, bool cover) {
+  std::string data = cover ? "1\n" : "0\n";
+  for (const auto* field : {&package.title, &package.author}) {
+    size_t n = std::min<size_t>(180, field->size());
+    while (n && n < field->size() && ((*field)[n] & 0xc0) == 0x80) --n;
+    for (size_t i = 0; i < n; ++i) {
+      const auto c = static_cast<unsigned char>((*field)[i]);
+      if (c >= 32) data.push_back(c);
+    }
+    data += '\n';
+  }
+  const auto path = dir + "/listing";
+  if (auto* file = pal_file_open_write(path.c_str())) {
+    const bool ok = write_all(file, data);
+    if (pal_file_close(file) != READER_OK || !ok) pal_file_remove(path.c_str());
+  }
 }
 
 std::vector<std::string> spine_documents(const Package& package) {
@@ -1083,7 +1109,7 @@ bool feed_sink(void* raw, const uint8_t* data, size_t size) {
   return static_cast<FeedContext*>(raw)->parser->feed(data, size);
 }
 
-Status build_cache_impl(const CachePaths& paths, std::string& detail) {
+Status build_cache_impl(const CachePaths& paths, std::string& detail, ListingCover* preview) {
   const int64_t build_start_us = pal_now_us();
   BuildIo* io = t_build_io;
   pal_stat_t source_info{};
@@ -1144,6 +1170,28 @@ Status build_cache_impl(const CachePaths& paths, std::string& detail) {
     detail = status == Status::TooLarge ? "OPF 条目过多" : "OPF 解析失败";
     return status;
   }
+  if (preview) {
+    // Use the same ZIP limits, image validation, and allocation guard as a
+    // full open. Never overwrite img_0.* in an existing reading cache.
+    if (!make_dir(paths.dir)) return Status::CacheIo;
+    const ManifestItem* cover = select_cover(package);
+    if (cover && is_cover_image_item(*cover)) {
+      if (const auto* entry = find_entry_ignore_case(archive, cover->path)) {
+        BuildState state;
+        state.archive = &archive;
+        state.temp_dir = paths.temp_dir;
+        state.prefix.resize(kPrefixBytes);
+        uint32_t index = 0;
+        if (extract_image(state, *entry, cover->path, true, index) == ImageResult::Added) {
+          const auto& img = state.meta.images[index];
+          preview->kind = img.kind;
+          preview->path = paths.temp_dir + "/" + img.name.c_str();
+        }
+      }
+    }
+    write_listing(paths.dir, package, !preview->path.empty());
+    return Status::Ok;
+  }
   const std::vector<std::string> documents = spine_documents(package);
   if (documents.empty()) {
     detail = "spine 没有可读的 XHTML";
@@ -1171,6 +1219,7 @@ Status build_cache_impl(const CachePaths& paths, std::string& detail) {
   state.temp_dir = paths.temp_dir;
   state.prefix.resize(kPrefixBytes);
 
+  bool have_cover = false;
   const ManifestItem* cover = select_cover(package);
   if (cover != nullptr && is_cover_image_item(*cover)) {
     const ZipEntry* cover_entry = find_entry_ignore_case(archive, cover->path);
@@ -1182,6 +1231,7 @@ Status build_cache_impl(const CachePaths& paths, std::string& detail) {
         return state.error;
       }
       if (result == ImageResult::Added) {
+        have_cover = true;
         std::string marker;
         marker.push_back(kImageMarker);
         marker += std::to_string(index);
@@ -1236,6 +1286,8 @@ Status build_cache_impl(const CachePaths& paths, std::string& detail) {
     return Status::Empty;
   }
 
+  // The optional shelf file is independent of the text cache and its offsets.
+  write_listing(paths.temp_dir, package, have_cover);
   state.meta.extractor_version = kExtractorVersion;
   state.meta.source_size = source_info.size;
   state.meta.source_mtime = 0;  // pal_file_stat 不提供 mtime，改由 sample_hash 判定
@@ -1349,7 +1401,7 @@ Status inspect_cache(const CachePaths& paths, bool& fresh) {
   return Status::Ok;
 }
 
-Status build_cache(const CachePaths& paths, std::string& detail) {
+static Status run_extraction(const CachePaths& paths, std::string& detail, ListingCover* preview) {
   BuildIo io;
   io.text_buf = static_cast<uint8_t*>(pal_psram_malloc(kWriteBufferBytes));
   io.image_buf = static_cast<uint8_t*>(pal_psram_malloc(kWriteBufferBytes));
@@ -1371,7 +1423,7 @@ Status build_cache(const CachePaths& paths, std::string& detail) {
   t_in_build = true;
   Status status = Status::NoMemory;
   if (setjmp(g_oom_jump) == 0) {
-    status = build_cache_impl(paths, detail);
+    status = build_cache_impl(paths, detail, preview);
   } else {
     detail = "内存不足";
   }
@@ -1386,6 +1438,16 @@ Status build_cache(const CachePaths& paths, std::string& detail) {
     remove_tree(paths.temp_dir);
   }
   return status;
+}
+
+Status build_cache(const CachePaths& paths, std::string& detail) {
+  return run_extraction(paths, detail, nullptr);
+}
+
+Status prepare_listing(const CachePaths& paths, ListingCover& cover) {
+  cover = {};
+  std::string detail;
+  return run_extraction(paths, detail, &cover);
 }
 
 Status ensure_cache(const char* epub, CacheInfo& info, std::string& detail) {

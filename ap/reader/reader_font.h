@@ -30,7 +30,14 @@ struct Font {
   uint32_t bitmap_size;
   const Glyph* glyphs;
   const uint8_t* bitmap;
+  bool packed_2bpp = false;
 };
+
+// Fixed UI labels use native TextAA subsets. Arbitrary filenames can use the
+// complete embedded 24px font independently of the selected reading font.
+const Font& ui_font(int px = 24);
+const Font& fallback_font();
+reader_err_t cycle_size();
 
 const Glyph* find(const Font& font, uint32_t codepoint);
 int advance(const Font& font, uint32_t codepoint);
@@ -39,8 +46,8 @@ int advance(const Font& font, uint32_t codepoint);
 
 enum class Face : uint8_t { Serif = 0, Sans = 1 };
 
-// Available pixel sizes for each face.
-constexpr uint8_t kSizes[] = {32};
+// Native sizes in the bundled SD font family. Other families are discovered from their headers.
+constexpr uint8_t kSizes[] = {26, 28, 30, 32, 36};
 constexpr int kSizeCount = sizeof(kSizes) / sizeof(kSizes[0]);
 
 struct FontInfo {
@@ -59,13 +66,13 @@ const Font& body_font();
 // body_font(); the embedded 1bpp fallback is promoted to coverage 0/3.
 const Font& gray4_body_font();
 
-// True only when `font` is the loaded SD font and its bitmap is packed 2bpp.
+// True for packed 2bpp bitmaps, including UI subsets and SD fonts.
 bool is_gray4_font(const Font& font);
 
-// UI remains 1bpp. Gray4 glyph coverage is thresholded for UI rendering.
+// The UI and the reading page both use the TextAA gray plane.
 bool body_font_is_gray4();
 
-// True while a usable SD font is loaded (1bpp or 2bpp). Index construction uses
+// True while a usable packed 2bpp SD font is loaded. Index construction uses
 // this to decide whether the large font storage must be released temporarily.
 bool sd_font_loaded();
 
@@ -82,10 +89,12 @@ uint32_t body_font_layout_hash();
 // 3-gray files are accepted for the TextAA reading path.
 reader_err_t discover_sd_fonts();
 const char* current_font_name();
+const char* current_family();
+bool has_other_sizes();
+bool last_switch_failed();
 reader_err_t select_next_font();
 
-// Release the SD font before large image operations. The next boot will reload
-// the persisted selection after the SD card is mounted.
+// Release the SD font temporarily. Discovery restores the preferred size.
 void release_sd_font();
 
 // Register a callback invoked once if loading a font cannot find a large enough

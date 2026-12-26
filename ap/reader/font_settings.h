@@ -13,11 +13,10 @@ namespace reader::font::settings {
 // If not set, defaults are Face::Serif and 32.
 reader_err_t load(Face& face, uint8_t& size);
 
-// Save font face and size to NVS.
-reader_err_t save(Face face, uint8_t size);
+// Persist the selected file together with the preferred native size.
+reader_err_t save(Face face, uint8_t size, const char* sd_name);
 
-// Persistent SD font basename. Empty selects the embedded fallback.
+// An empty name selects the embedded face. NOT_FOUND means no preference yet.
 reader_err_t load_sd_font(char* name, size_t capacity);
-reader_err_t save_sd_font(const char* name);
 
 }  // namespace reader::font::settings

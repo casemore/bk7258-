@@ -52,6 +52,7 @@ class Session {
 
   /** 相对翻页，返回是否真的移动了。 */
   bool turn(int delta);
+  int current_chapter() const;
 
   /** 读取指定页正文但不改变当前页/进度；用于预渲染下一页。 */
   reader_err_t preview_page(uint32_t page, std::string& text);

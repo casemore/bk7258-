@@ -219,7 +219,7 @@ index_format::Metadata metadata_for(const std::string& path, uint64_t file_size,
       file_size,
       modified,
       index_format::layout_signature(
-          EPD_WIDTH - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT,
+          LAYOUT_TEXT_WIDTH,
           display::text_layout_height(),
           font.line_height, font.pixel_size, 4, font.glyph_count, enc_code,
           font::body_font_layout_hash()),
@@ -747,7 +747,7 @@ void Reader::build_transcoded_pages(const std::string& raw, size_t& raw_cursor,
     const uint64_t page_offset = pending_offset + raw_cursor;
 
     layout::Config config;
-    config.width = EPD_WIDTH - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT;
+    config.width = LAYOUT_TEXT_WIDTH;
     config.height = display::text_layout_height();
     config.line_height = layout_font.line_height;
     config.tab_columns = 4;
@@ -1226,7 +1226,7 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
       // value after an inserted field, and getting break_before_chapter or
       // collect_glyphs wrong here changes pagination without any error.
       layout::Config config;
-      config.width = EPD_WIDTH - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT;
+      config.width = LAYOUT_TEXT_WIDTH;
       config.height = display::text_layout_height();
       config.line_height = layout_font.line_height;
       config.tab_columns = 4;
@@ -1379,6 +1379,7 @@ reader_err_t Reader::build_index(PageIndex& index) {
   if (probe < 0) return READER_FAIL;
   const uint64_t end = static_cast<uint64_t>(probe);
   const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
+  const bool indexed_with_sd_font = font::sd_font_loaded();
 
   const int64_t started_us = pal_now_us();
   reader_err_t result = load_index(metadata, index);
@@ -1417,6 +1418,11 @@ reader_err_t Reader::build_index(PageIndex& index) {
     if (restore_result != READER_OK && restore_result != READER_ERR_NOT_FOUND) {
       PAL_LOGW(TAG, "cannot restore SD font after indexing: %s", reader_err_name(restore_result));
     }
+    // The card can change or a font reload can fail while indexing. Never
+    // display an index built for different native advances.
+    if ((indexed_with_sd_font || font::sd_font_loaded()) &&
+        metadata_for(path_, end, encoding_, explicit_markers_).layout_signature != metadata.layout_signature)
+      return READER_ERR_INVALID_STATE;
     const reader_err_t reload_result = load_index(metadata, index);
     if (reload_result != READER_OK) {
       PAL_LOGW(TAG, "cannot reload saved RIDX: %s", reader_err_name(reload_result));

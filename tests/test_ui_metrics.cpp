@@ -61,7 +61,7 @@ void test_settings_layout() {
   assert(last_bottom <= l.hint_baseline - static_cast<int>(f.ascender) - 6);
   assert(last_bottom <= TOUCH_BACK_BUTTON_Y - 8);
 
-  // 触摸命中：分类列表 3 行；进入各分类后只命中该分类的选项行。
+  // 触摸命中：分类列表 4 行；进入各分类后只命中该分类的选项行。
   for (int category = -1; category < 3; ++category) {
     const int rows = reader::ui::settings_page_row_count(category);
     for (int i = 0; i < rows; ++i) {
@@ -76,8 +76,8 @@ void test_settings_layout() {
       assert(reader::touch::settings_row_at_y(top + l.card_h / 2, category) == -1);
     }
   }
-  // 分类列表只有 3 行：第 4 个布局槽位不能命中。
-  assert(reader::touch::settings_row_at_y(settings_row_top(l, 3) + l.card_h / 2, -1) == -1);
+  // 分类列表增加关于设备，第 5 个布局槽位不能命中。
+  assert(reader::touch::settings_row_at_y(settings_row_top(l, 4) + l.card_h / 2, -1) == -1);
   assert(reader::touch::settings_row_at_y(EPD_HEIGHT - 1, -1) == -1);
 }
 

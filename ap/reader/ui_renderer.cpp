@@ -11,8 +11,8 @@
 #include "reader_font.h"
 #include "text_layout.h"
 #include "touch/hit_test.h"
-#include "ui_gfx.h"
-#include "ui_icons.h"
+#include "rikka.h"
+#include "filename_codec.h"
 #include "ui_metrics.h"
 
 namespace reader::ui {
@@ -39,29 +39,7 @@ void gray_pixel(GrayFrame frame, int x, int y, uint8_t gray) {
   byte = static_cast<uint8_t>((byte & ~(0x03 << shift)) | (gray << shift));
 }
 
-// ── UI 文字灰阶叠加层 ────────────────────────────────────────────
-//
-// 只有文字绘制函数（draw_glyph / draw_dash_1bpp）会写它。
-// 圆角框、分隔线、图标、进度点都是纯黑白，留在 1bpp 的 Frame 里不动 ——
-// 这样它们不会带上灰阶。
-
 GrayFrame* g_ui_gray_target = nullptr;
-
-// 把一个 2bpp coverage（0=无墨 .. 3=全墨）写进 UI 灰阶层。
-// 编码与阅读页一致：gray = 3 - coverage（0=黑 3=白）。
-void ui_gray_coverage(int x, int y, uint8_t coverage) {
-  if (g_ui_gray_target == nullptr) return;
-  gray_pixel(*g_ui_gray_target, x, y, static_cast<uint8_t>(3 - coverage));
-}
-
-// ── Dash fallback for glyphs the font does not contain ────────────
-//
-// Books routinely use the box-drawing characters (U+2500 ─ etc.) or the
-// various dash codepoints as a visual horizontal rule. Fonts generated for
-// this reader often cover only U+2014, so those characters would otherwise
-// render as nothing at all (a blank advance) and the reader would silently
-// eat a visible line of text. When the font has no glyph for a dash-like
-// codepoint we draw a solid rule ourselves instead.
 
 bool is_dash_like(uint32_t cp) {
   switch (cp) {
@@ -89,96 +67,6 @@ bool is_dash_like(uint32_t cp) {
   }
 }
 
-// Rule geometry, in pixels of the glyph's own coordinate space. The dash sits
-// on the text baseline like the real glyph would, occupying most of the
-// advance width and roughly one stroke of the pixel size.
-struct DashRule {
-  int left;
-  int top;
-  int width;
-  int thickness;
-};
-
-// The solid box-drawing rules (U+2500/2501) are designed to join edge to edge
-// into a continuous line when repeated. Everything else (text dashes, and the
-// intentionally dashed box-drawing variants) keeps a small side bearing so it
-// reads as a dash rather than a rule.
-bool is_solid_box_rule(uint32_t cp) { return cp == 0x2500 || cp == 0x2501; }
-
-DashRule dash_rule(const font::Font& font, int advance, bool join) {
-  const int px = std::max<int>(font.pixel_size, 1);
-  const int thickness = std::max(px / 12, 2);
-  // Centre the rule vertically a little above the baseline, matching where
-  // fonts place a dash.
-  const int top = -(px * 3) / 10 - thickness / 2;
-  if (join) return DashRule{0, top, std::max(advance, 1), thickness};
-  const int inset = px / 16;
-  const int width = std::max(advance - 2 * inset, 1);
-  return DashRule{inset, top, width, thickness};
-}
-
-void draw_dash_1bpp(Frame frame, int x, int baseline, const font::Font& font,
-                    int advance, bool inverted, bool join) {
-  const DashRule rule = dash_rule(font, advance, join);
-  for (int row = 0; row < rule.thickness; ++row) {
-    for (int col = 0; col < rule.width; ++col) {
-      pixel(frame, x + rule.left + col, baseline + rule.top + row, !inverted);
-      // 破折号是实心规则线，没有灰阶：灰阶层标成全黑，和 1bpp 层一致。
-      ui_gray_coverage(x + rule.left + col, baseline + rule.top + row, 3);
-    }
-  }
-}
-
-void draw_dash_gray4(GrayFrame frame, int x, int baseline, const font::Font& font,
-                     int advance, bool join) {
-  const DashRule rule = dash_rule(font, advance, join);
-  for (int row = 0; row < rule.thickness; ++row) {
-    for (int col = 0; col < rule.width; ++col) {
-      gray_pixel(frame, x + rule.left + col, baseline + rule.top + row, 0);
-    }
-  }
-}
-
-int draw_glyph_gray4(GrayFrame frame, int x, int baseline, const font::Font& font,
-                     uint32_t codepoint) {
-  const font::Glyph* glyph = font::find(font, codepoint);
-  if (glyph == nullptr) glyph = font::find(font, 0xfffd);
-  if (glyph == nullptr) {
-    if (is_dash_like(codepoint)) {
-      draw_dash_gray4(frame, x, baseline, font, font.pixel_size, is_solid_box_rule(codepoint));
-      return font.pixel_size;
-    }
-    return font.pixel_size;
-  }
-  const uint8_t* bitmap = font.bitmap + glyph->offset;
-  const bool gray4_source = font::body_font_is_gray4();
-  const int row_bytes = gray4_source ? (glyph->width + 3) / 4
-                                     : (glyph->width + 7) / 8;
-  const int top = baseline - glyph->bearing_y;
-  const int left = x + glyph->bearing_x;
-  for (int row = 0; row < glyph->height; ++row) {
-    for (int col = 0; col < glyph->width; ++col) {
-      // coverage 原样写进 2bpp 帧：驱动层 textaa_build_inputs() 会把 1/2 两个
-      // 中间灰合并成 TextAA 的那一个灰。这里不再做二次量化 —— 二次量化会
-      // 破坏字形（4 级字库的深浅两级压成一级后笔画粗细不均）。
-      const uint8_t coverage = gray4_source
-          ? static_cast<uint8_t>((bitmap[row * row_bytes + col / 4] >>
-                                  (6 - 2 * (col % 4))) & 0x03)
-          : static_cast<uint8_t>((bitmap[row * row_bytes + col / 8] &
-                                  (0x80 >> (col % 8))) != 0 ? 3 : 0);
-      if (coverage != 0) gray_pixel(frame, left + col, top + row,
-                                    static_cast<uint8_t>(3 - coverage));
-    }
-  }
-  return std::max<int>(glyph->advance, 1);
-}
-
-void draw_solid_gray(GrayFrame frame, int x, int y, int width, int height,
-                     uint8_t gray) {
-  for (int yy = y; yy < y + height; ++yy)
-    for (int xx = x; xx < x + width; ++xx) gray_pixel(frame, xx, yy, gray);
-}
-
 // ── UTF-8 decoder ─────────────────────────────────────────────────
 
 bool next_utf8(std::string_view text, size_t& offset, uint32_t& codepoint) {
@@ -201,809 +89,451 @@ bool next_utf8(std::string_view text, size_t& offset, uint32_t& codepoint) {
 }
 
 
-// ── Glyph rendering (uses current font) ───────────────────────────
+using art::Sprite;
+constexpr int kLeft = 28, kRight = EPD_WIDTH - kLeft;
+constexpr int kCenter = EPD_WIDTH / 2;
 
-int draw_glyph(Frame frame, int x, int baseline, const font::Font& font, uint32_t codepoint, bool inverted) {
-  const font::Glyph* glyph = font::find(font, codepoint);
-  if (glyph == nullptr) glyph = font::find(font, 0xfffd);
-  if (glyph == nullptr) {
-    if (is_dash_like(codepoint)) draw_dash_1bpp(frame, x, baseline, font, font.pixel_size, inverted, is_solid_box_rule(codepoint));
-    return font.pixel_size;
+// Pixel coverage is 0..3. The UI has a mono plane plus a TextAA overlay.
+// Reading uses the same primitives, writing directly to its single gray plane.
+class Canvas {
+ public:
+  explicit Canvas(Frame frame, bool reset = true) : mono_(frame), gray_(g_ui_gray_target) { if (reset) clear(frame); }
+  explicit Canvas(GrayFrame& frame) : gray_(&frame) {
+    std::fill(frame.pixels, frame.pixels + frame.height * frame.stride,
+              display::inverted() ? 0 : 0xff);
   }
-  const uint8_t* bitmap = font.bitmap + glyph->offset;
-  // 只有当前正文字体是 2bpp 时才有灰阶可写。内置 1bpp 字库（或 UI 用别的
-  // 字体时）强行量化只会得到 0/3 两级，等于白写一遍。
-  const bool gray4_source = font::body_font_is_gray4() &&
-                            font.bitmap == font::body_font().bitmap;
-  const int row_bytes = gray4_source ? (glyph->width + 3) / 4
-                                     : (glyph->width + 7) / 8;
-  const int top = baseline - glyph->bearing_y;
-  const int left = x + glyph->bearing_x;
-  for (int row = 0; row < glyph->height; ++row) {
-    for (int col = 0; col < glyph->width; ++col) {
-      const uint8_t coverage = gray4_source
-          ? static_cast<uint8_t>((bitmap[row * row_bytes + col / 4] >>
-                                  (6 - 2 * (col % 4))) & 0x03)
-          : static_cast<uint8_t>((bitmap[row * row_bytes + col / 8] &
-                                  (0x80 >> (col % 8))) != 0 ? 3 : 0);
-      // 1bpp 层：阈值化（>= 2 算黑），保持图形层现有行为。
-      if (coverage >= 2) pixel(frame, left + col, top + row, !inverted);
-      // 2bpp 层：保留完整灰阶。上屏时灰阶层有内容的像素以它为准，
-      // 所以这里连 coverage 1 的浅灰也要写 —— 只写 >= 2 等于丢掉抗锯齿。
-      if (coverage != 0) ui_gray_coverage(left + col, top + row, coverage);
+  void dot(int x, int y, int coverage) {
+    if (mono_.pixels) pixel(mono_, x, y, coverage >= 2);
+    if (gray_ && gray_->pixels) gray_pixel(*gray_, x, y, 3 - coverage);
+  }
+  void rect(int x, int y, int w, int h, int coverage = 3) {
+    for (int j = y; j < y + h; ++j)
+      for (int i = x; i < x + w; ++i) dot(i, j, coverage);
+  }
+  void icon(Sprite src, int cx, int cy, int size = 0) {
+    const int w = size ? size : src.width;
+    const int h = size ? size : src.height;
+    const auto* bits = rikka_assets + src.offset;
+    for (int y = 0; y < h; ++y) {
+      const int row = (y * src.height / h) * src.width;
+      for (int x = 0; x < w; ++x) {
+        const int i = row + x * src.width / w;
+        const int cov = (bits[i / 4] >> (6 - 2 * (i % 4))) & 3;
+        if (cov) dot(cx + x - w / 2, cy + y - h / 2, cov);
+      }
     }
   }
-  return std::max<int>(glyph->advance, 1);
-}
 
-void draw_utf8(Frame frame, int x, int baseline, const font::Font& font, std::string_view text, bool inverted = false) {
-  size_t offset = 0;
-  uint32_t codepoint = 0;
-  while (next_utf8(text, offset, codepoint)) x += draw_glyph(frame, x, baseline, font, codepoint, inverted);
-}
-
-int utf8_width(const font::Font& font, std::string_view text) {
-  size_t offset = 0;
-  uint32_t codepoint = 0;
-  int width = 0;
-  while (next_utf8(text, offset, codepoint)) {
-    const font::Glyph* glyph = font::find(font, codepoint);
-    if (glyph == nullptr) glyph = font::find(font, 0xfffd);
-    width += glyph != nullptr ? std::max<int>(glyph->advance, 1) : font.pixel_size;
+  // Glyph metrics and coverage come from the same native bitmap used by
+  // pagination. No resampling or extra quantization in the drawing path.
+  void glyph(const font::Font& f, uint32_t cp, int x, int baseline) {
+    const auto* g = font::find(f, cp);
+    if (!g && is_dash_like(cp)) {
+      rect(x, baseline - f.pixel_size / 3, font::advance(f, cp), std::max(f.pixel_size / 12, 2));
+      return;
+    }
+    if (!g) g = font::find(f, 0xfffd);
+    if (!g || !g->width || !g->height) return;
+    const int left = x + g->bearing_x, top = baseline - g->bearing_y;
+    const bool gray = font::is_gray4_font(f);
+    const int stride = gray ? (g->width + 3) / 4 : (g->width + 7) / 8;
+    for (int j = 0; j < g->height; ++j) {
+      const auto* row = f.bitmap + g->offset + stride * j;
+      for (int i = 0; i < g->width; ++i) {
+        const int cov = gray ? (row[i / 4] >> (6 - 2 * (i % 4))) & 3
+                             : (row[i / 8] & (0x80 >> (i % 8)) ? 3 : 0);
+        if (cov) dot(left + i, top + j, cov);
+      }
+    }
   }
-  return width;
-}
 
-void draw_utf8_gray4(GrayFrame frame, int x, int baseline, const font::Font& font,
-                     std::string_view text) {
-  size_t offset = 0;
-  uint32_t codepoint = 0;
-  while (next_utf8(text, offset, codepoint))
-    x += draw_glyph_gray4(frame, x, baseline, font, codepoint);
-}
-
-std::string fit_utf8(const font::Font& font, std::string_view text, int max_width) {
-  if (utf8_width(font, text) <= max_width) return std::string(text);
-  constexpr std::string_view suffix = "...";
-  const int suffix_width = utf8_width(font, suffix);
-  if (suffix_width >= max_width) return std::string(suffix);
-
-  std::string result;
-  size_t offset = 0;
-  uint32_t codepoint = 0;
-  while (offset < text.size()) {
-    const size_t begin = offset;
-    if (!next_utf8(text, offset, codepoint)) break;
-    const std::string_view candidate(text.data(), offset);
-    if (utf8_width(font, candidate) + suffix_width > max_width) break;
-    result.assign(text.data(), offset);
-    (void)begin;
-  }
-  result += suffix;
-  return result;
-}
-
-void draw_utf8_centered(Frame frame, int baseline, const font::Font& font, std::string_view text) {
-  draw_utf8(frame, std::max((frame.width - utf8_width(font, text)) / 2, 0), baseline, font, text);
-}
-
-// glyph_width() 曾在这里：单个码点的推进宽度。它只被 draw_utf8_wrapped()
-// 用，后者已删除（见下方说明），所以一并移除；需要宽度时用 utf8_width()。
-
-std::string format_bytes(uint64_t bytes) {
-  char buf[32];
-  if (bytes >= 1024ULL * 1024 * 1024) {
-    snprintf(buf, sizeof(buf), "%.1f GB", bytes / (1024.0 * 1024 * 1024));
-  } else if (bytes >= 1024ULL * 1024) {
-    snprintf(buf, sizeof(buf), "%.1f MB", bytes / (1024.0 * 1024));
-  } else if (bytes >= 1024ULL) {
-    snprintf(buf, sizeof(buf), "%.1f KB", bytes / 1024.0);
-  } else {
-    snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
-  }
-  return buf;
-}
-
-// draw_utf8_wrapped() 曾在这里：按给定像素宽度折行绘制文本，返回最后一行的
-// 基线。关于页改造后不再需要折行（版本/编译信息改用 draw_label_value_row()
-// 的单行截断），现在无人调用；留在匿名命名空间里会在 -Werror 下触发
-// -Wunused-function。
-
-// draw_menu_row() 曾在这里：给"标签 + 右侧值"的一行画标签，并用 text_reserve
-// 为右侧值预留宽度。它在设置页改造后被 row() 取代——row() 把标签和值都按
-// 可用宽度 fit_utf8() 截断，而 draw_menu_row 只截标签，值超长时两者会重叠
-// （SD 字体文件名可以任意长）。现在无人调用；留在匿名命名空间里会在
-// -Werror 下触发 -Wunused-function。
-
-// 画一行"左标签 + 右值"。先按两侧实际宽度判断；只有总宽度不够时才截断，
-// 且保留完整标签（6 个汉字的设置项不再被固定半宽误截），值拿剩余宽度。
-// 若标签自身就超过整行，则优先保留值、截断标签，保证任何长度组合都不重叠。
-constexpr int kLabelValueGap = 12;
-void draw_label_value_row(Frame frame, const font::Font& font, int baseline,
-                          int text_left, int text_right,
-                          std::string_view label, std::string_view value) {
-  if (text_right <= text_left) return;
-  const int inner = text_right - text_left;
-  const int label_natural = utf8_width(font, label);
-  const int value_natural = utf8_width(font, value);
-  int label_w;
-  int value_w;
-  if (label_natural + kLabelValueGap + value_natural <= inner) {
-    label_w = label_natural;
-    value_w = value_natural;
-  } else {
-    // 至少给值保留其自然宽度与三分之一行宽中的较小者；标签放得下时优先完整。
-    const int value_keep = std::min(value_natural, inner / 3);
-    if (label_natural + kLabelValueGap + value_keep <= inner) {
-      label_w = label_natural;
-      value_w = inner - label_w - kLabelValueGap;
+  enum Align { Left, Right, Center };
+  enum TextRole { Ui, BodyPreview, BookTitle };
+  void label(std::string_view str, int x, int cy, int px, int limit,
+             Align align = Left, TextRole role = Ui) {
+    if (str.empty()) return;
+    const auto& fallback = font::fallback_font();
+    const auto& body = font::body_font();
+    const auto* base = &font::ui_font(px);
+    if (role == BodyPreview) {
+      base = &body;
+    } else if (role == BookTitle && font::sd_font_loaded() &&
+               body.pixel_size >= 24 && body.pixel_size <= 42) {
+      base = &body;
+      px = body.pixel_size;
     } else {
-      value_w = value_keep;
-      label_w = std::max(inner - kLabelValueGap - value_w, 0);
+      // A name may contain arbitrary characters. Keep the entire line at one
+      // native size instead of scaling individual missing glyphs into the UI.
+      size_t offset = 0;
+      uint32_t ch;
+      while (next_utf8(str, offset, ch)) {
+        if (!font::find(*base, ch)) {
+          base = &fallback;
+          break;
+        }
+      }
+      px = base->pixel_size;
+    }
+    auto face = [&](uint32_t cp) -> const font::Font& {
+      if (font::find(*base, cp)) return *base;
+      if (font::find(fallback, cp)) return fallback;
+      return font::find(body, cp) ? body : fallback;
+    };
+    auto width = [&](uint32_t cp) {
+      const auto& f = face(cp);
+      const auto* g = font::find(f, cp);
+      if (!g) return px;
+      return std::max<int>(1, g->advance);
+    };
+    size_t pos = 0, end = 0;
+    int used = 0;
+    uint32_t cp = 0;
+    while (next_utf8(str, pos, cp)) {
+      const int n = width(cp);
+      if (n + used > limit) break;
+      used += n;
+      end = pos;
+    }
+    const bool shortened = end != str.size();
+    if (shortened) {
+      const int ellipsis = width(0x2026);
+      used = 0;
+      pos = end = 0;
+      while (next_utf8(str, pos, cp)) {
+        const int n = width(cp);
+        if (used + n + ellipsis > limit) break;
+        used += n;
+        end = pos;
+      }
+      used += ellipsis;
+    }
+    if (align == Right) x -= used;
+    if (align == Center) x -= used / 2;
+    const int baseline = cy + px * 3 / 8;
+    pos = 0;
+    while (pos < end && next_utf8(str, pos, cp)) {
+      glyph(face(cp), cp, x, baseline);
+      x += width(cp);
+    }
+    if (shortened) glyph(face(0x2026), 0x2026, x, baseline);
+  }
+  void heading(std::string_view title, std::string_view sub = {}) {
+    label(title, kLeft, 48, 36, 217);
+    label(sub, kRight, 52, 20, 200, Right);
+    rect(kLeft, 93, 424, 2);
+  }
+  void footer(std::string_view hint = {}) {
+    rect(kLeft, 710, 424, 2);
+    icon(art::back, 45, 755, 28);
+    label("返回", 72, 755, 24, 70);
+    label(hint, kRight, 755, 20, 288, Right);
+  }
+  void tabs(int selected) {
+    constexpr Sprite icons[] = {art::home, art::shelf, art::wifi, art::settings};
+    const char* names[] = {"首页", "书架", "传书", "设置"};
+    rect(0, touch::kTabTop - 1, EPD_WIDTH, 2);
+    for (int i = 0; i < 4; ++i) {
+      const int x = (i * 2 + 1) * EPD_WIDTH / 8;
+      if (i == selected) rect(x - 32, touch::kTabTop - 1, 64, 6);
+      icon(icons[i], x, 735, 36);
+      label(names[i], x, 773, 24, 110, Center);
     }
   }
+  void bar(int x, int y, int w, int percent) {
+    rect(x, y, w, 5, 1);
+    rect(x, y, w * percent / 100, 5);
+  }
 
-  draw_utf8(frame, text_left, baseline, font, fit_utf8(font, label, label_w));
-  // 值贴右边：按截断后的实际宽度右对齐，而不是按分配值，否则短值会飘离右边。
-  const std::string value_text = fit_utf8(font, value, value_w);
-  draw_utf8(frame, text_right - utf8_width(font, value_text), baseline, font, value_text);
+ private:
+  Frame mono_{};
+  GrayFrame* gray_;
+};
+
+bool valid(Frame f) {
+  return f.pixels && f.width == EPD_WIDTH && f.height == EPD_HEIGHT && f.stride == EPD_WIDTH / 8;
 }
 
-void draw_back_label(Frame frame, const font::Font& font) {
-  const int left = TOUCH_BACK_BUTTON_X;
-  const int top = TOUCH_BACK_BUTTON_Y;
-  const int right = left + TOUCH_BACK_BUTTON_W - 1;
-  const int bottom = top + TOUCH_BACK_BUTTON_H - 1;
-  for (int x = left; x <= right; ++x) {
-    pixel(frame, x, top, true);
-    pixel(frame, x, bottom, true);
+void book_row(Canvas& c, const shelf::Item& item, int cy) {
+  using Kind = browser::EntryKind;
+  const Kind kind = item.entry.kind;
+  const bool book = kind == Kind::TextFile || kind == Kind::EpubFile;
+  if (item.cover.size() == shelf::kCoverWidth * shelf::kCoverHeight / 4) {
+    for (int i = 0; i < shelf::kCoverWidth * shelf::kCoverHeight; ++i) {
+      const unsigned gray = (item.cover[i / 4] >> (6 - 2 * (i % 4))) & 3;
+      c.dot(30 + i % shelf::kCoverWidth, cy - 37 + i / shelf::kCoverWidth, 3 - gray);
+    }
+  } else if (book) {
+    constexpr Sprite covers[] = {art::cover0, art::cover1, art::cover2, art::cover3};
+    uint32_t hash = 0;
+    for (unsigned char ch : item.entry.path) hash = hash * 31 + ch;
+    c.icon(covers[hash % 4], 58, cy);
+  } else {
+    c.icon(kind == Kind::Directory ? art::folder : art::image, 57, cy);
   }
-  for (int y = top; y <= bottom; ++y) {
-    pixel(frame, left, y, true);
-    pixel(frame, right, y, true);
+  if (!book) {
+    c.label(item.title, 108, cy, 24, 313);
+  } else {
+    c.label(item.title, 108, cy - 16, 24, 236);
+    const char* ext = kind == Kind::TextFile ? "TXT" : "EPUB";
+    c.label(item.author.empty() ? ext : item.author + "  ·  " + ext, 108, cy + 20, 20, 239);
+    const int percent = item.summary.percent();
+    const std::string progress = percent < 0 ? (item.opened ? "在读" : "未读")
+        : percent == 100 ? "读完" : std::to_string(percent) + "%";
+    c.label(progress, 415, cy, 20, 66, Canvas::Right);
   }
-  draw_utf8(frame, left + 16, ui_metrics::back_text_baseline(font), font, "返回");
+  c.icon(art::arrow, 444, cy, 21);
 }
 
 }  // namespace
 
-// app.cpp 通过这两个函数挂上/取下 UI 灰阶层，所以必须在匿名命名空间之外。
-// （g_ui_gray_target 本身在匿名命名空间里，这里是同一翻译单元内的访问。）
 void set_ui_gray_target(GrayFrame* target) { g_ui_gray_target = target; }
 GrayFrame* ui_gray_target() { return g_ui_gray_target; }
 
 void clear(Frame frame, bool white) {
-  const bool actual_white = display::inverted() ? !white : white;
-  const uint8_t value = actual_white ? 0xff : 0x00;
-  std::fill(frame.pixels, frame.pixels + frame.stride * frame.height, value);
-  // 灰阶层与 1bpp 层同步清屏：2bpp 下 0xff = 每像素 11（白），0x00 = 黑。
-  if (g_ui_gray_target != nullptr &&
-      g_ui_gray_target->pixels != nullptr &&
-      g_ui_gray_target->width == frame.width &&
-      g_ui_gray_target->height == frame.height) {
-    std::fill(g_ui_gray_target->pixels,
-              g_ui_gray_target->pixels +
-                  g_ui_gray_target->stride * g_ui_gray_target->height,
-              value);
-  }
+  const uint8_t value = white != display::inverted() ? 0xff : 0;
+  std::fill_n(frame.pixels, frame.stride * frame.height, value);
+  if (g_ui_gray_target && g_ui_gray_target->pixels)
+    std::fill_n(g_ui_gray_target->pixels, g_ui_gray_target->stride * g_ui_gray_target->height, value);
 }
 
-// ── Legacy draw_text (kept for source compatibility, delegates to font) ──
-
-void draw_text(Frame frame, int x, int y, std::string_view text, bool inverted) {
-  const auto& font = font::body_font();
-  draw_utf8(frame, x, y + font.ascender, font, text, inverted);
-}
-
-// ── Main menu ─────────────────────────────────────────────────────
-
-// 主菜单行：图标 + 文字，外加一条圆角边框。
-//
-// 行几何完全复用 touch/hit_test.cpp 的 menu_first_row_y()/menu_row_step()：
-// 命中测试靠这两个函数把触摸 y 换算成行号，渲染侧用同一组函数才不会出现
-// "点到了但差半行"。因此这里不能自己另算一套行距。
-//
-// 行高由 menu_row_step() 按可用高度反算（铺满屏幕），所以卡片内边距、
-// 图标尺寸都跟着 row_step 走，而不是写死——否则行变高后图标会显得很小。
-reader_err_t render_main_menu(Frame frame, int selected_item, std::string_view battery_label) {
-  (void)selected_item;
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  clear(frame, true);
-
-  // 无休眠：本设备只有物理断电开关，菜单项与 MenuItem 枚举一一对应。
-  // 三处定义必须同步：这里的 items[]、menu.h 的 MenuItem、touch::menu_rows()。
-  // 触摸"点第 N 行"直接把行号 cast 成 MenuItem，错位就会点错入口。
-  constexpr std::string_view items[] = {"文件浏览器", "WiFi 文件管理", "设置", "关于"};
-  const uint8_t* icons[] = {icons::kBook, icons::kWifi,
-                            icons::kSettings, icons::kAbout};
-  constexpr int kItems = 4;
-  static_assert(sizeof(items) / sizeof(items[0]) == kItems, "menu item count");
-  static_assert(sizeof(icons) / sizeof(icons[0]) == kItems, "icon count");
-
-  // 标题 + 分隔线。u8g2 不可用（PSRAM 分配失败）时退回逐像素画线：
-  // 菜单必须始终有文字和分隔线，只是少了圆角框与图标。
-  constexpr int kSideMargin = 24;  // 与标题左对齐
-  const int title_baseline = touch::kMenuTitleBaseTop + font.ascender;
-  draw_utf8(frame, kSideMargin, title_baseline, font, "Rikka-READER");
-
-  // 标题行右侧：电池电压。与标题共用同一基线，右边缘对齐 kSideMargin。
-  //
-  // 用全尺寸数字（不是半尺寸）：480 宽屏上 "4.05V" 约 75px、标题约 200px，
-  // 两者之间余量充足，不需要缩字。可用宽度限到半屏，超长时 fit_utf8 会截断，
-  // 保证永远压不到标题。
-  if (!battery_label.empty()) {
-    const std::string text =
-        fit_utf8(font, battery_label, frame.width / 2 - kSideMargin);
-    draw_utf8(frame, frame.width - kSideMargin - utf8_width(font, text),
-              title_baseline, font, text);
-  }
-
-  const int rule_y = title_baseline + static_cast<int>(font.descender) + touch::kMenuRuleGap;
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) {
-    gfx_clear();
-    gfx_hline(kSideMargin, rule_y, frame.width - 2 * kSideMargin);
+reader_err_t render_main_menu(Frame frame, const std::vector<shelf::Item>& books,
+                              std::string_view battery, unsigned mv, std::string_view notice) {
+  if (!valid(frame)) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  c.icon(art::rikka, 46, 40, 40);
+  c.icon(art::wordmark, 172, 40);
+  c.label(battery, 395, 40, 20, 90, Canvas::Right);
+  c.rect(407, 29, 40, 22);
+  c.rect(409, 31, 36, 18, 0);
+  c.rect(448, 36, 4, 10);
+  if (mv) c.rect(412, 34, (std::clamp(mv, 3300U, 4200U) - 3300) / 30, 12);
+  c.icon(art::landscape, 240, touch::kHeroTop + art::landscape.height / 2);
+  c.icon(art::bookmark, 40, 109, 24);
+  c.label(books.empty() ? "开始阅读" : "继续阅读", 62, 109, 20, 135);
+  if (books.empty()) {
+    c.label("我的书架", 28, 163, 42, 220);
+    c.label("点击选择一本书", 30, 213, 20, 205);
   } else {
-    for (int x = kSideMargin; x < frame.width - kSideMargin; ++x) pixel(frame, x, rule_y, true);
+    const auto& first = books.front();
+    c.label(first.title, 28, 163, 24, 217, Canvas::Left, Canvas::BookTitle);
+    const auto& summary = first.summary;
+    const int p = summary.percent();
+    c.label(summary.chapter[0] ? summary.chapter : first.author, 30, 210, 20, 211);
+    if (p >= 0) {
+      c.bar(30, 245, 114, p);
+      c.label(std::to_string(p) + "%", 156, 248, 20, 65);
+    } else c.label("从书签继续", 30, 245, 20, 180);
   }
-
-  const int first_row_y = touch::menu_first_row_y();
-  const int row_step = touch::menu_row_step();
-
-  // 卡片：左右铺满到边距，行与行之间留一点缝，让 5 张卡片看起来是
-  // 独立的可点击块，而不是连成一片的表格。
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  const int card_gap = std::max(6, row_step / 14);   // 卡片间距随行高放大
-  const int card_h = row_step - card_gap;
-  const int card_pad = std::max(6, row_step / 16);   // 圆角半径也随行高走
-
-  // 图标按行高放大：行高 130 时用 48px 图标（1bpp 位图整数倍放大最清晰，
-  // 24 -> 48 是 2 倍，不会出现半像素发虚）。
-  int icon_scale = 1;
-  while (icon_scale < 3 && icons::kIconSize * (icon_scale + 1) <= card_h - 2 * card_pad) {
-    ++icon_scale;
+  c.label("最近阅读", kLeft, 395, 28, 145);
+  c.label("全部书籍", 423, 395, 20, 116, Canvas::Right);
+  c.icon(art::arrow, 444, 395, 22);
+  if (books.size() <= 1)
+    c.label("暂无更多阅读记录", kCenter, 524, 24, 406, Canvas::Center);
+  for (size_t i = 1; i < books.size() && i <= 3; ++i) {
+    const int y = touch::kRecentTop + (i - 1) * touch::kRecentPitch;
+    if (i > 1) c.rect(108, y, 344, 1, 1);
+    book_row(c, books[i], y + touch::kRecentPitch / 2);
   }
-  const int icon_px = icons::kIconSize * icon_scale;
-  const int content_x = card_x + std::max(14, card_h / 6);
-  const int icon_y_offset = (card_h - icon_px) / 2;
-  const int text_x = content_x + icon_px + std::max(14, card_h / 6);
-
-  if (gfx_ok) {
-    for (int i = 0; i < kItems; ++i) {
-      const int row_top = first_row_y + i * row_step;
-      gfx_rframe(card_x, row_top, card_w, card_h, card_pad + 4);
-      const int icon_y = row_top + icon_y_offset;
-      // 1bpp 位图整数倍放大：逐像素重复，保持边缘锐利。
-      if (icon_scale == 1) {
-        gfx_xbmp(content_x, icon_y, icons::kIconSize, icons::kIconSize, icons[i]);
-      } else {
-        for (int sy = 0; sy < icons::kIconSize; ++sy) {
-          for (int sx = 0; sx < icons::kIconSize; ++sx) {
-            const uint8_t* row = icons[i] + sy * icons::kIconStride;
-            if ((row[sx / 8] & (1u << (sx % 8))) == 0) continue;  // LSB 在左
-            gfx_box(content_x + sx * icon_scale, icon_y + sy * icon_scale,
-                    icon_scale, icon_scale);
-          }
-        }
-      }
-    }
-    // 先把 u8g2 画的框线和图标叠到帧上，再画文字：文字在框线之上，
-    // 且 flush 只把"画了的像素"变黑，不会盖掉已有内容。
-    gfx_flush_to(frame);
+  if (!notice.empty()) {
+    c.rect(0, 358, 480, 62, 0);
+    c.label(notice, 240, 395, 24, 415, Canvas::Center);
   }
-
-  for (int i = 0; i < kItems; ++i) {
-    const int row_top = first_row_y + i * row_step;
-    const int baseline =
-        row_top + (card_h + font.ascender - static_cast<int>(font.descender)) / 2;
-    draw_utf8(frame, text_x, baseline, font, items[i]);
-  }
-
+  c.tabs(0);
   return READER_OK;
+}
+
+reader_err_t render_file_browser(Frame frame, const browser::Browser& files) {
+  if (!valid(frame)) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  const bool root = files.path() == SD_MOUNT_POINT;
+  const int first = files.first(), n = files.entries().size();
+  const int end = std::min(first + touch::list_rows(), n);
+  if (root) {
+    c.heading("我的书架", n ? std::to_string(first + 1) + "–" + std::to_string(end) +
+                               " / " + std::to_string(n) : "");
+  } else {
+    c.heading("    上一级", text::gbk_to_utf8(files.path().substr(files.path().rfind('/') + 1)));
+    c.icon(art::back, 44, 49, 30);
+  }
+  if (!n) c.label(files.available() ? "暂无文件" : "目录不可用，请检查 SD 卡", 240, 375, 24, 392, Canvas::Center);
+  for (int i = first; i < end; ++i) {
+    const int y = touch::list_content_top() + (i - first) * touch::list_row_pitch();
+    if (i != first) c.rect(108, y, 344, 1, 1);
+    book_row(c, shelf::describe(files.entries()[i]), y + touch::list_row_pitch() / 2);
+  }
+  c.tabs(1);
+  return READER_OK;
+}
+
+void draw_text(Frame frame, int x, int y, std::string_view text) {
+  Canvas c(frame, false);
+  c.label(text, x, y + 14, 24, EPD_WIDTH - 2 * x);
 }
 
 reader_err_t render_indexing_dialog(Frame frame) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  clear(frame, true);
-  constexpr std::string_view message = "索引建立中";
-  const int text_width = utf8_width(font, message);
-  const int text_height = font.pixel_size;
-  constexpr int kPadX = 40;
-  constexpr int kPadY = 28;
-  const int box_x = std::max((frame.width - text_width) / 2 - kPadX, 0);
-  const int box_y = std::max(frame.height / 2 - text_height / 2 - kPadY, 0);
-  const int box_w = text_width + 2 * kPadX;
-  const int box_h = text_height + 2 * kPadY;
-
-  // Border (black)
-  for (int x = box_x; x < box_x + box_w; ++x) {
-    pixel(frame, x, box_y, true);
-    pixel(frame, x, box_y + box_h - 1, true);
-  }
-  for (int y = box_y; y < box_y + box_h; ++y) {
-    pixel(frame, box_x, y, true);
-    pixel(frame, box_x + box_w - 1, y, true);
-  }
-
-  // Centered text
-  const int baseline = box_y + kPadY + static_cast<int>(font.ascender);
-  draw_utf8(frame, box_x + kPadX, baseline, font, message);
+  if (!valid(frame)) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  c.icon(art::read, 240, 332, 60);
+  c.label("正在建立索引", 240, 414, 28, 420, Canvas::Center);
+  c.label("排版完成后自动打开", 240, 473, 20, 420, Canvas::Center);
   return READER_OK;
 }
 
-// ── WiFi file manager ─────────────────────────────────────────────
-
-reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::string_view password, std::string_view ip, bool client_connected, std::string_view status) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  clear(frame, true);
-
-  constexpr int kSideMargin = 24;
-  draw_back_label(frame, font);
-  draw_utf8(frame, kSideMargin, 56, font, "WiFi 文件管理");
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) gfx_clear();
-
-  const auto layout = ui_metrics::wifi_layout(font, frame.width);
-  constexpr int kRadius = 12;
-
-  if (gfx_ok) {
-    gfx_rframe(layout.card_x, layout.info_y, layout.card_w, layout.info_h, kRadius);
-    gfx_rframe(layout.card_x, layout.url_y, layout.card_w, layout.url_h, kRadius);
-    // 状态分隔线：连接卡与地址卡之间画一条细线，视觉上分组。
-    gfx_flush_to(frame);
+reader_err_t render_wifi_file_mgr(Frame frame, std::string_view ssid, std::string_view password,
+                                  std::string_view ip, bool connected, std::string_view status, bool active) {
+  if (!valid(frame)) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  c.heading("Wi-Fi 传书");
+  c.icon(art::wifi, 240, 172);
+  c.label(!active ? "热点未启动" : connected ? "设备已连接" : "等待设备连接",
+          240, 245, 28, 420, Canvas::Center);
+  if (active) {
+    c.label("1   连接阅读器热点", 30, 317, 24, 418);
+    c.label(ssid, 30, 369, 28, 418);
+    c.label("密码   " + std::string(password), 30, 424, 24, 418);
+    c.rect(28, 462, 424, 1);
+    c.label("2   在浏览器中打开", 30, 512, 24, 418);
+    c.label("http://" + std::string(ip), 30, 567, 28, 418);
   }
-
-  constexpr int info_rows = 3;
-  for (int i = 0; i < info_rows; ++i) {
-    const int baseline = ui_metrics::centered_baseline(
-        layout.info_y + layout.card_pad + i * layout.row_step, layout.row_step, font);
-    switch (i) {
-      case 0: draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "WiFi", ssid); break;
-      case 1: draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "密码", password); break;
-      default: draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "状态", client_connected ? "已连接" : "等待连接..."); break;
-    }
-  }
-
-  // 地址卡：标签一行，地址单独一行（地址可能很长，整行给足宽度）。
-  draw_utf8(frame, layout.text_left,
-            ui_metrics::centered_baseline(layout.url_y + layout.card_pad, layout.row_step, font),
-            font, "手机浏览器打开");
-  draw_utf8(frame, layout.text_left,
-            ui_metrics::centered_baseline(layout.url_y + layout.card_pad + layout.row_step,
-                                          layout.row_step, font),
-            font, fit_utf8(font, "http://" + std::string(ip), layout.text_right - layout.text_left));
-
-  // 传输状态里有文件名，可能很长：用当前字体宽度裁成省略号。
-  int y = layout.status_baseline;
-  if (!status.empty()) {
-    draw_utf8(frame, kSideMargin, y, font, fit_utf8(font, status, frame.width - 2 * kSideMargin));
-    y = layout.footer_baseline_status;
-  }
-  draw_utf8(frame, kSideMargin, y, font,
-            fit_utf8(font, "支持 TXT / EPUB / BMP", layout.footer_max_width));
+  c.label(status.empty() ? "离开本页将关闭热点" : status, 240, 654, 20, 424, Canvas::Center);
+  c.tabs(2);
   return READER_OK;
 }
 
-// ── File browser ──────────────────────────────────────────────────
-
-// 文件列表：每个条目一张圆角卡片。
-//
-// 行几何复用 touch::list_*()（list_content_top/list_row_pitch/list_rows）：
-// 命中测试靠它们把触摸 y 换算成条目下标，渲染侧用同一组函数才不会出现
-// "点到了但差半行"。所以这里不能自己另算一套行距。
-reader_err_t render_file_browser(Frame frame, const std::vector<std::string_view>& names, int first_item) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
+reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view title,
+                                      std::string_view text, int page, int pages,
+                                      bool epub_markers, std::string_view chapter) {
+  if (!frame.pixels || frame.width != EPD_WIDTH || frame.height != EPD_HEIGHT ||
+      frame.stride != EPD_WIDTH / 4) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
   const auto& font = font::body_font();
-  clear(frame, true);
-
-  constexpr int kSideMargin = 24;
-  constexpr int kHeaderBaseline = 56;
-  draw_utf8(frame, kSideMargin, kHeaderBaseline, font, "FILES");
-  draw_back_label(frame, font);
-
-  // 页脚：当前目录的条目数，右对齐，读作计数器而不是另一行。
-  constexpr int kFooterBottomMargin = 22;
-  const int footer_baseline = frame.height - kFooterBottomMargin;
-  const int item_count = static_cast<int>(names.size());
-  const std::string count_text = "共 " + std::to_string(item_count) + " 项";
-  const int count_x = std::max(kSideMargin, frame.width - kSideMargin - utf8_width(font, count_text));
-
-  // 行几何全部来自 hit_test，渲染与命中共用同一套数字。
-  const int content_top = touch::list_content_top();
-  const int pitch = touch::list_row_pitch();
-  const int rows = touch::list_rows();
-  const int max_first = std::max(0, item_count - rows);
-  const int first = item_count == 0 ? 0 : std::clamp(first_item, 0, max_first);
-  const int visible = std::min(rows, item_count - first);
-
-  constexpr int kTextX = 40;   // 卡片内文字左边距（含圆角余量）
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  const int gap = std::max(4, pitch / 12);
-  const int card_h = pitch - gap;
-  const int radius = std::max(6, pitch / 10);
-  const int text_max_width = card_x + card_w - kTextX - 12;
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) {
-    gfx_clear();
-    for (int row = 0; row < visible; ++row) {
-      const int row_top = content_top + row * pitch;
-      gfx_rframe(card_x, row_top, card_w, card_h, radius);
-    }
-    // 列表滚动提示：上方还有条目时画上箭头，下方还有时画下箭头。
-    // 用 u8g2 画实心三角，比逐像素 pixel() 更快。
-    constexpr int kArrowW = 9;
-    constexpr int kArrowH = 5;
-    const int center_x = frame.width / 2;
-    if (first > 0) {
-      for (int yy = 0; yy < kArrowH; ++yy) {
-        const int half = std::max(1, (kArrowW / 2) * (yy + 1) / kArrowH);
-        gfx_hline(center_x - half, content_top - 13 + yy, half * 2 + 1);
-      }
-    }
-    if (visible > 0 && first + visible < item_count) {
-      const int last_bottom = content_top + (visible - 1) * pitch + card_h;
-      for (int yy = 0; yy < kArrowH; ++yy) {
-        const int half = std::max(1, (kArrowW / 2) * (kArrowH - yy) / kArrowH);
-        gfx_hline(center_x - half, last_bottom + 6 + yy, half * 2 + 1);
-      }
-    }
-    gfx_flush_to(frame);
-  }
-
-  for (int row = 0; row < visible; ++row) {
-    const int item = first + row;
-    const int row_top = content_top + row * pitch;
-    const int baseline =
-        row_top + (card_h + font.ascender - static_cast<int>(font.descender)) / 2;
-    const std::string label = fit_utf8(font, names[item], text_max_width);
-    draw_utf8(frame, kTextX, baseline, font, label);
-  }
-
-  draw_utf8(frame, count_x, footer_baseline, font, count_text);
-  return READER_OK;
-}
-
-// ── Reader page ───────────────────────────────────────────────────
-
-reader_err_t render_reader_page_gray4(GrayFrame frame, std::string_view path,
-                                    std::string_view text, int page, int pages,
-                                    bool epub_markers) {
-  (void)path;
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 ||
-      frame.stride != 120) return READER_ERR_INVALID_ARG;
-  const auto& layout_font = font::body_font();
-  const auto& gray_font = font::gray4_body_font();
-  const auto bar = ui_metrics::reader_status_bar(gray_font, frame.height);
-  std::fill(frame.pixels, frame.pixels + frame.stride * frame.height,
-            display::inverted() ? 0x00 : 0xff);
-
+  c.label(title, 24, 30, 20, 207);
+  c.label(chapter, 456, 30, 20, 212, Canvas::Right);
+  // Use exactly the same layout box, advances and EPUB markers as the indexer.
   layout::Config config;
-  config.width = frame.width - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT;
+  config.width = LAYOUT_TEXT_WIDTH;
   config.height = display::text_layout_height();
-  config.line_height = layout_font.line_height;
+  config.line_height = font.line_height;
   config.tab_columns = 4;
   config.source_offset = 0;
   config.beginning_of_file = page == 0;
-  // Must match the paginator that produced the page index. See the header.
   config.markers = epub_markers;
-  const layout::Page laid_out = layout::layout_page(text, layout_font, config);
-  int baseline = LAYOUT_MARGIN_TOP + std::max<int>(layout_font.ascender, 1);
+  const auto laid_out = layout::layout_page(text, font, config);
+  int baseline = LAYOUT_MARGIN_TOP + font.ascender;
   for (const auto& line : laid_out.lines) {
-    for (const auto& glyph : line.glyphs) {
-      draw_glyph_gray4(frame, LAYOUT_MARGIN_LEFT + glyph.x, baseline, gray_font,
-                       glyph.codepoint);
-    }
-    baseline += layout_font.line_height;
+    for (const auto& glyph : line.glyphs)
+      c.glyph(font, glyph.codepoint, LAYOUT_MARGIN_LEFT + glyph.x, baseline);
+    baseline += font.line_height;
   }
-  // Reader navigation is touch-only; no button labels on the page.
   if (display::show_progress_bar()) {
-    if (display::show_separator()) {
-      draw_solid_gray(frame, 0, bar.separator_y, frame.width, 1, 0);
-    }
-    const int display_page = page + 1;
-    char page_buf[32];
-    snprintf(page_buf, sizeof(page_buf), "%d / %d", display_page, pages);
-    const int page_width = utf8_width(gray_font, page_buf);
-    draw_utf8_gray4(frame, std::max((frame.width - page_width) / 2, 0), bar.page_baseline,
-                    gray_font, page_buf);
-
-    constexpr int kDotSize = 8, kDotGap = 4, kDotRows = 2;
-    const int dots = (frame.width + kDotGap) / (kDotSize + kDotGap);
-    const int filled = pages > 0 ? (dots * display_page) / pages : 0;
-    const int row_width = dots * (kDotSize + kDotGap) - kDotGap;
-    const int start_x = (frame.width - row_width) / 2;
-    const int first_y = bar.dots_top;
-    for (int row = 0; row < kDotRows; ++row)
-      for (int col = 0; col < dots; ++col)
-        if (col < filled) draw_solid_gray(frame, start_x + col * (kDotSize + kDotGap),
-                                         first_y + row * (kDotSize + kDotGap),
-                                         kDotSize, kDotSize, 0);
+    if (display::show_separator()) c.rect(24, 726, 432, 1);
+    const int pct = pages > 0 ? (100LL * (page + 1) + pages / 2) / pages : 0;
+    c.label(std::to_string(page + 1) + " / " + std::to_string(pages), 24, 762, 20, 158);
+    c.bar(191, 760, 189, pct);
+    c.label(std::to_string(pct) + "%", 456, 762, 20, 70, Canvas::Right);
   }
   return READER_OK;
 }
 
-// ── About screen ──────────────────────────────────────────────────
-
-reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t sd_total, uint64_t sd_free) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  clear(frame, true);
-
-  constexpr int kSideMargin = 24;
-  constexpr int kRadius = 12;
-  const bool has_sd = sd_total > 0;
-  const auto layout = ui_metrics::about_layout(font, frame.width, frame.height, has_sd);
-
-  draw_back_label(frame, font);
-  draw_utf8(frame, kSideMargin, layout.header_baseline[0], font, "ABOUT");
-  draw_utf8(frame, kSideMargin, layout.header_baseline[1], font, "READER");
-  draw_utf8(frame, kSideMargin, layout.header_baseline[2], font,
-            fit_utf8(font, "BK7258 E-Ink 电子书阅读器", frame.width - 2 * kSideMargin));
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) gfx_clear();
-
-  if (gfx_ok) {
-    gfx_rframe(layout.card_x, layout.build_y, layout.card_w, layout.build_h, kRadius);
-    if (has_sd) gfx_rframe(layout.card_x, layout.sd_y, layout.card_w, layout.sd_h, kRadius);
-    gfx_flush_to(frame);
+reader_err_t render_jump_menu(Frame frame, const std::vector<text::Chapter>& chapters,
+                              int current, int first, std::string_view title) {
+  if (!valid(frame) || first < 0) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  c.heading("目录", title);
+  const int n = chapters.size();
+  if (!n) c.label("未找到章节", 240, 390, 24, 406, Canvas::Center);
+  for (int row = 0; row < CHAPTER_VISIBLE_ROWS && first + row < n; ++row) {
+    const int index = first + row;
+    const auto& chapter = chapters[index];
+    const int top = touch::chapter_first_row_y() + row * touch::chapter_row_pitch();
+    const int cy = top + touch::chapter_row_pitch() / 2;
+    if (row) c.rect(28, top, 424, 1, 1);
+    c.label(chapter.title, 30, cy, 24, 300);
+    c.label(std::to_string(chapter.page + 1), 415, cy, 20, 77, Canvas::Right);
+    if (index == current) c.icon(art::bookmark, 439, cy, 26);
   }
+  c.footer(n > CHAPTER_VISIBLE_ROWS ?
+      "上下滑动    " + std::to_string(first / CHAPTER_VISIBLE_ROWS + 1) + " / " +
+      std::to_string((n + CHAPTER_VISIBLE_ROWS - 1) / CHAPTER_VISIBLE_ROWS) :
+      "共 " + std::to_string(n) + " 章");
+  return READER_OK;
+}
 
-  for (int i = 0; i < 2; ++i) {
-    const int baseline = ui_metrics::centered_baseline(
-        layout.build_y + layout.card_pad + i * layout.row_step, layout.row_step, font);
-    if (i == 0) {
-      draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "版本", version);
-    } else {
-      draw_label_value_row(frame, font, baseline, layout.text_left, layout.text_right, "编译", __DATE__ " " __TIME__);
-    }
-  }
-
-  if (has_sd) {
-    /* sd_total 是卡的原始扇区数，sd_free 是 FatFs 的空闲簇 x 簇大小，两者不同源。
-     * 正常情况下 free 不可能超过 total，但真出现时不能让无符号减法回绕成天文数字。 */
-    const uint64_t sd_used = sd_free < sd_total ? sd_total - sd_free : 0;
-    const int base_row = layout.sd_y + layout.card_pad;
-    draw_label_value_row(frame, font,
-                         ui_metrics::centered_baseline(base_row, layout.row_step, font),
-                         layout.text_left, layout.text_right, "容量", format_bytes(sd_total));
-    draw_label_value_row(frame, font,
-                         ui_metrics::centered_baseline(base_row + layout.row_step, layout.row_step, font),
-                         layout.text_left, layout.text_right, "已用", format_bytes(sd_used));
-
-    // 容量条：一条 1bpp 进度条，已用部分实心、剩余部分空心框。
-    // 1bpp 下实心/空心是唯一可靠的"填充感"表达，不依赖灰度。
-    constexpr int kBarH = 14;
-    const int bar_y = base_row + 2 * layout.row_step + (layout.row_step - kBarH) / 2;
-    const int bar_w = layout.text_right - layout.text_left;
-    const int used_w = sd_total > 0
-        ? static_cast<int>(static_cast<long double>(sd_used) / static_cast<long double>(sd_total) * bar_w)
-        : 0;
-    if (gfx_ok) {
-      // gfx_frame 固定 1px 线宽；空心框 + 内部实心块 = 进度条。
-      gfx_frame(layout.text_left, bar_y, bar_w, kBarH);
-      if (used_w > 2) gfx_box(layout.text_left + 2, bar_y + 2, used_w - 2, kBarH - 4);
-      gfx_flush_to(frame);
-    } else {
-      for (int x = layout.text_left; x < layout.text_left + bar_w; ++x) {
-        pixel(frame, x, bar_y, true);
-        pixel(frame, x, bar_y + kBarH - 1, true);
-      }
-      for (int yy = bar_y; yy < bar_y + kBarH; ++yy) {
-        pixel(frame, layout.text_left, yy, true);
-        pixel(frame, layout.text_left + bar_w - 1, yy, true);
-      }
-    }
-  } else {
-    draw_utf8(frame, layout.text_left, layout.sd_y + layout.card_pad + font.ascender, font,
-              "存储: microSD (未插入)");
-  }
-
-  // 底部说明：支持格式与功能（全尺寸，按字体度量排列）。
-  const char* footer[] = {
-      "屏幕: 480x800 EPD",
-      "支持 TXT / EPUB / BMP",
-      "WiFi 文件管理: 网页上传",
+reader_err_t render_settings_menu(Frame frame, int category) {
+  if (!valid(frame) || category > 2) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  const auto layout = ui_metrics::settings_layout(font::body_font(), EPD_WIDTH, EPD_HEIGHT);
+  auto row = [&](int i, std::string_view label, std::string_view value, const Sprite* icon = nullptr) {
+    const int y = ui_metrics::settings_row_top(layout, i);
+    const int cy = y + layout.row_step / 2;
+    if (icon) c.icon(*icon, 47, cy, 32);
+    c.label(label, icon ? 84 : 30, cy, 24, icon ? 135 : 155);
+    c.label(value, 412, cy, 20, icon ? 190 : 223, Canvas::Right);
+    c.icon(art::arrow, 443, cy, 22);
+    c.rect(28, y + layout.row_step - 1, 424, 1, 1);
   };
-  int y = layout.footer_y0;
-  for (int i = 0; i < layout.footer_lines && i < 3; ++i) {
-    draw_utf8(frame, kSideMargin, y, font, fit_utf8(font, footer[i], layout.footer_max_width));
-    y += layout.footer_step;
-  }
-  return READER_OK;
-}
-
-// ── Jump menu ─────────────────────────────────────────────────────
-
-// 章节列表：每章一张圆角卡片，行几何复用 touch::chapter_*()。
-//
-// 行距由 chapter_row_pitch() 按可用高度反算（8 行铺满），所以卡片高度、
-// 间距都跟着 pitch 走，不能写死——否则行变高后卡片会贴在行顶。
-reader_err_t render_jump_menu(Frame frame, const std::vector<std::string_view>& chapter_titles, int selected_item, int first_visible) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  (void)selected_item;
-  clear(frame, true);
-
-  constexpr int kSideMargin = 24;
-  draw_utf8(frame, kSideMargin, 56, font, "章节跳转");
-  draw_back_label(frame, font);
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) gfx_clear();
-
-  // 标题下的规则线：与 chapter_first_row_y() 的 kChapterHeaderRuleY 对应。
-  constexpr int kRuleY = 76;
-  if (gfx_ok) {
-    gfx_hline(kSideMargin, kRuleY, frame.width - 2 * kSideMargin);
-  } else {
-    for (int x = kSideMargin; x < frame.width - kSideMargin; ++x) pixel(frame, x, kRuleY, true);
-  }
-
-  if (chapter_titles.empty()) {
-    if (gfx_ok) gfx_flush_to(frame);
-    draw_utf8(frame, kSideMargin, 180, font, "无章节信息");
+  const auto px = std::to_string(font::current_size()) + " px";
+  const auto mode = display::inverted() ? "黑底白字" : "白底黑字";
+  const auto levels = display::image_gray16() ? "16 级灰度" : "4 级灰度";
+  if (category < 0) {
+    c.heading("设置");
+    row(0, "阅读排版", px, &art::read);
+    row(1, "图片显示", levels, &art::image);
+    row(2, "屏幕显示", mode, &art::sun);
+    row(3, "关于设备", "", &art::about);
+    c.tabs(3);
     return READER_OK;
   }
-
-  const int visible_rows = touch::kChapterVisibleRows;
-  const int item_count = static_cast<int>(chapter_titles.size());
-  const int max_first = std::max(0, item_count - visible_rows);
-  const int first = std::clamp(first_visible, 0, max_first);
-  const int visible = std::min(visible_rows, item_count - first);
-
-  const int top = touch::chapter_first_row_y();
-  const int pitch = touch::chapter_row_pitch();
-  const int gap = std::max(4, pitch / 12);   // 卡片间距
-  const int card_h = pitch - gap;
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  const int radius = std::max(6, pitch / 10);
-  // 序号列宽：给"第 N 章"这类前缀留出对齐空间，标题从它右侧起。
-  constexpr int kTextX = 40;
-  const int title_max_width = card_x + card_w - kTextX - 12;
-
-  if (gfx_ok) {
-    for (int row = 0; row < visible; ++row) {
-      const int row_top = top + row * pitch;
-      gfx_rframe(card_x, row_top, card_w, card_h, radius);
-    }
-    gfx_flush_to(frame);
+  if (category == static_cast<int>(SettingsCategory::Reading)) {
+    c.heading("阅读排版");
+    const auto face = font::sd_font_loaded() ? text::gbk_to_utf8(font::current_family()) :
+                                              std::string(font::current_family());
+    row(0, "正文字体", face == "Siyuan-Song" ? "思源宋体" : face);
+    row(1, "正文字号", px);
+    c.label("排版预览", 30, 363, 20, 415);
+    c.label("清早推开窗，山谷里", 30, 431, font::current_size(), 424, Canvas::Left, Canvas::BodyPreview);
+    c.label("盛满了雾。", 30, 487, font::current_size(), 424, Canvas::Left, Canvas::BodyPreview);
+    if (font::last_switch_failed()) c.label("字库切换失败，请检查 SD 卡", 30, 564, 20, 420);
+    else if (!font::has_other_sizes()) c.label("当前字体仅有一个字号", 30, 564, 20, 420);
+    if (!font::has_other_sizes()) c.label("字库目录   /reader/fonts", 30, 611, 20, 420);
+  } else if (category == static_cast<int>(SettingsCategory::Image)) {
+    c.heading("图片显示");
+    auto fit = [](image::ImageFit mode) { return mode == image::ImageFit::Contain ? "完整显示" : "填满屏幕"; };
+    row(0, "图片灰度", levels);
+    row(1, "插图灰度", display::epub_image_gray16() ? "16 级灰度" : "4 级灰度");
+    row(2, "图片缩放", fit(display::image_fit()));
+    row(3, "插图缩放", fit(display::epub_image_fit()));
+    row(4, "图片抖动", display::image_floyd_dither() ? "弗洛伊德" : "阿特金森");
+    const int gamma = static_cast<int>(display::image_gamma() * 10 + 0.5f);
+    row(5, "伽马校正", std::to_string(gamma / 10) + "." + std::to_string(gamma % 10));
+  } else {
+    c.heading("屏幕显示");
+    row(0, "显示模式", mode);
+    row(1, "阅读进度", display::show_progress_bar() ? "显示" : "隐藏");
+    row(2, "页脚分隔线", display::show_separator() ? "显示" : "隐藏");
   }
-
-  for (int row = 0; row < visible; ++row) {
-    const int item = first + row;
-    const int row_top = top + row * pitch;
-    const int baseline =
-        row_top + (card_h + font.ascender - static_cast<int>(font.descender)) / 2;
-    const std::string title = fit_utf8(font, chapter_titles[item], title_max_width);
-    draw_utf8(frame, kTextX, baseline, font, title);
-  }
-
-  // 底部提示：只在列表没铺满时画，否则会压住最后一张卡片。
-  if (visible < visible_rows) {
-    const auto hint = ui_metrics::back_hint(font, frame.width);
-    const std::string text = fit_utf8(font, "点击章节跳转", hint.max_width);
-    const int text_w = utf8_width(font, text);
-    draw_utf8(frame, hint.left + std::max((hint.max_width - text_w) / 2, 0),
-              hint.baseline, font, text);
-  }
+  c.footer("点击选项切换");
   return READER_OK;
 }
 
-// ── Settings menu ─────────────────────────────────────────────────
-
-// 设置页：先画分类列表（阅读/图片/显示），进入分类后再显示该类的选项行。
-//
-// 行几何必须与 touch::settings_row_at_y(y, category) 完全一致：两边都用
-// ui_metrics::settings_layout() 的同一套 content_top / row_step。
-reader_err_t render_settings_menu(Frame frame, int category, int selected_item,
-                               font::Face current_face, uint8_t current_size,
-                               bool inverted, bool show_progress_bar, bool show_separator,
-                               bool image_gray16,
-                               bool epub_image_gray16,
-                               image::ImageFit image_fit,
-                               image::ImageFit epub_image_fit,
-                               bool image_floyd_dither, float image_gamma) {
-  if (frame.pixels == nullptr || frame.width != 480 || frame.height != 800 || frame.stride != 60) return READER_ERR_INVALID_ARG;
-  const auto& font = font::body_font();
-  (void)current_face;
-  (void)current_size;
-  (void)selected_item;
-  clear(frame, true);
-
-  constexpr int kSideMargin = 24;
-  const auto layout = ui_metrics::settings_layout(font, frame.width, frame.height);
-  const bool root = category < 0 || category >= settings_category_count();
-  std::string_view title = "设置";
-  if (!root) {
-    switch (static_cast<SettingsCategory>(category)) {
-      case SettingsCategory::Reading: title = "阅读设置"; break;
-      case SettingsCategory::Image: title = "图片设置"; break;
-      case SettingsCategory::Display: title = "显示设置"; break;
-      default: title = "设置"; break;
-    }
-  }
-  draw_back_label(frame, font);
-  draw_utf8(frame, kSideMargin, layout.title_baseline, font, title);
-
-  const bool gfx_ok = gfx_init();
-  if (gfx_ok) {
-    gfx_clear();
-    gfx_hline(kSideMargin, layout.rule_y, frame.width - 2 * kSideMargin);
-  } else {
-    for (int x = kSideMargin; x < frame.width - kSideMargin; ++x) pixel(frame, x, layout.rule_y, true);
-  }
-
-  int y = layout.content_top;
-  const int card_x = kSideMargin;
-  const int card_w = frame.width - 2 * kSideMargin;
-  const int card_h = layout.card_h;
-  const int radius = std::max(6, layout.row_step / 8);
-
-  // One settings row inside a rounded card, with an inline right-aligned value.
-  // 标签与值共用一行，共用 draw_label_value_row() 的截断规则：值超长（SD 字体
-  // 文件名可以任意长）时两侧都按可用宽度截断，绝不相碰。
-  auto row = [&](int index, std::string_view label, std::string_view value) {
-    (void)index;
-    if (gfx_ok) gfx_rframe(card_x, y, card_w, card_h, radius);
-    const int baseline = y + (card_h + font.ascender - static_cast<int>(font.descender)) / 2;
-    constexpr int kTextPad = 16;   // 文字距卡片左右边的内边距
-    draw_label_value_row(frame, font, baseline, card_x + kTextPad,
-                         card_x + card_w - kTextPad, label, value);
-    y += layout.row_step;
+reader_err_t render_about_screen(Frame frame, std::string_view version, uint64_t total, uint64_t free) {
+  if (!valid(frame)) return READER_ERR_INVALID_ARG;
+  Canvas c(frame);
+  c.heading("关于设备");
+  c.icon(art::rikka, 240, 192);
+  c.label("Rikka Reader", 240, 291, 36, 424, Canvas::Center);
+  auto row = [&](int i, std::string_view key, std::string_view value) {
+    const int cy = 376 + i * 73;
+    c.label(key, 30, cy, 24, 130);
+    c.label(value, 450, cy, 20, 286, Canvas::Right);
+    if (i < 4) c.rect(28, cy + 36, 424, 1, 1);
   };
-  const auto fit_label = [](image::ImageFit fit) {
-    return fit == image::ImageFit::Contain ? "缩放" : "填充";
-  };
-
-  if (root) {
-    row(0, "阅读", "1 项");
-    row(1, "图片", "6 项");
-    row(2, "显示", "3 项");
-  } else {
-    switch (static_cast<SettingsCategory>(category)) {
-      case SettingsCategory::Reading:
-        row(0, "阅读字体", font::current_font_name());
-        break;
-      case SettingsCategory::Image:
-        row(0, "浏览图片灰度", image_gray16 ? "16级" : "4级");
-        row(1, "小说插图灰度", epub_image_gray16 ? "16级" : "4级");
-        row(2, "浏览图片显示", fit_label(image_fit));
-        row(3, "小说插图显示", fit_label(epub_image_fit));
-        row(4, "图片抖动", image_floyd_dither ? "弗洛伊德" : "阿特金森");
-        {
-          char gamma_text[8];
-          std::snprintf(gamma_text, sizeof(gamma_text), "%.1f",
-                        static_cast<double>(image_gamma));
-          row(5, "伽马校正", gamma_text);
-        }
-        break;
-      case SettingsCategory::Display:
-        row(0, "黑白反色", inverted ? "开启" : "关闭");
-        row(1, "进度条", show_progress_bar ? "开启" : "关闭");
-        row(2, "分割线", show_separator ? "开启" : "关闭");
-        break;
-      default:
-        break;
-    }
-  }
-
-  if (gfx_ok) gfx_flush_to(frame);
-  const std::string hint_text = fit_utf8(
-      font, root ? "点击分类进入" : "点击选项切换", layout.hint_max_width);
-  const int hint_w = utf8_width(font, hint_text);
-  const int hint_x = layout.hint_left + std::max((layout.hint_max_width - hint_w) / 2, 0);
-  draw_utf8(frame, hint_x, layout.hint_baseline, font, hint_text);
+  row(0, "系统版本", version);
+  row(1, "屏幕", "480 × 800");
+  row(2, "电子书", "TXT / EPUB");
+  row(3, "图片", "JPEG / BMP");
+  row(4, "可用空间", total ? std::to_string(free >> 20) + " / " + std::to_string(total >> 20) + " MB" : "未检测到 SD 卡");
+  c.footer();
   return READER_OK;
 }
-
 }  // namespace reader::ui

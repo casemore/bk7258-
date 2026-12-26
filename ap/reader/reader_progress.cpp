@@ -15,6 +15,7 @@ constexpr char kCountKey[] = "count";
 struct Record {
   uint64_t path_hash = 0;
   uint64_t offset = 0;
+  Summary summary{};
 };
 
 std::string key_for(size_t index) {
@@ -52,7 +53,7 @@ reader_err_t read_count(size_t& count) {
 bool read_record(size_t index, Record& record) {
   size_t size = sizeof(record);
   return pal_kv_get_blob(kNamespace, key_for(index).c_str(), &record, &size) == READER_OK &&
-         size == sizeof(record);
+         (size == sizeof(record) || size == offsetof(Record, summary));
 }
 
 /* 只写缓冲；提交由 save() 统一做一次。 */
@@ -63,7 +64,7 @@ reader_err_t write_record(size_t index, const Record& record) {
 
 }  // namespace
 
-reader_err_t load(const std::string& path, uint64_t& offset, bool& found) {
+reader_err_t load(const std::string& path, uint64_t& offset, bool& found, Summary* summary) {
   found = false;
   size_t count = 0;
   reader_err_t result = read_count(count);
@@ -77,13 +78,17 @@ reader_err_t load(const std::string& path, uint64_t& offset, bool& found) {
     if (record.path_hash == wanted) {
       offset = record.offset;
       found = true;
+      if (summary) {
+        *summary = record.summary;
+        summary->chapter[sizeof(summary->chapter) - 1] = 0;
+      }
       return READER_OK;
     }
   }
   return READER_OK;
 }
 
-reader_err_t save(const std::string& path, uint64_t offset) {
+reader_err_t save(const std::string& path, uint64_t offset, const Summary& summary) {
   size_t count = 0;
   reader_err_t result = read_count(count);
   if (result != READER_OK) return result;
@@ -95,6 +100,9 @@ reader_err_t save(const std::string& path, uint64_t offset) {
     Record record;
     if (!read_record(i, record)) continue;
     if (record.path_hash == wanted) {
+      if (record.offset == offset && !std::memcmp(&record.summary, &summary, sizeof(summary)))
+        return READER_OK;
+      record.summary = summary;
       record.offset = offset;
       const reader_err_t wrote = write_record(i, record);
       if (wrote != READER_OK) return wrote;
@@ -114,6 +122,7 @@ reader_err_t save(const std::string& path, uint64_t offset) {
 
   Record record;
   record.path_hash = wanted;
+  record.summary = summary;
   record.offset = offset;
   const reader_err_t wrote = write_record(slot, record);
   if (wrote != READER_OK) return wrote;

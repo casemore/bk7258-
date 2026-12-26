@@ -2,7 +2,9 @@
 
 #include "reading_session.h"
 
+#include <cstring>
 #include "config.h"
+#include "recent_files.h"
 #include "pal/pal_log.h"
 #include "pal/pal_time.h"
 #include "reader_progress.h"
@@ -72,10 +74,15 @@ reader_err_t Session::open(const std::string& path, text::OpenOptions options,
   }
 
   const reader_err_t page_result = load_page(start_page);
-  if (page_result != READER_OK) return page_result;
-
+  if (page_result != READER_OK) {
+    reader_.close();
+    return page_result;
+  }
+  if (recent::record(progress_path_) != READER_OK)
+    PAL_LOGW(TAG, "recent book was not saved");
   pages_since_save_ = 0;
   save_pending_ = false;
+  if (!found) save_progress();
 
   PAL_LOGI(TAG, "opened %s: %u pages, %u chapters",
            path.c_str(), (unsigned)reader_.page_count(),
@@ -137,10 +144,8 @@ bool Session::turn(int delta) {
   if (load_page(static_cast<uint32_t>(target)) != READER_OK) return false;
 
   ++pages_since_save_;
-  if (!save_pending_) {
-    save_pending_ = true;
-    save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
-  }
+  save_pending_ = true;
+  save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
   return true;
 }
 
@@ -159,10 +164,8 @@ bool Session::commit_preview(uint32_t page, std::string&& text) {
   last_error_ = READER_OK;
 
   ++pages_since_save_;
-  if (!save_pending_) {
-    save_pending_ = true;
-    save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
-  }
+  save_pending_ = true;
+  save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
   return true;
 }
 
@@ -185,12 +188,31 @@ reader_err_t Session::go_to_chapter(size_t index) {
   return READER_OK;
 }
 
+int Session::current_chapter() const {
+  const auto& list = chapters();
+  const auto it = std::upper_bound(list.begin(), list.end(), page_,
+      [](uint32_t page, const text::Chapter& chapter) { return page < chapter.page; });
+  return static_cast<int>(it - list.begin()) - 1;
+}
+
 void Session::save_progress() {
   if (!reader_.open()) return;
 
   const uint64_t offset = reader_.page_offset(page_);
-  const reader_err_t result = progress::save(progress_path_, offset);
+  progress::Summary summary{page_ + 1, page_count()};
+  const int current = current_chapter();
+  if (current >= 0) {
+    const auto& title = chapters()[current].title;
+    size_t n = std::min(sizeof(summary.chapter) - 1, title.size());
+    while (n && n < title.size() && (title[n] & 0xc0) == 0x80) --n;
+    std::memcpy(summary.chapter, title.data(), n);
+  }
+  const reader_err_t result = progress::save(progress_path_, offset, summary);
   if (result != READER_OK) {
+    // Do not hammer flash on every touch-loop tick if the store is full.
+    pages_since_save_ = 0;
+    save_pending_ = true;
+    save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
     PAL_LOGW(TAG, "progress save failed: %s", reader_err_name(result));
     return;
   }

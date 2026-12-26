@@ -28,6 +28,7 @@
 #include "reader_font.h"
 #include "ui_metrics.h"
 
+#ifndef READER_HOST_REAL_FONT
 namespace reader::font {
 namespace {
 
@@ -58,6 +59,7 @@ int text_layout_height() {
          ui_metrics::reader_status_bar(reader::font::body_font(), EPD_HEIGHT).height;
 }
 }  // namespace reader::display
+#endif
 
 extern "C" {
 int bk_vfs_unlink(const char* path) { return std::remove(path) == 0 ? 0 : -1; }

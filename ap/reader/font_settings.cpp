@@ -72,9 +72,10 @@ reader_err_t load(Face& face, uint8_t& size) {
   return READER_OK;
 }
 
-reader_err_t save(Face face, uint8_t size) {
-  /* face + size 是两个键，用 deferred 写进缓冲后统一提交一次，
-   * 避免两次 EasyFlash 整区重写。 */
+reader_err_t save(Face face, uint8_t size, const char* sd_name) {
+  const size_t length = std::strlen(sd_name) + 1;
+  if (length > kSdFontNameMax) return READER_ERR_INVALID_SIZE;
+  // Commit the filename, face and preferred SD size in one EasyFlash write.
   reader_err_t result =
       pal_kv_set_u8_deferred(kNamespace, kFaceKey, static_cast<uint8_t>(face));
   if (result != READER_OK) {
@@ -88,6 +89,8 @@ reader_err_t save(Face face, uint8_t size) {
     return result;
   }
 
+  result = pal_kv_set_blob_deferred(kNamespace, kSdFontKey, sd_name, length);
+  if (result != READER_OK) return result;
   result = pal_kv_commit();
   if (result != READER_OK) {
     PAL_LOGE(TAG, "commit font config failed: %s", reader_err_name(result));
@@ -105,22 +108,12 @@ reader_err_t load_sd_font(char* name, size_t capacity) {
 
   size_t size = (capacity < kSdFontNameMax) ? capacity : kSdFontNameMax;
   const reader_err_t result = pal_kv_get_blob(kNamespace, kSdFontKey, name, &size);
-  if (result == READER_ERR_NOT_FOUND) {
-    name[0] = 0;
-    return READER_OK;
-  }
   if (result != READER_OK) {
     name[0] = 0;
     return result;
   }
   name[capacity - 1] = 0;
   return READER_OK;
-}
-
-reader_err_t save_sd_font(const char* name) {
-  if (name == NULL) return READER_ERR_INVALID_ARG;
-  const size_t len = std::strlen(name) + 1;
-  return pal_kv_set_blob(kNamespace, kSdFontKey, name, len);
 }
 
 }  // namespace settings

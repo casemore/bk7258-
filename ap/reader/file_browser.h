@@ -17,10 +17,13 @@ struct Entry {
   EntryKind kind;
 };
 
+// Recover a persisted book path without rebuilding an entire directory.
+bool book_entry(const std::string& path, Entry& entry);
 class Browser {
  public:
   reader_err_t open(const char* path);
   reader_err_t refresh();
+  reader_err_t locate(const std::string& path, size_t rows);
   reader_err_t enter_selected();
   reader_err_t parent();
   void select_previous();
@@ -32,6 +35,7 @@ class Browser {
   void ensure_selected_visible(size_t rows);
   const std::vector<Entry>& entries() const { return entries_; }
   const std::string& path() const { return path_; }
+  bool available() const { return available_; }
   size_t selected() const { return selected_; }
   size_t first() const { return first_; }
   /* 直接把选中项设到第 index 项（越界则夹到末尾）。
@@ -51,6 +55,7 @@ class Browser {
   std::vector<Entry> entries_;
   size_t selected_ = 0;
   size_t first_ = 0;
+  bool available_ = false;
 };
 
 }  // namespace reader::browser

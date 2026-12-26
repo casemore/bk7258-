@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rikka Reader · 主机预览</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span data-icon="rikka"></span>Rikka Reader<small>主机预览</small></div>
+  <div class="tools">
+    <button id="save" title="保存 480 × 800 屏幕截图" aria-label="保存截图"><span data-icon="camera"></span><span>保存截图</span></button>
+    <button id="focus" title="切换专注预览 (F)" aria-label="切换专注预览" data-icon="expand"></button>
+  </div>
+</header>
+<main>
+  <div id="stage">
+    <div id="device">
+      <canvas id="screen" width="480" height="800" tabindex="0" aria-label="阅读器触摸屏"></canvas>
+      <div class="stamp">RIKKA</div>
+    </div>
+  </div>
+  <aside>
+    <div class="label">界面切换</div>
+    <nav aria-label="界面切换"></nav>
+    <div class="label">操作提示</div>
+    <div id="hints" aria-live="polite"></div>
+    <div id="scale">
+      <span data-icon="monitor"></span>480 × 800
+      <div>
+        <button id="auto" title="适应窗口">自适应</button>
+        <button id="actual" title="原始尺寸">1:1</button>
+      </div>
+    </div>
+  </aside>
+</main>
+<script src="art.js"></script>
+<script src="books.js"></script>
+<script src="reader.js"></script>
+<script src="host.js"></script>
+</body>
+</html>

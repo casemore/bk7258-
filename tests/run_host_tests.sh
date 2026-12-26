@@ -288,6 +288,25 @@ run_test test_epub_image \
     "$CORE/image_scale.cpp" "$CORE/image_frame16.cpp" "$CORE/image_dither.cpp" \
     "$CORE/bmp_decoder.cpp" "$MINIZ_OBJ" "$TJPGD_OBJ" "$HOST_PAL" "$AP/pal/pal_err.c"
 
+# Exercise the exact compiled UI assets and both bitmap formats.
+run_test test_firmware_ui \
+    "-DTEST_FONT_DIR=\"$ROOT/fonts\"" \
+    -DREADER_HOST_REAL_FONT "$HERE/host_reader_env.cpp" -pthread \
+    "$CORE/reading_session.cpp" "$CORE/txt_reader.cpp" "$CORE/text_codec.cpp" "$CORE/reader_index.cpp" \
+    "$HERE/test_firmware_ui.cpp" "$AP/font/rikka.S" "-Wa,-I$AP/font" -I"$AP/font" \
+    "$CORE/ui_renderer.cpp" "$CORE/ui_metrics.cpp" "$CORE/touch/hit_test.cpp" \
+    "$CORE/menu.cpp" "$CORE/reader_font.cpp" "$CORE/font_engine.cpp" "$CORE/font_settings.cpp" \
+    "$CORE/file_browser.cpp" "$CORE/filename_codec.cpp" "$CORE/display_settings.cpp" \
+    "$CORE/reader_progress.cpp" "$CORE/recent_files.cpp" "$CORE/shelf.cpp" \
+    "$CORE/text_layout.cpp" "$CORE/chapter_detector.cpp" "$EPUB/epub_marker.cpp" \
+    "-DEPUB_CACHE_ROOT=\"$OUT/shelf_cache\"" "-DEPUB_FIXTURE_DIR=\"$HERE/fixtures\"" \
+    "$EPUB/epub_cache.cpp" "$EPUB/epub_meta.cpp" "${EPUB_CORE[@]}" \
+    "$EPUB/epub_xml.cpp" "$EPUB/epub_html.cpp" "$EPUB/epub_image.cpp" \
+    "$EPUB/epub_jpeg_progressive.cpp" "$CORE/third_party/stb/stb_image_impl.cpp" \
+    "$CORE/image_scale.cpp" "$CORE/image_frame16.cpp" "$CORE/image_dither.cpp" \
+    "$CORE/bmp_decoder.cpp" "$MINIZ_OBJ" "$TJPGD_OBJ" \
+    "$HERE/host_pal_kv.cpp" "$HOST_PAL" "$AP/pal/pal_err.c"
+
 # Python 原型测试（排版/分页/索引格式的主机参考实现）
 PYTEST=""
 for cand in pytest "python3 -m pytest" "python -m pytest" "$HOME/anaconda3/bin/python -m pytest"; do

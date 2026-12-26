@@ -12,13 +12,12 @@ namespace reader::ui {
 // no sleep: device has only a physical power switch and no wake source
 enum class State : uint8_t { MainMenu, FileBrowser, Reader, JumpMenu, ImageViewer, WiFiFileMgr, Settings, About, Error };
 
-// 顺序必须与 render_main_menu() 的 items[] 和 touch::menu_rows() 一致：
-// 触摸"点第 N 行"直接把行号 cast 成 MenuItem。
+// CLI 菜单顺序保留，触摸导航使用独立事件。
 enum class MenuItem : uint8_t { TxtReading, WiFiFileTransfer, Settings, About, Count };
 
 // 设置页的两层结构：先选分类（-1），进入后再展开该分类的选项行。
 // 每类条目数必须与 render_settings_menu() 的画法一致。
-enum class SettingsCategory : uint8_t { Reading = 0, Image = 1, Display = 2, Count = 3 };
+enum class SettingsCategory : uint8_t { Reading = 0, Image = 1, Display = 2, About = 3, Count = 4 };
 
 constexpr int settings_category_count() {
   return static_cast<int>(SettingsCategory::Count);
@@ -26,7 +25,7 @@ constexpr int settings_category_count() {
 
 constexpr int settings_category_item_count(SettingsCategory category) {
   switch (category) {
-    case SettingsCategory::Reading: return 1;  // 字体
+    case SettingsCategory::Reading: return 2;  // 字体和字号
     case SettingsCategory::Image: return 6;    // 浏览/插图灰度、显示方式、抖动、伽马
     case SettingsCategory::Display: return 3;  // 反色、进度条、分割线
     default: return 0;

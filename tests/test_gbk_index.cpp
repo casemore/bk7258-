@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "config.h"
 #include "display_settings.h"
 #include "text_codec.h"
 #include "txt_reader.h"
@@ -156,7 +157,7 @@ void check_coverage(const char* path, const std::string& raw, reader::text::Read
 void check_drawn(reader::text::Reader& reader) {
   const auto& font = reader::font::body_font();
   reader::layout::Config config;
-  config.width = 480;
+  config.width = LAYOUT_TEXT_WIDTH;
   config.height = reader::display::text_layout_height();
   config.line_height = font.line_height;
   config.tab_columns = 4;
@@ -206,7 +207,7 @@ void check_drawn(reader::text::Reader& reader) {
 void check_pages_full(reader::text::Reader& reader) {
   const auto& font = reader::font::body_font();
   reader::layout::Config config;
-  config.width = 480;
+  config.width = LAYOUT_TEXT_WIDTH;
   config.height = reader::display::text_layout_height();
   config.line_height = font.line_height;
   config.tab_columns = 4;

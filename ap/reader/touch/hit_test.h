@@ -39,16 +39,13 @@ struct Hit {
 
 // ---- 共用几何 ----
 
-// 主菜单标题区几何。渲染侧（ui_renderer.cpp）画标题/分隔线时必须用这组
-// 常量，否则 menu_first_row_y() 算出的首行位置会与画出来的标题错位。
-constexpr int kMenuTitleBaseTop = 40;  // 标题基线 = 40 + ascender
-constexpr int kMenuRuleGap = 12;       // 分隔线距标题 descender
-
-int menu_first_row_y();
-int menu_row_step();
-int menu_rows();
-int menu_row_center_y(int row);
-int menu_row_at_y(int y);
+constexpr int kTabTop = 700;
+constexpr int kHeroTop = 72;
+constexpr int kHeroBottom = 358;
+constexpr int kRecentTop = 421;
+constexpr int kRecentPitch = 92;
+int tab_at(int x, int y);
+int recent_at(int y);  // 0 是续读，1..3 是最近阅读
 
 int list_content_top();
 int list_content_bottom();
@@ -70,7 +67,7 @@ int chapter_row_pitch();     // 行距（行高 + 行间距）
 int chapter_content_bottom();
 int chapter_row_at_y(int y, int first, int item_count);
 
-// category < 0 命中分类列表（阅读/图片/显示）；0..2 命中进入后的选项行。
+// category < 0 命中分类列表（阅读/图片/显示/关于）；0..2 命中进入后的选项行。
 // 返回的是当前页内的行号，越界/空白区域返回 -1。
 int settings_row_at_y(int y, int category);
 

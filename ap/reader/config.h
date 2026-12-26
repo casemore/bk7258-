@@ -47,9 +47,10 @@
 // ============================================================
 // Text layout
 // ============================================================
-#define LAYOUT_MARGIN_LEFT   0
-#define LAYOUT_MARGIN_RIGHT  0
-#define LAYOUT_MARGIN_TOP    0
+#define LAYOUT_MARGIN_LEFT   24
+#define LAYOUT_MARGIN_RIGHT  24
+#define LAYOUT_MARGIN_TOP    64
+#define LAYOUT_TEXT_WIDTH    (EPD_WIDTH - LAYOUT_MARGIN_LEFT - LAYOUT_MARGIN_RIGHT)
 #define LAYOUT_DEFAULT_FONT_SIZE 32
 
 // ============================================================

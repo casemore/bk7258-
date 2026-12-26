@@ -117,6 +117,19 @@ SDK 内含（未修改，随 SDK 一同分发）：
 3. 字体
 ================================================================================
 
+`projects/reader/ap/font/ui_gray3.bin` 中的三灰度 UI 字形
+  源字体  : Noto Sans CJK SC Medium 和 Bold（TTC face index 2）
+  版权    : © 2014-2021 Adobe (http://www.adobe.com/).
+  许可    : SIL Open Font License, Version 1.1，见 `projects/reader/licenses/OFL-1.1.txt`
+  生成方式: `python3 tools/ui_preview/ui_fonts.py`，使用项目 fontconv 和 FreeType。
+
+`projects/reader/ap/font/rikka.bin` 中的内置黑体点阵
+  源字体  : Noto Sans CJK SC Medium（内置黑体点阵）和 Noto Serif CJK SC（标识）
+  版权    : © 2014-2021 Adobe (http://www.adobe.com/).
+  许可    : SIL Open Font License, Version 1.1
+            `projects/reader/licenses/OFL-1.1.txt`
+  生成方式: `tools/ui_preview/export.cjs` 中的 24px 字格，含 GB2312 和补充字符。
+
 `projects/reader/ap/font/font_ui_32.c` — 内置 32px 点阵 UI 字库（212 个字形）
 
   源字体  : Noto Serif CJK SC（NotoSerifCJK-Regular.ttc, face index 2）
@@ -138,8 +151,13 @@ SDK 内含（未修改，随 SDK 一同分发）：
             不得使用源字体的 Reserved Font Name（Noto 系列未声明 RFN）。
             本项目未声称该字库为独立字体作品，仅作为程序内嵌资源使用。
 
-SD 卡可选字库（`/sdcard/reader/fonts/*.rfont`，不随本仓库分发）可由使用者自行
-放入，常见来源及其许可：
+`projects/reader/fonts/Siyuan-Song-*-3gray.rfont` 中的五档正文点阵
+  源字体  : Source Han Serif CN Bold
+  Copyright 2017 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name 'Source'.
+  许可    : SIL Open Font License, Version 1.1，见 `projects/reader/licenses/OFL-1.1.txt`
+  生成方式: 见 `projects/reader/fonts/README.md`。
+
+用户也可将其他字库放入 SD 卡的 `reader/fonts/` 目录，常见来源及其许可：
 
   - 思源黑体 / 思源宋体（Source Han Sans / Serif） — SIL OFL 1.1
   - 文泉驿微米黑 / 正黑（WenQuanYi Micro Hei / Zen Hei） — GPL v2 + 字体例外条款
