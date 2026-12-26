@@ -1,13 +1,16 @@
-# bk7258-触摸墨水屏阅读器
+# Rikka Reader · BK7258 触摸墨水屏阅读器
 
-用BK7258做的墨水屏阅读器：TXT/EPUB阅读、EPUB插图与BMP/JPEG图片灰度显示、WiFi网页传书，全触摸无按键。
+在首页点一下就能接着读。轻触屏幕左右两侧翻页，从顶部下滑打开目录。支持 TXT 和 EPUB，可通过 Wi-Fi 网页传书，全触摸操作，无需实体按键。
 
-> **READER —— BK7258 墨水屏阅读器（TXT / EPUB）**
->
-> 本项目是 **Armino AVDK SMP v3.0.1** 工程，构建命令 `make bk7258 PROJECT=reader`。
->
-> 已支持 TXT 阅读（**UTF-8 / UTF-16 / GBK 自动识别**）、EPUB 阅读（含内嵌
-> JPEG/BMP 插图）以及独立 BMP/JPEG 图片查看。
+**[下载固件](https://github.com/casemore/bk7258-/releases/latest) · [安装字库](fonts/README.md) · [离线体验界面](tools/ui_preview/README.md) · [编译与烧录](#编译)**
+
+<p align="center">
+  <a href="docs/images/reader-home.jpg"><img src="docs/images/reader-home.jpg" width="48%" alt="Rikka Reader 首页实拍，山水插画旁显示续读进度，下方列出最近阅读的书籍"></a>
+  <a href="docs/images/reader-reading.jpg"><img src="docs/images/reader-reading.jpg" width="48%" alt="Rikka Reader 正文实拍，墨水屏上显示中文章节标题和正文排版"></a>
+</p>
+<p align="center"><em>实机拍摄 · 左图为首页与阅读进度，右图为同一章节的正文。点击图片可放大查看。</em></p>
+
+TXT 自动识别 UTF-8、UTF-16 和 GBK 编码。EPUB 支持内嵌 JPEG 和 BMP 插图，也可以单独打开图片查看灰度效果。
 
 ## 硬件配置
 
@@ -66,6 +69,8 @@ projects/reader/
 ```
 
 ## 编译
+
+本项目基于 **Armino AVDK SMP v3.0.1**，在 SDK 根目录执行以下命令。
 
 ```bash
 cd /path/to/bk_avdk_smp-release-v3.0.1
