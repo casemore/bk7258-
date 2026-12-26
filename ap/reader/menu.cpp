@@ -24,11 +24,11 @@ reader_err_t StateMachine::start() {
   settings_selected_ = 0;
   settings_category_ = -1;
   PAL_LOGI(TAG, "state=main menu");
-  browser_.open(SD_MOUNT_POINT);
   return READER_OK;
 }
 
 void StateMachine::enter(State state) {
+  if (state == State::FileBrowser) browser_.restore_listing(reader::touch::list_rows());
   state_ = state;
   if (state == State::JumpMenu) {
     jump_target_chapter_ = -1;

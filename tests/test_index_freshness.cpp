@@ -56,11 +56,13 @@ std::string make_book(size_t chapters, const char* tag) {
   return out;
 }
 
+int rebuilds = 0;
+
 bool build_index(const char* path) {
   reader::text::Reader reader;
   if (reader.open(path) != READER_OK) return false;
   reader::text::PageIndex index;
-  return reader.build_index(index) == READER_OK;
+  return reader.build_index(index, [] { ++rebuilds; }) == READER_OK;
 }
 
 bool fresh(const char* path) {
@@ -85,6 +87,9 @@ int main() {
   // 2. Just built: fresh, so no progress page.
   assert(build_index(path));
   assert(fresh(path));
+
+  assert(rebuilds == 1);
+  assert(build_index(path) && rebuilds == 1);
 
   // 3. Source file replaced (different size and mtime): stale again.
   write_file(path, make_book(14, "beta"));
@@ -127,7 +132,7 @@ int main() {
   // 7. A corrupted *body* is deliberately still reported as fresh: the probe is
   //    header-only so that deciding whether to draw the progress page costs one
   //    40-byte read instead of the whole index. build_index() catches it via CRC
-  //    and rebuilds; the only cost is a missing progress page in that rare case.
+  //    and invokes the same progress callback as a missing index.
   {
     assert(build_index(path));
     FILE* file = std::fopen(ridx.c_str(), "rb");
@@ -146,8 +151,24 @@ int main() {
     assert(reader.open(path) == READER_OK);
     assert(reader.index_needs_rebuild());
     reader.close();
-    assert(build_index(path));
+    const int before = rebuilds;
+    assert(build_index(path) && rebuilds == before + 1);
     assert(fresh(path));
+  }
+
+  // The card can return fewer bytes than stat reported. Reject both an empty
+  // read and an incomplete block, then reopen without a stale producer/index.
+  for (auto truncate : {+[] { write_file("/tmp/reader_index_fresh.txt", ""); },
+                        +[] { write_file("/tmp/reader_index_fresh.txt", make_book(20, "short")); }}) {
+    std::remove(ridx.c_str());
+    write_file(path, make_book(600, "original"));
+    reader::text::Reader reader;
+    assert(reader.open(path) == READER_OK);
+    reader::text::PageIndex index;
+    assert(reader.build_index(index, truncate) != READER_OK);
+    reader.close();
+    write_file(path, make_book(12, "restored"));
+    assert(!fresh(path) && build_index(path) && fresh(path));
   }
 
   std::remove(path);

@@ -297,7 +297,7 @@ static uint8_t EPD_W21_ReadDATA(void)
  *
  * step 只用于排查：每次等待都打一行，能看出停在哪条命令。
  * timeout_ms 供灰度波形使用：16 级灰度一次激活可能跑 40+ 帧。 */
-static void Epaper_wait_busy(const char *step, uint32_t timeout_ms)
+static void wait_busy_with_work(const char *step, uint32_t timeout_ms, void (*work)(void))
 {
     uint32_t waited;
     int level = 0;
@@ -316,6 +316,11 @@ static void Epaper_wait_busy(const char *step, uint32_t timeout_ms)
 
     PAL_LOGD(TAG, "BUSY high @ %s, waiting...", step);
     waited = 0;
+    if (work != NULL) {
+        const uint32_t start = pal_now_ms();
+        work();
+        waited = pal_now_ms() - start;
+    }
     while (bk_gpio_get_input(PIN_EPD_BUSY) != 0) {
         if (waited >= timeout_ms) {
             PAL_LOGE(TAG, "BUSY STUCK HIGH for %u ms @ %s (panel not responding)",
@@ -327,6 +332,11 @@ static void Epaper_wait_busy(const char *step, uint32_t timeout_ms)
         waited += EPD_BUSY_POLL_MS;
     }
     PAL_LOGD(TAG, "BUSY released after %u ms @ %s", (unsigned)waited, step);
+}
+
+static void Epaper_wait_busy(const char *step, uint32_t timeout_ms)
+{
+    wait_busy_with_work(step, timeout_ms, NULL);
 }
 
 /* 只在面板已经在忙时等它结束。Epaper_wait_busy() 开头那 20ms 是给
@@ -1407,7 +1417,7 @@ int epd_display_gray16(const uint8_t *frame16)
  * TextAA（文字抗锯齿：阅读页 + UI）
  *
  * 唯一的文字抗锯齿路径。3 个可见灰阶（黑/一个灰/白），靠"保持"编码
- * 跳过未变化的像素，4 帧波形 + 逐像素电荷跟踪防残影。
+ * 跳过未变化的像素，保留上一帧的墨迹掩码，关闭逐像素电荷跟踪。
  *
  * 激活序列照 Free-Ink Ssd1677Driver::displayGray 的 _textAa 分支：
  *   powerOn -> 写 high 到 0x24、low 到 0x26 -> 载入文字 LUT
@@ -1457,12 +1467,6 @@ static bool s_textaa_ready = false;
 /* TextAA 刷完之后，控制器 0x26 里是 low 平面（灰/保持编码），不是"屏上真实
  * 图像"。下一个靠 0x26 做差分的波形（局刷）必须先把它重建回来。 */
 static bool s_textaa_restore_owed = false;
-
-/* TextAA 的两个输入平面（控制器 RAM 顺序，各 48000 字节）。
- * 原来每次刷新都 pal_psram_malloc 两个再 free，实测翻页里这一段要 60ms 上下
- * （分配 + PSRAM 上逐像素写）。改成随 TextAA 一起常驻：开启时分配，关闭时释放。 */
-static uint8_t *s_textaa_bw = NULL;
-static uint8_t *s_textaa_mask = NULL;
 
 static void epd_power_off(uint32_t settle_ms);
 
@@ -1539,34 +1543,19 @@ static void leave_textaa(bool need_old_plane)
         textaa_invalidate(&s_textaa);
 }
 
-/* 一次性上屏（调用方已持锁）。bw/mask 已是控制器 RAM 顺序的两个输入。 */
-static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
+/* 预排版只缓存输入；上一帧 ink 仍在持锁后按实际显示顺序应用。 */
+static int textaa_display_locked(uint32_t t_start, const uint8_t *planes, void (*while_busy)(void))
 {
     int rc = 0;
-    const uint32_t t_start = pal_now_ms();
-    uint32_t t_poweron = 0;
-
-    if (!s_textaa_ready) {
-        PAL_LOGE(TAG, "text aa not allocated");
-        return -1;
-    }
-
-    /* 灰掩码喂进 low/high 两个平面（stage 期望整幅、y 连续）。
-     *
-     * ★ 行数是【平面行数】EPD_WIDTH(480)，不是逻辑帧行数 EPD_HEIGHT(800)：
-     *   平面是控制器 RAM 顺序，wb = EPD_HEIGHT/8 = 100 字节/行，
-     *   EPD_ARRAY = 48000 = 100 x 480，所以平面只有 480 行。
-     *   textaa_init() 传的 h 也是这个 480，两边必须一致。 */
-    textaa_begin(&s_textaa, bw);
-    textaa_stage(&s_textaa, 0, mask, 0, EPD_WIDTH);
-    textaa_stage(&s_textaa, 1, mask, 0, EPD_WIDTH);
-    if (!textaa_compose(&s_textaa)) {
-        PAL_LOGE(TAG, "text aa compose failed (rows %u/%u, failed=%d)",
-                 (unsigned)s_textaa.rows[0], (unsigned)s_textaa.rows[1],
-                 (int)s_textaa.failed);
+    const uint32_t t_built = pal_now_ms();
+    const bool composed = planes
+        ? textaa_compose_from(&s_textaa, planes, planes + EPD_ARRAY)
+        : textaa_compose_inputs(&s_textaa);
+    if (!composed) {
         textaa_invalidate(&s_textaa);
         return -1;
     }
+    const uint32_t t_composed = pal_now_ms();
 
     /* 上电：只有面板确实下过电才升压（约 82ms）。
      *
@@ -1583,8 +1572,8 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
             return -1;
         }
         s_power_on = true;
-        t_poweron = pal_now_ms() - t_start;
     }
+    const uint32_t t_powered = pal_now_ms();
 
     /* high -> 0x24，low -> 0x26（照 Free-Ink 的写入顺序）。 */
     write_controller_window(0, EPD_HEIGHT - 1, 0, EPD_WIDTH - 1);
@@ -1594,6 +1583,8 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
     memcpy(s_ram, textaa_low(&s_textaa), EPD_ARRAY);
     EPD_W21_WriteCMD(0x26);
     EPD_W21_WriteDATAS(s_ram, EPD_ARRAY);
+
+    const uint32_t t_written = pal_now_ms();
 
     /* 载入文字 LUT，不静音任何行。
      *
@@ -1615,15 +1606,10 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
     EPD_W21_WriteDATA(0xCC);   /* CLOCK_ON|ANALOG_ON|MODE_SELECT|DISPLAY_START */
     EPD_W21_WriteCMD(0x20);
 
-    /* 电荷历史在波形跑的同时更新（两个平面已在控制器 RAM 里）。
-     * code = LUT 行索引 = (low<<1)|high；参数顺序 {黑, 保持, 灰, 白}
-     * 对应 LUT 行 0/1/2/3。 */
-    textaa_finish(&s_textaa,
-                  textaa_dose(WS_TEXT_AA, 0),   /* black  行0 */
-                  textaa_dose(WS_TEXT_AA, 1),   /* hold   行1 */
-                  textaa_dose(WS_TEXT_AA, 2),   /* gray   行2 */
-                  textaa_dose(WS_TEXT_AA, 3));  /* white  行3 */
-    Epaper_wait_busy("textaa/refresh", EPD_BUSY_TIMEOUT_MS);
+    const uint32_t t_activated = pal_now_ms();
+    /* 紧凑模式仅维护下一帧所需的 ink/base，与面板驱动并行。 */
+    textaa_finish(&s_textaa, 0, 0, 0, 0);
+    wait_busy_with_work("textaa/refresh", EPD_BUSY_TIMEOUT_MS, while_busy);
 
     if (s_bus_stuck) {
         textaa_invalidate(&s_textaa);
@@ -1641,34 +1627,23 @@ static int textaa_display_locked(const uint8_t *bw, const uint8_t *mask)
          * 在面板上泄放成线条残影。
          *
          * 控制器 RAM 保留（0x22=0xCC 不是 0x10 深睡），局刷的 0x26 基线不受
-         * 影响；长时间带电不影响电荷追踪（median 稳定、无残影，实测）。 */
+         * 影响。 */
         s_power_on = true;
 
         /* 屏上现在是 TextAA 画面：0x26 里是 low 平面，局刷前必须重建。 */
         s_textaa_restore_owed = true;
-        /* 一行汇总，替代原来每次刷新 4~5 行 BUSY 日志（串口 115200，
-         * 每行本身也要几毫秒）。poweron 是 0x22=0xC0 那一步的耗时，
-         * 正常 80~100ms；波形耗时 = total - poweron - 平面写入。 */
-        PAL_LOGI(TAG, "text aa refresh done: total=%ums poweron=%ums median=%d",
-                 (unsigned)(pal_now_ms() - t_start), (unsigned)t_poweron,
-                 s_textaa.median);
+        const uint32_t end = pal_now_ms();
+        PAL_LOGI(TAG, "text aa refresh done: total=%ums build=%u compose=%u poweron=%u write=%u lut=%u refresh=%u ms",
+                 (unsigned)(end - t_start), (unsigned)(t_built - t_start),
+                 (unsigned)(t_composed - t_built), (unsigned)(t_powered - t_composed),
+                 (unsigned)(t_written - t_powered), (unsigned)(t_activated - t_written),
+                 (unsigned)(end - t_activated));
     }
 
     return rc;
 }
 
-/* 两个输入平面随 TextAA 常驻（调用方已持锁）。分配在 epd_textaa_enable()。 */
-static int textaa_inputs_ready(void)
-{
-    return (s_textaa_bw != NULL && s_textaa_mask != NULL) ? 0 : -1;
-}
-
-/* ===============================================================
- * 应用层入口
- * =============================================================== */
-
-/* TextAA：分配/释放 13 个平面的 PSRAM（480x800 需 624 KB）。
- * 只在设置里开启 TextAA 时分配，避免白占内存。 */
+/* 4 个常驻平面（192000 字节），关闭电荷追踪，保留跨帧 ink。 */
 int epd_textaa_enable(bool enabled)
 {
     if (!lock())
@@ -1678,7 +1653,7 @@ int epd_textaa_enable(bool enabled)
             unlock();
             return 0;
         }
-        const size_t bytes = (size_t)EPD_ARRAY * TEXTAA_PLANES;
+        const size_t bytes = (size_t)EPD_ARRAY * TEXTAA_COMPACT_PLANES;
         uint8_t *storage = (uint8_t *)pal_psram_malloc(bytes);
         if (storage == NULL) {
             PAL_LOGE(TAG, "cannot allocate text aa planes (%u bytes)",
@@ -1686,26 +1661,9 @@ int epd_textaa_enable(bool enabled)
             unlock();
             return -1;
         }
-        /* 两个输入平面也一次分配好，之后每次刷新复用：翻页时不再 malloc/free
-         * 96KB（实测这一段占一次 TextAA 刷新的 60ms 左右）。 */
-        s_textaa_bw = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-        s_textaa_mask = (uint8_t *)pal_psram_malloc(EPD_ARRAY);
-        if (s_textaa_bw == NULL || s_textaa_mask == NULL) {
-            PAL_LOGE(TAG, "cannot allocate text aa inputs (%u bytes each)",
-                     (unsigned)EPD_ARRAY);
-            if (s_textaa_bw != NULL) pal_psram_free(s_textaa_bw);
-            if (s_textaa_mask != NULL) pal_psram_free(s_textaa_mask);
-            s_textaa_bw = s_textaa_mask = NULL;
-            pal_psram_free(storage);
-            unlock();
-            return -1;
-        }
-        textaa_init(&s_textaa, storage, EPD_HEIGHT / 8, EPD_WIDTH);
-        /* 实验分支：关闭逐像素电荷追踪（保留 history/ink 的“保持”差分）。 */
-        textaa_set_charge_tracking(&s_textaa, false);
+        textaa_init_compact(&s_textaa, storage, EPD_HEIGHT / 8, EPD_WIDTH);
         s_textaa_ready = true;
-        PAL_LOGI(TAG, "text aa enabled (%u + 2x%u bytes, charge tracking off)",
-                 (unsigned)bytes, (unsigned)EPD_ARRAY);
+        PAL_LOGI(TAG, "text aa enabled (%u bytes, charge tracking off)", (unsigned)bytes);
         unlock();
         return 0;
     }
@@ -1717,9 +1675,6 @@ int epd_textaa_enable(bool enabled)
         memset(&s_textaa, 0, sizeof(s_textaa));
         s_textaa_ready = false;
         s_textaa_restore_owed = false;
-        if (s_textaa_bw != NULL) pal_psram_free(s_textaa_bw);
-        if (s_textaa_mask != NULL) pal_psram_free(s_textaa_mask);
-        s_textaa_bw = s_textaa_mask = NULL;
         PAL_LOGI(TAG, "text aa disabled");
     }
     unlock();
@@ -1730,19 +1685,29 @@ int epd_textaa_enable(bool enabled)
  * 失败返回 -1，调用方记录错误（不再有 1bpp 单色回退）。 */
 int epd_display_textaa(const uint8_t *frame2bpp)
 {
+    return epd_display_textaa_page(frame2bpp, NULL, NULL);
+}
+
+int epd_display_textaa_page(const uint8_t *frame2bpp, const uint8_t *planes,
+                            void (*while_busy)(void))
+{
     int result;
 
     if (!s_ready || s_bus_stuck || frame2bpp == NULL)
         return -1;
     if (!lock())
         return -1;
-    if (textaa_inputs_ready() != 0) {
+    if (!s_textaa_ready) {
         PAL_LOGE(TAG, "text aa inputs not allocated");
         unlock();
         return -1;
     }
-    textaa_build_inputs(frame2bpp, EPD_WIDTH, EPD_HEIGHT, s_textaa_bw, s_textaa_mask);
-    result = textaa_display_locked(s_textaa_bw, s_textaa_mask);
+    const uint32_t started = pal_now_ms();
+    if (planes == NULL) {
+        textaa_build_inputs(frame2bpp, EPD_WIDTH, EPD_HEIGHT,
+                            textaa_base(&s_textaa), textaa_low(&s_textaa));
+    }
+    result = textaa_display_locked(started, planes, while_busy);
     unlock();
     return result;
 }
@@ -1758,14 +1723,15 @@ int epd_display_textaa_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
         return -1;
     if (!lock())
         return -1;
-    if (textaa_inputs_ready() != 0) {
+    if (!s_textaa_ready) {
         PAL_LOGE(TAG, "text aa inputs not allocated");
         unlock();
         return -1;
     }
+    const uint32_t started = pal_now_ms();
     textaa_build_inputs_dual(frame1bpp, gray2bpp, EPD_WIDTH, EPD_HEIGHT,
-                             inverted, s_textaa_bw, s_textaa_mask);
-    result = textaa_display_locked(s_textaa_bw, s_textaa_mask);
+                             inverted, textaa_base(&s_textaa), textaa_low(&s_textaa));
+    result = textaa_display_locked(started, NULL, NULL);
     unlock();
     return result;
 }

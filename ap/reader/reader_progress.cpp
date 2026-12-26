@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 #include "config.h"
+#include "pal/pal_mem.h"
 #include "pal/pal_kv.h"
 
 namespace reader::progress {
@@ -17,6 +19,15 @@ struct Record {
   uint64_t offset = 0;
   Summary summary{};
 };
+
+// UI task owns progress. Cache successful reads lazily, including legacy
+// records. A failed allocation simply leaves the KV path in use.
+struct Cache {
+  Record records[PROGRESS_MAX_BOOKMARKS];
+  bool valid[PROGRESS_MAX_BOOKMARKS]{};
+  size_t count = 0;
+};
+Cache* cache = nullptr;
 
 std::string key_for(size_t index) {
   // 沿用 ESP 版的 "p00".."p63" 键名，方便日后做数据迁移对照。
@@ -38,6 +49,10 @@ uint64_t hash_path(const std::string& path) {
 }
 
 reader_err_t read_count(size_t& count) {
+  if (cache) {
+    count = cache->count;
+    return READER_OK;
+  }
   uint8_t value = 0;
   const reader_err_t result = pal_kv_get_u8(kNamespace, kCountKey, &value);
   if (result == READER_ERR_NOT_FOUND) {
@@ -47,22 +62,53 @@ reader_err_t read_count(size_t& count) {
   if (result != READER_OK) return result;
   if (value > PROGRESS_MAX_BOOKMARKS) return READER_ERR_INVALID_SIZE;
   count = value;
+  if (count) {
+    if (void* storage = pal_psram_malloc(sizeof(Cache))) {
+      cache = new (storage) Cache{};
+      cache->count = count;
+    }
+  }
   return READER_OK;
 }
 
 bool read_record(size_t index, Record& record) {
+  if (cache && cache->valid[index]) {
+    record = cache->records[index];
+    return true;
+  }
   size_t size = sizeof(record);
-  return pal_kv_get_blob(kNamespace, key_for(index).c_str(), &record, &size) == READER_OK &&
-         (size == sizeof(record) || size == offsetof(Record, summary));
+  if (pal_kv_get_blob(kNamespace, key_for(index).c_str(), &record, &size) != READER_OK ||
+      (size != sizeof(record) && size != offsetof(Record, summary))) return false;
+  if (cache) {
+    cache->records[index] = record;
+    cache->valid[index] = true;
+  }
+  return true;
 }
 
-/* 只写缓冲；提交由 save() 统一做一次。 */
 reader_err_t write_record(size_t index, const Record& record) {
-  return pal_kv_set_blob_deferred(kNamespace, key_for(index).c_str(), &record,
-                                  sizeof(record));
+  auto result = pal_kv_set_blob_deferred(kNamespace, key_for(index).c_str(), &record,
+                                          sizeof(record));
+  if (result == READER_OK) result = pal_kv_commit();
+  if (result != READER_OK) {
+    release_cache();
+  } else if (cache) {
+    cache->records[index] = record;
+    cache->valid[index] = true;
+    if (index >= cache->count) cache->count = index + 1;
+  }
+  return result;
 }
 
 }  // namespace
+
+void release_cache() {
+  if (cache) {
+    cache->~Cache();
+    pal_psram_free(cache);
+    cache = nullptr;
+  }
+}
 
 reader_err_t load(const std::string& path, uint64_t& offset, bool& found, Summary* summary) {
   found = false;
@@ -73,6 +119,7 @@ reader_err_t load(const std::string& path, uint64_t& offset, bool& found, Summar
 
   const uint64_t wanted = hash_path(path);
   for (size_t i = 0; i < count; ++i) {
+    if (cache && cache->valid[i] && cache->records[i].path_hash != wanted) continue;
     Record record;
     if (!read_record(i, record)) continue;
     if (record.path_hash == wanted) {
@@ -97,6 +144,7 @@ reader_err_t save(const std::string& path, uint64_t offset, const Summary& summa
 
   /* 已有记录：原地更新 */
   for (size_t i = 0; i < count; ++i) {
+    if (cache && cache->valid[i] && cache->records[i].path_hash != wanted) continue;
     Record record;
     if (!read_record(i, record)) continue;
     if (record.path_hash == wanted) {
@@ -104,13 +152,11 @@ reader_err_t save(const std::string& path, uint64_t offset, const Summary& summa
         return READER_OK;
       record.summary = summary;
       record.offset = offset;
-      const reader_err_t wrote = write_record(i, record);
-      if (wrote != READER_OK) return wrote;
-      return pal_kv_commit();
+      return write_record(i, record);
     }
   }
 
-  /* 新书：最多保留 PROGRESS_MAX_BOOKMARKS 本，满了就覆盖最后一条（LRU） */
+  /* 新书：最多保留 PROGRESS_MAX_BOOKMARKS 本，满了就覆盖最后一条 */
   size_t slot = count;
   if (slot >= PROGRESS_MAX_BOOKMARKS) {
     slot = PROGRESS_MAX_BOOKMARKS - 1;
@@ -124,10 +170,7 @@ reader_err_t save(const std::string& path, uint64_t offset, const Summary& summa
   record.path_hash = wanted;
   record.summary = summary;
   record.offset = offset;
-  const reader_err_t wrote = write_record(slot, record);
-  if (wrote != READER_OK) return wrote;
-  /* count 和 pNN 一起提交：原来这是两次整区提交。 */
-  return pal_kv_commit();
+  return write_record(slot, record);
 }
 
 }  // namespace reader::progress

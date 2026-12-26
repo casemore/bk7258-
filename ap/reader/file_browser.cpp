@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstring>
 #include <sys/stat.h>
+#include <utility>
 
 #include "config.h"
 #include "filename_codec.h"
@@ -109,6 +110,25 @@ bool book_entry(const std::string& path, Entry& entry) {
   return true;
 }
 
+reader_err_t Browser::resume_book(const std::string& path) {
+  Entry book;
+  if (path.size() >= MAX_PATH_LEN || !book_entry(path, book)) return READER_ERR_NOT_FOUND;
+  path_ = path.substr(0, path.rfind('/'));
+  entries_.clear();
+  entries_.push_back(std::move(book));
+  selected_ = first_ = 0;
+  listing_pending_ = true;
+  available_ = true;
+  return READER_OK;
+}
+
+void Browser::restore_listing(size_t rows) {
+  if (!listing_pending_) return;
+  // locate() replaces entries_. The book may have disappeared in the meantime.
+  const std::string path = entries_.front().path;
+  locate(path, rows);
+}
+
 reader_err_t Browser::locate(const std::string& path, size_t rows) {
   const size_t slash = path.rfind('/');
   if (slash == std::string::npos || !rows) return READER_ERR_INVALID_ARG;
@@ -126,6 +146,8 @@ reader_err_t Browser::locate(const std::string& path, size_t rows) {
 }
 
 reader_err_t Browser::refresh() {
+  if (path_.empty()) path_ = SD_MOUNT_POINT;
+  listing_pending_ = false;
   entries_.clear();
   DIR* directory = bk_vfs_opendir(path_.c_str());
   available_ = directory != nullptr;
@@ -139,25 +161,19 @@ reader_err_t Browser::refresh() {
     /* FatFs（FF_CODE_PAGE=936）返回 GBK 文件名：path 原样保留给
      * bk_vfs_* 使用，name 只在显示/排序前转成 UTF-8。 */
     const std::string display_name = reader::text::gbk_to_utf8(raw_name);
+    // FatFs supplies d_type. Only unknown types and extensionless probes need stat.
+    bool is_dir = item->d_type == kDTypeDir;
+    bool is_reg = item->d_type == kDTypeReg;
     struct stat info{};
-    const bool stat_ok = bk_vfs_stat(full.c_str(), &info) == 0;
-    bool is_dir = false;
-    bool is_reg = false;
-    if (stat_ok) {
-      is_dir = S_ISDIR(info.st_mode) != 0;
-      is_reg = S_ISREG(info.st_mode) != 0;
-    } else {
-      /* Beken VFS 的 f_stat 对个别长文件名/异常目录项会失败，但
-       * bk_vfs_readdir 已经给了 d_type（4=目录，8=普通文件），
-       * 用它可以继续按扩展名分类，避免 JPEG 被 stat 失败直接丢掉。 */
-      is_dir = item->d_type == kDTypeDir;
-      is_reg = item->d_type == kDTypeReg;
-      PAL_LOGW(TAG, "stat failed (d_type=%u): %s",
-               static_cast<unsigned>(item->d_type), raw_name.c_str());
-      if (!is_dir && !is_reg) {
+    bool have_stat = false;
+    if (!is_dir && !is_reg) {
+      if (bk_vfs_stat(full.c_str(), &info) != 0) {
         ++skipped;
         continue;
       }
+      have_stat = true;
+      is_dir = S_ISDIR(info.st_mode);
+      is_reg = S_ISREG(info.st_mode);
     }
     EntryKind kind = EntryKind::TextFile;
     bool recognized = false;
@@ -177,7 +193,7 @@ reader_err_t Browser::refresh() {
       } else if (is_jpeg(raw_name)) {
         kind = EntryKind::JpegFile;
         recognized = true;
-      } else if (stat_ok && info.st_size >= 2 &&
+      } else if ((have_stat || bk_vfs_stat(full.c_str(), &info) == 0) && info.st_size >= 2 &&
                  info.st_size <= 16 * 1024 * 1024 &&
                  sniff_image(full, kind)) {
         // 扩展名不认识（无扩展名 / 8.3 截断 / 相机自定义后缀）时按文件头兜底。

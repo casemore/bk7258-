@@ -62,11 +62,11 @@ Point driver_map(Point raw) {
   return out;
 }
 
-bool driver_poll(bool* out_down, Point* out_point, uint32_t* out_ms) {
+bool driver_poll(bool* out_down, Point* out_point, uint32_t* out_ms, uint32_t wait_ms) {
   if (g_queue == nullptr) return false;
 
   RawEvent event;
-  if (!reader_queue_recv(g_queue, &event, PAL_NO_WAIT)) return false;
+  if (!reader_queue_recv(g_queue, &event, wait_ms)) return false;
 
   if (out_down != nullptr) *out_down = event.down != 0;
   if (out_ms != nullptr) *out_ms = event.ms;
@@ -93,10 +93,7 @@ reader_err_t driver_init(int screen_width, int screen_height) {
     return READER_ERR_NOT_SUPPORTED;
   }
 
-  /* 深度必须 ≤ PAL_QUEUE_MAX_DEPTH（pal_rtos.c:17，当前为 8）。
-   * 这里曾被写成 16，queue_create 会静默拒绝（只打一行 bad args），
-   * 于是触摸整体不可用 —— 与触摸 IC 通不通无关。
-   * 8 个事件足够：驱动回调入队很快，消费端 5ms 一轮。 */
+  /* 原始触摸点入队后唤醒识别任务。 */
   g_queue = reader_queue_create(PAL_QUEUE_MAX_DEPTH, sizeof(RawEvent));
   if (g_queue == nullptr) {
     PAL_LOGE(TAG, "cannot create touch event queue");

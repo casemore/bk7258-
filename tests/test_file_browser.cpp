@@ -36,6 +36,7 @@ std::map<std::string, std::string> g_heads;            // full path -> first byt
 std::map<int, std::pair<std::string, size_t>> g_open_files;
 std::set<std::string> g_fail_stat;                     // 模拟 f_stat 失败
 int g_next_fd = 10;
+int stat_calls = 0;
 
 void add_entry(const char* name, bool is_dir) {
   g_dirs[kSdRoot].emplace_back(name, is_dir);
@@ -83,6 +84,7 @@ struct dirent* bk_vfs_readdir(DIR* dirp) {
 }
 
 int bk_vfs_stat(const char* pathname, struct stat* statbuf) {
+  ++stat_calls;
   if (pathname == nullptr || statbuf == nullptr) return -1;
   const std::string path(pathname);
   const auto slash = path.find_last_of('/');
@@ -242,6 +244,20 @@ int main() {
   assert(browser.path() == kSdRoot);
   assert(browser.parent() == READER_ERR_INVALID_STATE);
   assert(browser.path() == kSdRoot);
+
+  auto& books = g_dirs["/sdcard/sub"];
+  for (int i = 0; i < 500; ++i) books.emplace_back("book" + std::to_string(i) + ".txt", false);
+  stat_calls = 0;
+  assert(browser.resume_book("/sdcard/sub/book250.txt") == READER_OK);
+  assert(stat_calls == 1 && browser.entries().size() == 1);
+  browser.restore_listing(6);
+  assert(stat_calls == 1 && browser.entries().size() == 501);
+  assert(browser.selected_entry()->name == "book250.txt");
+  assert(first() <= selected() && selected() < first() + 6);
+  assert(browser.resume_book("/sdcard/sub/book499.txt") == READER_OK);
+  books.pop_back();
+  browser.restore_listing(6);
+  assert(browser.entries().size() == 500 && selected() < browser.entries().size());
 
   std::printf("PASS file browser jpeg\n");
   return 0;

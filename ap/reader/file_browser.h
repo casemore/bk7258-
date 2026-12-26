@@ -23,6 +23,9 @@ class Browser {
  public:
   reader_err_t open(const char* path);
   reader_err_t refresh();
+  // Resume needs only the selected entry. Defer enumeration until shelf return.
+  reader_err_t resume_book(const std::string& path);
+  void restore_listing(size_t rows);
   reader_err_t locate(const std::string& path, size_t rows);
   reader_err_t enter_selected();
   reader_err_t parent();
@@ -56,6 +59,7 @@ class Browser {
   size_t selected_ = 0;
   size_t first_ = 0;
   bool available_ = false;
+  bool listing_pending_ = false;
 };
 
 }  // namespace reader::browser

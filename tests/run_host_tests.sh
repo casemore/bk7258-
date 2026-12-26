@@ -206,7 +206,7 @@ run_test test_file_browser \
 
 # 触摸手势识别：不含硬件依赖，可完整在宿主验证
 run_test test_gesture \
-    "$HERE/test_gesture.cpp" "$CORE/touch/gesture.cpp"
+    "$HERE/test_gesture.cpp" "$CORE/touch/gesture.cpp" -pthread
 
 # 章节跳转列表的行几何：最后一行必须落在左下角"返回"按钮上方，否则章节一多
 # 就"返回键和章节标题重影"（现场问题）。同时校验点返回键不会被当成跳章。
@@ -292,7 +292,7 @@ run_test test_epub_image \
 run_test test_firmware_ui \
     "-DTEST_FONT_DIR=\"$ROOT/fonts\"" \
     -DREADER_HOST_REAL_FONT "$HERE/host_reader_env.cpp" -pthread \
-    "$CORE/reading_session.cpp" "$CORE/txt_reader.cpp" "$CORE/text_codec.cpp" "$CORE/reader_index.cpp" \
+    "$CORE/reading_session.cpp" "$CORE/text_aa.c" "$CORE/txt_reader.cpp" "$CORE/text_codec.cpp" "$CORE/reader_index.cpp" \
     "$HERE/test_firmware_ui.cpp" "$AP/font/rikka.S" "-Wa,-I$AP/font" -I"$AP/font" \
     "$CORE/ui_renderer.cpp" "$CORE/ui_metrics.cpp" "$CORE/touch/hit_test.cpp" \
     "$CORE/menu.cpp" "$CORE/reader_font.cpp" "$CORE/font_engine.cpp" "$CORE/font_settings.cpp" \

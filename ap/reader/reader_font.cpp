@@ -37,6 +37,8 @@ Face g_current_face = Face::Sans;
 uint8_t g_preferred_size = 32;
 const Font* g_current_font = nullptr;
 Font g_sd_font{};
+uint32_t g_layout_hash = 0;
+bool g_layout_hash_valid = false;
 bool g_auto_select = false;
 bool g_switch_failed = false;
 // The glyph table and the bitmap are independent arrays in the .rfont format:
@@ -106,8 +108,11 @@ bool read_at(int fd, uint32_t offset, uint8_t* destination, size_t size) {
   return true;
 }
 
-bool read_header(int fd, uint8_t* header) {
-  const off_t length = bk_vfs_lseek(fd, 0, SEEK_END);
+bool read_header(int fd, const char* path, uint8_t* header) {
+  // SEEK_END walks the FAT chain of each multi-megabyte font.
+  struct stat info{};
+  const off_t length = bk_vfs_stat(path, &info) == 0 && S_ISREG(info.st_mode)
+                           ? info.st_size : bk_vfs_lseek(fd, 0, SEEK_END);
   if (length < 40 || static_cast<uint64_t>(length) > kMaxFontBytes ||
       !read_at(fd, 0, header, 40)) return false;
   const uint16_t px = le16(header + 12);
@@ -132,7 +137,7 @@ reader_err_t scan_fonts() {
     const int fd = bk_vfs_open(path.c_str(), O_RDONLY);
     if (fd < 0) continue;
     uint8_t header[40];
-    const bool valid = read_header(fd, header);
+    const bool valid = read_header(fd, path.c_str(), header);
     bk_vfs_close(fd);
     if (!valid) {
       PAL_LOGW(TAG, "ignoring invalid or non-2bpp font: %s", name.c_str());
@@ -160,6 +165,7 @@ void release_sd_font_storage() {
   g_current_sd_name.clear();
   g_family.clear();
   g_current_font = &builtin();
+  g_layout_hash_valid = false;
   g_current_face = Face::Sans;
 }
 
@@ -210,7 +216,7 @@ reader_err_t load_rfont(const std::string& name, uint8_t expected_px) {
   const int fd = bk_vfs_open(path.c_str(), O_RDONLY);
   if (fd < 0) return READER_ERR_NOT_FOUND;
   uint8_t header[40];
-  if (!read_header(fd, header) || le16(header + 12) != expected_px) {
+  if (!read_header(fd, path.c_str(), header) || le16(header + 12) != expected_px) {
     bk_vfs_close(fd);
     return READER_ERR_INVALID_CRC;
   }
@@ -273,6 +279,7 @@ reader_err_t load_rfont(const std::string& name, uint8_t expected_px) {
                static_cast<int16_t>(le16(header + 18)), count, bitmap_size,
                glyphs, bitmap, true};
   g_current_font = &g_sd_font;
+  g_layout_hash_valid = false;
   g_current_face = Face::Serif;
   g_current_sd_name = name;
   g_family = family_name(name, px);
@@ -379,6 +386,7 @@ bool sd_font_loaded() { return g_sd_bitmap_storage != nullptr || g_sd_glyph_stor
 uint8_t body_font_bpp() { return body_font_is_gray4() ? 2 : 1; }
 
 uint32_t body_font_layout_hash() {
+  if (g_layout_hash_valid) return g_layout_hash;
   const Font& font = body_font();
   uint64_t hash = 1469598103934665603ULL;
   const auto mix = [&hash](uint32_t value) {
@@ -396,7 +404,9 @@ uint32_t body_font_layout_hash() {
     mix(font.glyphs[i].codepoint);
     mix(static_cast<uint16_t>(font.glyphs[i].advance));
   }
-  return static_cast<uint32_t>(hash ^ (hash >> 32));
+  g_layout_hash = static_cast<uint32_t>(hash ^ (hash >> 32));
+  g_layout_hash_valid = true;
+  return g_layout_hash;
 }
 Face current_face() { return g_current_face; }
 uint8_t current_size() { return static_cast<uint8_t>(body_font().pixel_size); }

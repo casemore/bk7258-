@@ -29,9 +29,7 @@ extern "C" {
 #define PAL_WAIT_FOREVER 0xFFFFFFFFu
 #define PAL_NO_WAIT      0u
 
-/* reader_queue_create() 允许的最大深度。超过会被拒绝（返回 NULL），
- * 因为底层用固定大小的 used[] 位图管理槽位。调用方应直接使用这个常量
- * 而不是硬编码数字，避免"参数超限 → 静默失败"这类问题。 */
+/* 限制每个队列的内存占用。 */
 #define PAL_QUEUE_MAX_DEPTH 8u
 
 typedef void (*reader_task_fn_t)(void *arg);

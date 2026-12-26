@@ -52,7 +52,10 @@ class Session {
 
   /** 相对翻页，返回是否真的移动了。 */
   bool turn(int delta);
-  int current_chapter() const;
+  int chapter_for_page(uint32_t page) const;
+  int current_chapter() const { return chapter_for_page(page_); }
+  // Changes on navigation and close, even when reopening at the same page.
+  uint32_t revision() const { return revision_; }
 
   /** 读取指定页正文但不改变当前页/进度；用于预渲染下一页。 */
   reader_err_t preview_page(uint32_t page, std::string& text);
@@ -83,6 +86,7 @@ class Session {
   std::string progress_path_;
   std::string page_text_;
   uint32_t page_ = 0;
+  uint32_t revision_ = 0;
   reader_err_t last_error_ = READER_OK;
 
   /* 进度保存策略（对应 ESP 版的 PROGRESS_SAVE_* 宏） */

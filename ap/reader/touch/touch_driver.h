@@ -38,9 +38,10 @@ const char* driver_panel_name(void);
  * @param out_down true=按下/移动（pressed），false=抬起
  * @param out_point 逻辑坐标
  * @param out_ms 时间戳（毫秒）
+ * @param wait_ms 等待首个事件的时间，默认立即返回
  * @return 有事件返回 true
  */
-bool driver_poll(bool* out_down, Point* out_point, uint32_t* out_ms);
+bool driver_poll(bool* out_down, Point* out_point, uint32_t* out_ms, uint32_t wait_ms = 0);
 
 /*** 把面板原始坐标映射到逻辑屏坐标（含镜像/旋转）；无面板时原样返回。 */
 Point driver_map(Point raw);

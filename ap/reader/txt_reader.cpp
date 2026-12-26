@@ -34,7 +34,6 @@ constexpr char TAG[] = "txt";
 jmp_buf index_oom_jump;
 thread_local bool t_inside_index_build = false;
 // Where the build was when the allocation failed, for the OOM report.
-thread_local bool t_sd_font_was_released = false;
 thread_local const char* t_oom_stage = nullptr;
 thread_local size_t oom_progress_pages = 0;
 thread_local size_t oom_progress_pending_size = 0;
@@ -45,12 +44,6 @@ thread_local size_t oom_progress_chapters = 0;
 // above.
 thread_local size_t t_transcode_calls = 0;
 thread_local size_t t_transcode_bytes = 0;
-// The advance table may live in either heap. The OOM longjmp skips destructors,
-// and a leaked 64 KiB block matters only in the small internal heap, so record
-// the owner here for the handler in build_index_pipeline().
-thread_local uint8_t* t_index_advance = nullptr;
-thread_local bool t_index_advance_psram = false;
-
 constexpr size_t kBlockSize = IDX_READ_BLOCK_SIZE;
 constexpr size_t kPageReadLimit = 16 * 1024;
 constexpr uint32_t kQueueWaitMs = 30000;
@@ -91,17 +84,6 @@ struct MixedDeleter {
 };
 using AdvanceBuffer = std::unique_ptr<uint8_t, MixedDeleter>;
 
-// Clears t_index_advance on every normal exit from the build; a longjmp skips
-// this destructor and leaves the pointer for the OOM handler to free.
-class AdvanceRegistration {
- public:
-  AdvanceRegistration(uint8_t* storage, bool psram) {
-    t_index_advance = storage;
-    t_index_advance_psram = psram;
-  }
-  ~AdvanceRegistration() { t_index_advance = nullptr; }
-};
-
 struct PsramWideDeleter {
   void operator()(layout::ExtendedAdvance* value) const { pal_psram_free(value); }
 };
@@ -109,19 +91,15 @@ using WideBuffer = std::unique_ptr<layout::ExtendedAdvance, PsramWideDeleter>;
 
 class SdFontRestore {
  public:
-  explicit SdFontRestore(bool restore) : restore_(restore) {}
-  void disarm() { restore_ = false; }
+  bool restore = false;
   ~SdFontRestore() {
-    if (restore_) {
+    if (restore) {
       const reader_err_t result = font::discover_sd_fonts();
       if (result != READER_OK && result != READER_ERR_NOT_FOUND) {
         PAL_LOGW("txt", "cannot restore SD font after indexing: %s", reader_err_name(result));
       }
     }
   }
-
- private:
-  bool restore_ = false;
 };
 
 // FATFS splits a transfer larger than its sector window into several
@@ -181,7 +159,7 @@ void producer_task(void* argument) {
   uint64_t offset = 0;
   while (offset < context->file_size) {
     int slot = -1;
-    if (!reader_queue_recv(context->free_slots, &slot, PAL_WAIT_FOREVER)) break;
+    if (!reader_queue_recv(context->free_slots, &slot, PAL_WAIT_FOREVER) || slot < 0) break;
     const size_t wanted = static_cast<size_t>(std::min<uint64_t>(kBlockSize, context->file_size - offset));
     const int64_t rd_start = pal_now_us();
     size_t bytes = 0;
@@ -191,17 +169,23 @@ void producer_task(void* argument) {
     Block block{context->buffers[slot], bytes, offset, slot, false,
                 complete ? READER_OK : READER_FAIL};
     reader_queue_send(context->ready_blocks, &block, PAL_WAIT_FOREVER);
-    // A short final read still carries every byte that could be read, so it is
-    // handed to the consumer (which knows the real file size) instead of
-    // failing the whole build here.
-    if (bytes == 0 && !complete) break;
     offset += bytes;
+    if (!complete) break;
   }
   Block end{};
   end.offset = offset;
   end.eof = true;
   reader_queue_send(context->ready_blocks, &end, PAL_WAIT_FOREVER);
   reader_task_delete_self();
+}
+
+// SEEK_END on the BK FatFs adapter follows the cluster chain. Prefer the
+// directory size for read-only books and RIDX, keeping the fd fallback.
+int64_t read_only_size(const std::string& path, pal_file_t* file) {
+  pal_stat_t info{};
+  if (pal_file_stat(path.c_str(), &info) == READER_OK && !info.is_dir && info.size <= INT64_MAX)
+    return static_cast<int64_t>(info.size);
+  return pal_file_size(file);
 }
 
 index_format::Metadata metadata_for(const std::string& path, uint64_t file_size,
@@ -245,10 +229,8 @@ bool is_ascii_sample(const uint8_t* data, size_t size) {
  *
  * 缓冲区走 PSRAM：这条路径可能跑在只有 4 KiB 栈的触摸任务里（open 由
  * reading_session 调用），放一个几 KiB 的栈数组会直接踩穿。 */
-codec::Encoding detect_sample_encoding(pal_file_t* file) {
+codec::Encoding detect_sample_encoding(pal_file_t* file, const std::string& path) {
   constexpr size_t kSampleBytes = 4096;
-  const int64_t file_size = pal_file_size(file);
-  if (file_size <= 0) return codec::Encoding::Utf8;
 
   uint8_t* sample = static_cast<uint8_t*>(pal_psram_malloc(kSampleBytes));
   if (sample == nullptr) {
@@ -273,11 +255,13 @@ codec::Encoding detect_sample_encoding(pal_file_t* file) {
   read_at(0, &head);
   if (head != 0) {
     guess = codec::detect_encoding(sample, head);
-    if (guess == codec::Encoding::Utf8 && is_ascii_sample(sample, head) &&
-        static_cast<uint64_t>(file_size) > kSampleBytes) {
-      size_t mid = 0;
-      read_at(static_cast<uint64_t>(file_size) / 2, &mid);
-      if (mid != 0) guess = codec::detect_encoding(sample, mid);
+    if (head == kSampleBytes && guess == codec::Encoding::Utf8 && is_ascii_sample(sample, head)) {
+      const int64_t file_size = read_only_size(path, file);
+      if (file_size > static_cast<int64_t>(kSampleBytes)) {
+        size_t mid = 0;
+        read_at(static_cast<uint64_t>(file_size) / 2, &mid);
+        if (mid != 0) guess = codec::detect_encoding(sample, mid);
+      }
     }
   }
   pal_psram_free(sample);
@@ -488,7 +472,7 @@ reader_err_t Reader::open(const char* path, OpenOptions options) {
     (void)pal_file_seek(file_, 0);
   }
   if (encoding_ == codec::Encoding::Utf8) {
-    encoding_ = detect_sample_encoding(file_);
+    encoding_ = detect_sample_encoding(file_, path_);
     (void)pal_file_seek(file_, 0);
   }
   PAL_LOGI(TAG, "encoding detected: %s%s",
@@ -534,7 +518,7 @@ void Reader::close() {
 
 bool Reader::index_needs_rebuild() {
   if (file_ == nullptr) return true;
-  const int64_t probe = pal_file_size(file_);
+  const int64_t probe = read_only_size(path_, file_);
   if (probe < 0) return true;
   const uint64_t end = static_cast<uint64_t>(probe);
   const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
@@ -544,21 +528,16 @@ bool Reader::index_needs_rebuild() {
 
 bool Reader::index_is_fresh() {
   if (file_ == nullptr) return false;
-  const int64_t probe = pal_file_size(file_);
+  const int64_t probe = read_only_size(path_, file_);
   if (probe < 0) return false;
   const uint64_t end = static_cast<uint64_t>(probe);
   const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
 
-  // Header-only probe: kHeaderSize bytes, no CRC, no page table. The caller runs
-  // this before the blocking open, so it must not read the whole index; the
-  // full check stays in load_index().
+  // Diagnostic probe only. Opening a book goes straight to the full CRC check.
   pal_file_t* stored = pal_file_open_read(index_path().c_str());
   if (stored == nullptr) return false;
   uint8_t header[index_format::kHeaderSize];
-  const int64_t stored_size = pal_file_size(stored);
-  bool ok = stored_size >= static_cast<int64_t>(index_format::kHeaderSize) &&
-            pal_file_seek(stored, 0) == READER_OK &&
-            pal_file_read_exact(stored, header, sizeof header) != 0;
+  const bool ok = pal_file_read_exact(stored, header, sizeof header) != 0;
   pal_file_close(stored);
   if (!ok) return false;
   // index_format::decode() checks exactly these header fields before it looks
@@ -575,11 +554,14 @@ reader_err_t Reader::seek(uint64_t offset) {
 std::string Reader::index_path() const { return path_ + IDX_EXT; }
 
 reader_err_t Reader::load_index(const index_format::Metadata& metadata, PageIndex& index) {
-  pal_file_t* stored = pal_file_open_read(index_path().c_str());
+  const std::string path = index_path();
+  pal_file_t* stored = pal_file_open_read(path.c_str());
   if (stored == nullptr) return READER_ERR_NOT_FOUND;
-  if (pal_file_size(stored) < 0) { pal_file_close(stored); return READER_FAIL; }
-  const int64_t size = pal_file_size(stored);
-  if (size < 0 || pal_file_seek(stored, 0) != READER_OK) { pal_file_close(stored); return READER_FAIL; }
+  const int64_t size = read_only_size(path, stored);
+  if (size < 0 || static_cast<uint64_t>(size) > SIZE_MAX || pal_file_seek(stored, 0) != READER_OK) {
+    pal_file_close(stored);
+    return READER_FAIL;
+  }
   std::vector<uint8_t> bytes(static_cast<size_t>(size));
   const bool read_ok = bytes.empty() || pal_file_read_exact(stored, bytes.data(), bytes.size()) != 0;
   pal_file_close(stored);
@@ -639,7 +621,45 @@ reader_err_t Reader::save_index(const index_format::Metadata& metadata, const Pa
   return READER_OK;
 }
 
+// Owned by the caller of setjmp. Even an allocation failure during layout
+// must leave the SD worker's context alive until it sends its final block.
+struct Reader::IndexScratch {
+  SdFontRestore font;  // restored last, after the large buffers have been freed
+  AdvanceBuffer advances;
+  WideBuffer wide;
+  PsramBuffer buffers[2];
+  std::string pending, utf8;
+  layout::Page page;
+  ProducerContext producer;
+  bool running = false;
+
+  void stop() {
+    if (!running) return;
+    // Two buffer indices and one reserved stop slot. Drain queued reads so
+    // the worker can always send EOF, even if it was blocked on a full queue.
+    const int stop_slot = -1;
+    reader_queue_send(producer.free_slots, &stop_slot, PAL_NO_WAIT);
+    Block block{};
+    while (reader_queue_recv(producer.ready_blocks, &block, PAL_WAIT_FOREVER)) {
+      if (block.eof) break;
+    }
+    running = false;
+  }
+
+  ~IndexScratch() {
+    stop();
+    reader_queue_delete(producer.free_slots);
+    reader_queue_delete(producer.ready_blocks);
+  }
+};
+
 reader_err_t Reader::build_index_pipeline(const index_format::Metadata& metadata, PageIndex& index) {
+  IndexScratch scratch;
+  return build_index_guarded(metadata, index, scratch);
+}
+
+reader_err_t Reader::build_index_guarded(const index_format::Metadata& metadata, PageIndex& index,
+                                        IndexScratch& scratch) {
   // The pagination loop keeps growing std::string / std::vector objects for a
   // whole book. This build uses -fno-exceptions, so operator new cannot report
   // failure by throwing: with no new_handler installed, libstdc++ aborts and
@@ -647,10 +667,6 @@ reader_err_t Reader::build_index_pipeline(const index_format::Metadata& metadata
   // Install a handler for the duration of the build that unwinds the index
   // builder instead of rebooting, and keep it quiet when some unrelated task
   // is the one that ran out of memory.
-  // Remember whether the SD font was in use so the OOM path can put it back:
-  // build_index_pipeline_impl() releases it and relies on SdFontRestore, whose
-  // destructor a longjmp never runs.
-  t_sd_font_was_released = false;
   const std::new_handler previous = std::set_new_handler([] {
     if (t_inside_index_build) longjmp(index_oom_jump, 1);
     abort();
@@ -658,7 +674,7 @@ reader_err_t Reader::build_index_pipeline(const index_format::Metadata& metadata
   t_inside_index_build = true;
   reader_err_t result = READER_ERR_NO_MEM;
   if (setjmp(index_oom_jump) == 0) {
-    result = build_index_pipeline_impl(metadata, index);
+    result = build_index_pipeline_impl(metadata, index, scratch);
   } else {
     // Every container that survived the longjmp is dropped so the caller
     // restarts from a clean state.
@@ -673,27 +689,6 @@ reader_err_t Reader::build_index_pipeline(const index_format::Metadata& metadata
              static_cast<unsigned>(pal_psram_largest_free_block()),
              static_cast<unsigned>(pal_internal_free_size()),
              static_cast<unsigned>(pal_internal_largest_free_block()));
-    // The longjmp unwound build_index_pipeline_impl without running its
-    // destructors: the released SD font, the advance table and both 512 KiB
-    // read blocks are still owned by nobody. Free the table in the heap that
-    // allocated it -- a leaked 64 KiB internal block would permanently shrink
-    // the SRAM heap -- then restore the font and let the freed PSRAM go back to
-    // the heap, otherwise the next attempt starts from a worse place than this
-    // one did.
-    if (t_index_advance != nullptr) {
-      if (t_index_advance_psram) {
-        pal_psram_free(t_index_advance);
-      } else {
-        pal_internal_free(t_index_advance);
-      }
-      t_index_advance = nullptr;
-    }
-    if (t_sd_font_was_released) {
-      const reader_err_t restored = font::discover_sd_fonts();
-      if (restored != READER_OK && restored != READER_ERR_NOT_FOUND) {
-        PAL_LOGW(TAG, "cannot restore SD font after OOM: %s", reader_err_name(restored));
-      }
-    }
     index = {};
     chapters_.clear();
   }
@@ -922,7 +917,8 @@ void Reader::build_transcoded_pages(const std::string& raw, size_t& raw_cursor,
   }
 }
 
-reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& metadata, PageIndex& index) {
+reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& metadata, PageIndex& index,
+                                              IndexScratch& scratch) {
   if (seek(0) != READER_OK) return READER_FAIL;
 
   // The build needs roughly 2.7 MiB of scratch PSRAM (two 512 KiB blocks, the
@@ -940,7 +936,6 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   const font::Glyph fallback_glyph{0xfffd, 0, 0, 0, 0,
                                    static_cast<int16_t>(fallback_advance), 0, 0};
   font::Font layout_font = source_font;
-  SdFontRestore restore_guard(release_sd_font);
 
   // One byte per BMP codepoint. Prefer internal SRAM: PSRAM is mapped
   // non-cacheable by the MPU in this build, so every miss goes over QSPI, and
@@ -965,9 +960,9 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     advance_storage = static_cast<uint8_t*>(pal_psram_malloc(kAdvanceBytes));
     advance_in_psram = true;
   }
-  AdvanceBuffer bmp_advances(advance_storage, MixedDeleter{advance_in_psram});
+  auto& bmp_advances = scratch.advances;
+  bmp_advances = AdvanceBuffer(advance_storage, MixedDeleter{advance_in_psram});
   if (!bmp_advances) return READER_ERR_NO_MEM;
-  AdvanceRegistration advance_registration(bmp_advances.get(), advance_in_psram);
   PAL_LOGI(TAG, "bmp_advances: %s (internal free=%u largest=%u, psram free=%u)",
            advance_in_psram ? "PSRAM (SRAM headroom too small)" : "internal SRAM",
            static_cast<unsigned>(pal_internal_free_size()),
@@ -992,7 +987,7 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   for (uint32_t i = 0; i < source_font.glyph_count; ++i) {
     if (source_font.glyphs[i].codepoint > 0xffff) ++wide_count;
   }
-  WideBuffer wide_advances;
+  auto& wide_advances = scratch.wide;
   if (wide_count != 0) {
     wide_advances.reset(static_cast<layout::ExtendedAdvance*>(pal_psram_malloc(
         wide_count * sizeof(layout::ExtendedAdvance))));
@@ -1015,7 +1010,7 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     layout_font = {source_font.pixel_size, source_font.line_height, source_font.ascender,
                    source_font.descender, 1, 0, &fallback_glyph, nullptr};
     font::release_sd_font();
-    t_sd_font_was_released = true;
+    scratch.font.restore = true;
     PAL_LOGI(TAG, "released SD font for index build (psram largest=%u)",
              static_cast<unsigned>(pal_psram_largest_free_block()));
   } else if (font::sd_font_loaded()) {
@@ -1024,15 +1019,15 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   }
 
   const int64_t t_after_metrics = pal_now_us();
-  PsramBuffer buffers[2];
+  auto& buffers = scratch.buffers;
   for (auto& buffer : buffers) {
     buffer.reset(static_cast<uint8_t*>(pal_psram_malloc(kBlockSize)));
     if (!buffer) return READER_ERR_NO_MEM;
   }
   const int64_t t_after_buffers = pal_now_us();
 
-  std::string pending;
-  std::string utf8_buf;
+  auto& pending = scratch.pending;
+  auto& utf8_buf = scratch.utf8;
   // pending must never reallocate once the loop starts. std::string::erase()
   // keeps the capacity, so a reserve of "one block" is not enough: after the
   // first erase() the size is near zero for an instant and the next append()
@@ -1069,21 +1064,19 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   index.file_size = metadata.file_size;
   chapters_.clear();
 
-  reader_queue_t free_slots = reader_queue_create(2, sizeof(int));
-  reader_queue_t ready_blocks = reader_queue_create(2, sizeof(Block));
-  if (free_slots == nullptr || ready_blocks == nullptr) {
-    if (free_slots) reader_queue_delete(free_slots);
-    if (ready_blocks) reader_queue_delete(ready_blocks);
+  auto& context = scratch.producer;
+  context.file = file_;
+  context.file_size = metadata.file_size;
+  context.free_slots = reader_queue_create(3, sizeof(int));
+  context.ready_blocks = reader_queue_create(2, sizeof(Block));
+  if (!context.free_slots || !context.ready_blocks) return READER_ERR_NO_MEM;
+  for (int i = 0; i < 2; ++i) {
+    context.buffers[i] = buffers[i].get();
+    if (!reader_queue_send(context.free_slots, &i, PAL_NO_WAIT)) return READER_FAIL;
+  }
+  if (reader_task_create_on_core(0, producer_task, "index_sd", 4096, &context, 5) != 0)
     return READER_ERR_NO_MEM;
-  }
-  int slots[] = {0, 1};
-  reader_queue_send(free_slots, &slots[0], PAL_NO_WAIT);
-  reader_queue_send(free_slots, &slots[1], PAL_NO_WAIT);
-  ProducerContext context{file_, metadata.file_size, {buffers[0].get(), buffers[1].get()}, free_slots, ready_blocks};
-
-  if (reader_task_create_on_core(0, producer_task, "index_sd", 4096, &context, 5) != 0) {
-    reader_queue_delete(free_slots); reader_queue_delete(ready_blocks); return READER_ERR_NO_MEM;
-  }
+  scratch.running = true;
 
   size_t pending_cursor = 0;
   uint64_t pending_offset = 0;
@@ -1102,7 +1095,7 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   // 一整块（recv 之后到处理完）的墙钟总和，见下面的 block_other_us。
   int64_t block_total_us = 0;
   // Reused across every page of the book: see layout_page_into().
-  layout::Page page;
+  auto& page = scratch.page;
   int64_t last_yield_us = pal_now_us();
   int64_t transcode_total_us = 0;
   t_transcode_calls = 0;
@@ -1118,8 +1111,13 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
   while (!done) {
     Block block{};
     const int64_t wait_start = pal_now_us();
-    if (!reader_queue_recv(ready_blocks, &block, (uint32_t)kQueueWaitMs) ) {
+    if (!reader_queue_recv(context.ready_blocks, &block, kQueueWaitMs)) {
       result = READER_ERR_TIMEOUT;
+      break;
+    }
+    if (block.eof) scratch.running = false;
+    if (block.error != READER_OK) {
+      result = block.error;
       break;
     }
     wait_total_us += pal_now_us() - wait_start;
@@ -1128,13 +1126,6 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     // 是这些"看不见"的时间，必须单独统计出来才能决定下一步优化哪儿。
     const int64_t block_entry_us = pal_now_us();
     t_oom_stage = "block_received";
-    // A short read is fatal only when it happens before the final byte; the
-    // tail of the file read short is simply the end of the file.
-    if (block.error != READER_OK && block.size != 0 &&
-        block.offset + block.size < metadata.file_size) {
-      result = block.error;
-      done = true;
-    }
     oom_progress_pages = index.offsets.size();
     oom_progress_chapters = chapters_.size();
     oom_progress_pending_size = pending.size();
@@ -1181,6 +1172,8 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
     scan_total_us += pal_now_us() - scan_start;
     t_oom_stage = "pending_append";
     if (block.size != 0) pending.append(reinterpret_cast<const char*>(block.data), block.size);
+    // Layout only uses pending. Let the worker refill the slot immediately.
+    if (block.slot >= 0) reader_queue_send(context.free_slots, &block.slot, PAL_WAIT_FOREVER);
     oom_progress_pending_size = pending.size();
     oom_progress_pending_cap = pending.capacity();
     // If whole blocks accumulate without a single page being produced, the
@@ -1329,10 +1322,10 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
       }
     }
     block_total_us += pal_now_us() - block_entry_us;
-    if (block.slot >= 0) reader_queue_send(free_slots, &block.slot, PAL_WAIT_FOREVER);
     if (block.eof) done = true;
   }
 
+  scratch.stop();
   const int64_t block_other_us =
       block_total_us - (scan_total_us + transcode_total_us + layout_total_us);
 
@@ -1347,9 +1340,6 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
            static_cast<long long>(wait_total_us / 1000),
            static_cast<long long>(block_total_us / 1000),
            static_cast<long long>(block_other_us / 1000));
-  /* 生产者线程以 EOF 或队列消费结束后自行退出；此处无需显式删除。 */
-  reader_queue_delete(free_slots);
-  reader_queue_delete(ready_blocks);
   if (result != READER_OK) return result;
   if (index.offsets.empty()) index.offsets.push_back(0);
 
@@ -1368,14 +1358,13 @@ reader_err_t Reader::build_index_pipeline_impl(const index_format::Metadata& met
            static_cast<unsigned>(chapters_.size()),
            static_cast<unsigned long long>(index.file_size),
            static_cast<unsigned>(kBlockSize / 1024));
-  restore_guard.disarm();
-  t_sd_font_was_released = false;
+  scratch.font.restore = false;
   return READER_OK;
 }
 
-reader_err_t Reader::build_index(PageIndex& index) {
+reader_err_t Reader::build_index(PageIndex& index, void (*before_rebuild)()) {
   if (file_ == nullptr) return READER_ERR_INVALID_STATE;
-  const int64_t probe = pal_file_size(file_);
+  const int64_t probe = read_only_size(path_, file_);
   if (probe < 0) return READER_FAIL;
   const uint64_t end = static_cast<uint64_t>(probe);
   const auto metadata = metadata_for(path_, end, encoding_, explicit_markers_);
@@ -1393,8 +1382,10 @@ reader_err_t Reader::build_index(PageIndex& index) {
     return READER_OK;
   }
   PAL_LOGI(TAG, "RIDX unavailable or stale (%s); rebuilding", reader_err_name(result));
+  if (before_rebuild) before_rebuild();
+  const int64_t rebuild_started_us = pal_now_us();
   if (build_index_pipeline(metadata, index) != READER_OK) { PAL_LOGE(TAG, "index pipeline failed"); return READER_FAIL; }
-  const int64_t elapsed_us = std::max<int64_t>(pal_now_us() - started_us, 1);
+  const int64_t elapsed_us = std::max<int64_t>(pal_now_us() - rebuild_started_us, 1);
   const uint64_t kib_per_second = metadata.file_size * 1000000ULL / static_cast<uint64_t>(elapsed_us) / 1024ULL;
   PAL_LOGI(TAG, "RIDX rebuild performance: %lld ms, %llu KiB/s",
            static_cast<long long>(elapsed_us / 1000),

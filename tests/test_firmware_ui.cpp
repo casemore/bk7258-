@@ -13,6 +13,7 @@
 #include "rikka.h"
 #include "recent_files.h"
 #include "reading_session.h"
+#include "page_preview.h"
 #include "epub_cache.h"
 #include "pal/pal_file.h"
 
@@ -25,9 +26,14 @@ static int unreadable_px = 0, bad_fd = -1;
 static std::string filename(int px) {
   return "Siyuan-Song-" + std::to_string(px) + "-3gray.rfont";
 }
+static int directory_scans = 0;
 struct __dir { bool font; size_t index; };
 extern "C" {
-DIR* bk_vfs_opendir(const char* path) { return new __dir{!std::strcmp(path, SD_FONT_DIR), 0}; }
+DIR* bk_vfs_opendir(const char* path) {
+  const bool font = !std::strcmp(path, SD_FONT_DIR);
+  if (!font) ++directory_scans;
+  return new __dir{font, 0};
+}
 int bk_vfs_closedir(DIR* dir) { delete dir; return 0; }
 struct dirent* bk_vfs_readdir(DIR* dir) {
   static struct dirent entry{};
@@ -54,6 +60,10 @@ ssize_t bk_vfs_read(int fd, void* dest, size_t n) {
 }
 off_t bk_vfs_lseek(int fd, off_t off, int whence) { return lseek(fd, off, whence); }
 int bk_vfs_stat(const char* path, struct stat* info) {
+  for (int px : installed) {
+    if (SD_FONT_DIR "/" + filename(px) == path)
+      return ::stat((TEST_FONT_DIR "/" + filename(px)).c_str(), info);
+  }
   if (std::strcmp(path, SD_MOUNT_POINT "/demo.txt")) return -1;
   info->st_mode = S_IFREG;
   return 0;
@@ -89,6 +99,7 @@ void bookmarks() {
   size_t size = sizeof(record);
   assert(pal_kv_get_blob("progress", "p00", record, &size) == READER_OK);
   assert(pal_kv_set_blob("progress", "p00", record, 16) == READER_OK);
+  progress::release_cache();
   uint64_t offset = 0;
   bool found = false;
   progress::Summary got;
@@ -116,14 +127,18 @@ void interactions() {
   assert(touch::list_row_at_y(695,6,24) == 11 && touch::list_row_at_y(699,6,24) == -1);
 
   ui::StateMachine m;
+  directory_scans = 0;
   m.start();
+  assert(directory_scans == 0);
   using E = input::EventType;
   using S = ui::State;
   const auto send = [&](E e, S expected) {
     m.on_input({input::Button::Confirm,e});
     assert(m.state() == expected);
   };
-  assert(m.browser().locate(SD_MOUNT_POINT "/demo.txt", 6) == READER_OK);
+  assert(m.browser().resume_book(SD_MOUNT_POINT "/missing.txt") == READER_ERR_NOT_FOUND);
+  assert(m.browser().resume_book(SD_MOUNT_POINT "/demo.txt") == READER_OK);
+  assert(directory_scans == 0);
   ui::set_ui_gray_target(&layer);
   assert(ui::render_file_browser(frame,m.browser()) == READER_OK);
   snapshot("shelf");
@@ -136,6 +151,7 @@ void interactions() {
   send(E::Release,S::Reader);
   assert(m.take_jump_target_chapter() == 10);
   send(E::TouchExit,S::FileBrowser);
+  assert(directory_scans == 1 && m.selected_file() && m.selected_file()->name == "demo.txt");
   send(E::TouchWifi,S::WiFiFileMgr);
   send(E::TouchSettings,S::Settings);
   m.set_settings_selected(3);
@@ -152,6 +168,43 @@ void interactions() {
   assert(!font::sd_font_loaded() && font::current_size() == 24);
   send(E::LongPress,S::Settings);
   send(E::TouchHome,S::MainMenu);
+}
+
+void check_preview(const std::string& path) {
+  auto* f = std::fopen(path.c_str(), "wb");
+  assert(f);
+  std::fputs("\f第一章\n山间来信。\n\f第二章\n清早推开窗。\n\x0e" "1\n\f第三章\n山谷里盛满了雾。\n", f);
+  std::fclose(f);
+  text::OpenOptions opt{};
+  opt.explicit_markers = true;
+  reading::Session session;
+  reading::PagePreview preview;
+  std::vector<uint8_t> frame(2 * EPD_BUFFER_SIZE), ref(frame.size()), planes(frame.size());
+  auto prepare = [&] { return preview.prepare(session, "book", frame.data(), planes.data()); };
+  assert(session.open(path, opt, {}, false) == READER_OK && session.page_count() == 4);
+  const auto first = session.text();
+  assert(prepare() && session.page() == 0 && session.text() == first);
+  session.maybe_save_progress(pal_now_ms() + PROGRESS_SAVE_DELAY_MS);
+  progress::Summary saved;
+  uint64_t offset = 0;
+  bool found = false;
+  assert(progress::load(path, offset, found, &saved) == READER_OK && found && saved.page == 1);
+  std::string second;
+  assert(session.preview_page(1, second) == READER_OK);
+  assert(ui::render_reader_page_gray4({ref.data(), EPD_WIDTH, EPD_HEIGHT, EPD_WIDTH / 4},
+                                      "book", second, 1, 4, true, "第二章") == READER_OK);
+  assert(frame == ref);
+  textaa_build_inputs(frame.data(), EPD_WIDTH, EPD_HEIGHT, ref.data(), ref.data() + EPD_BUFFER_SIZE);
+  assert(ref == planes);
+  assert(preview.take(session) && session.page() == 1 && session.text() == second);
+  assert(!preview.take(session) && !prepare());  // image
+  assert(session.turn(2) && !prepare());         // last page
+  assert(session.go_to_page(0) == READER_OK && prepare());
+  assert(session.go_to_chapter(2) == READER_OK && !preview.take(session));
+  assert(session.go_to_page(0) == READER_OK && prepare());
+  session.close();
+  assert(session.open(path, opt, {}, false) == READER_OK && !preview.take(session));
+  session.close();
 }
 
 void cover_and_resume() {
@@ -215,6 +268,7 @@ void cover_and_resume() {
     session.close();
   }
   assert(size == font::current_size());
+  check_preview(paths.dir + "/preview.etxt");
   assert(font::select_next_font() == READER_OK);
 }
 
@@ -269,9 +323,13 @@ void native_fonts() {
   assert(pal_kv_set_u8("font", "size", 30) == READER_OK);
   assert(font::init() == READER_OK && font::discover_sd_fonts() == READER_OK);
   assert(font::current_size() == 30 && filename(30) == font::current_font_name());
+  const auto hash30 = font::body_font_layout_hash();
   assert(font::cycle_size() == READER_OK && font::current_size() == 32);
+  const auto hash32 = font::body_font_layout_hash();
+  assert(hash30 != hash32);
   assert(font::init() == READER_OK && font::discover_sd_fonts() == READER_OK);
   assert(font::current_size() == 32 && filename(32) == font::current_font_name());
+  assert(font::body_font_layout_hash() == hash32);
   const auto all = installed;
   installed = {32, 36};
   unreadable_px = 36;
@@ -422,4 +480,14 @@ int main() {
   cover_and_resume();
   home_refresh();
   screens();
+  // Exercise both append and last-slot replacement against cold and warm KV.
+  for (int i = 0; i < PROGRESS_MAX_BOOKMARKS; ++i)
+    assert(progress::save("other" + std::to_string(i), i + 1) == READER_OK);
+  for (int i = 0; i < 2; ++i) {
+    uint64_t offset = 0;
+    bool found = false;
+    assert(progress::load("other63", offset, found) == READER_OK && found && offset == 64);
+    assert(progress::load("other62", offset, found) == READER_OK && !found);
+    progress::release_cache();
+  }
 }

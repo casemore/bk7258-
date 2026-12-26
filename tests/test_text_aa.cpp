@@ -485,6 +485,59 @@ int main() {
     check(zero, "disabled charge: charge/hot stay zero");
   }
 
+  // Exercise the real 480x800 compact path against scalar pixel extraction
+  // and the original staged API, including transitions between both modes.
+  {
+    constexpr int w = 480, h = 800, n = w * h / 8;
+    std::vector<uint8_t> full(n * TEXTAA_PLANES), small(n * TEXTAA_COMPACT_PLANES);
+    std::vector<uint8_t> mono(n), pixels(2 * n), bw(n), mask(n);
+    textaa_t a, b;
+    textaa_init(&a, full.data(), h / 8, w);
+    textaa_set_charge_tracking(&a, false);
+    textaa_init_compact(&b, small.data(), h / 8, w);
+    textaa_set_charge_tracking(&b, true);
+    assert(!b.charge_tracking && !textaa_charge(&b) && !textaa_hot(&b));
+    uint32_t seed = 47;
+    auto next = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 24; };
+    for (int pass = 0; pass < 12; ++pass) {
+      if (pass == 6) { textaa_invalidate(&a); textaa_invalidate(&b); }
+      bool dual = pass % 3 != 0, inv = pass % 3 == 2;
+      for (auto& v : mono) v = next();
+      for (auto& v : pixels) v = next();
+      for (int x = 0; x < w; ++x) {
+        for (int y = 0; y < h; ++y) {
+          int pixel = y * w + x;
+          int level = (pixels[pixel / 4] >> (6 - 2 * (x % 4))) & 3;
+          if (dual && level == (inv ? 0 : 3))
+            level = (mono[pixel / 8] & (128 >> (x % 8))) ? 3 : 0;
+          int i = x * (h / 8) + y / 8;
+          bw[i] = (bw[i] << 1) | (level != 0);
+          mask[i] = (mask[i] << 1) | (level == 1 || level == 2);
+        }
+      }
+      if (dual) textaa_build_inputs_dual(mono.data(), pixels.data(), w, h, inv,
+                                         textaa_base(&b), textaa_low(&b));
+      else textaa_build_inputs(pixels.data(), w, h, textaa_base(&b), textaa_low(&b));
+      assert(!memcmp(textaa_base(&b), bw.data(), n));
+      assert(!memcmp(textaa_low(&b), mask.data(), n));
+      textaa_begin(&a, bw.data());
+      for (int plane = 0; plane < 2; ++plane) textaa_stage(&a, plane, mask.data(), 0, w);
+      assert(textaa_compose(&a));
+      if (pass % 2) {
+        memset(textaa_base(&b), 0xa5, n);
+        memset(textaa_low(&b), 0x5a, n);
+        assert(textaa_compose_from(&b, bw.data(), mask.data()));
+      } else {
+        assert(textaa_compose_inputs(&b));
+      }
+      assert(!memcmp(textaa_low(&a), textaa_low(&b), n * 2));
+      textaa_finish(&a, 17, -2, -2, -24);
+      textaa_finish(&b, 17, -2, -2, -24);
+      assert(!memcmp(full.data(), small.data(), small.size()));
+    }
+    check(true, "compact TextAA matches staged output and history");
+  }
+
   printf("\n%s (%d failure%s)\n", failures == 0 ? "all text_aa tests passed" : "TEXT_AA TESTS FAILED",
          failures, failures == 1 ? "" : "s");
   return failures != 0;

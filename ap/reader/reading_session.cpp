@@ -28,7 +28,7 @@ reader_err_t Session::open(const std::string& path, text::OpenOptions options,
 
   /* 保存的 SD 字体只存了文件名，开机时字体系统初始化早于 SD 挂载，
    * 真正的加载推迟到这里；这也保证下面的排版签名用的是实际生效的字体。 */
-  const reader_err_t font_result = font::discover_sd_fonts();
+  const reader_err_t font_result = font::sd_font_loaded() ? READER_OK : font::discover_sd_fonts();
   if (font_result != READER_OK && font_result != READER_ERR_NOT_FOUND) {
     PAL_LOGW(TAG, "SD font load failed: %s", reader_err_name(font_result));
   }
@@ -43,7 +43,7 @@ reader_err_t Session::open(const std::string& path, text::OpenOptions options,
    * 无条件打一句 "indexing (first open ... can take a while)" 会在缓存命中时
    * 误导排查——看起来每次都重建，实际只花了 3ms。 */
   text::PageIndex index;
-  const reader_err_t index_result = reader_.build_index(index);
+  const reader_err_t index_result = reader_.build_index(index, options.before_index_rebuild);
   if (index_result != READER_OK || reader_.page_count() == 0) {
     PAL_LOGE(TAG, "cannot index %s: %s", path.c_str(), reader_err_name(index_result));
     last_error_ = (index_result != READER_OK) ? index_result : READER_ERR_INVALID_SIZE;
@@ -95,6 +95,7 @@ void Session::close() {
     save_progress();
   }
   reader_.close();
+  ++revision_;
   path_.clear();
   progress_path_.clear();
   page_text_.clear();
@@ -127,6 +128,7 @@ reader_err_t Session::load_page(uint32_t page) {
     return result;
   }
 
+  ++revision_;
   page_ = clamped;
   page_text_.swap(text);
   last_error_ = READER_OK;
@@ -143,7 +145,7 @@ bool Session::turn(int delta) {
 
   if (load_page(static_cast<uint32_t>(target)) != READER_OK) return false;
 
-  ++pages_since_save_;
+  pages_since_save_ += static_cast<uint32_t>(delta < 0 ? -int64_t(delta) : delta);
   save_pending_ = true;
   save_deadline_ms_ = pal_now_ms() + PROGRESS_SAVE_DELAY_MS;
   return true;
@@ -159,6 +161,7 @@ bool Session::commit_preview(uint32_t page, std::string&& text) {
   if (!reader_.open()) return false;
   if (page >= reader_.page_count()) return false;
 
+  ++revision_;
   page_ = page;
   page_text_ = std::move(text);
   last_error_ = READER_OK;
@@ -188,9 +191,9 @@ reader_err_t Session::go_to_chapter(size_t index) {
   return READER_OK;
 }
 
-int Session::current_chapter() const {
+int Session::chapter_for_page(uint32_t page) const {
   const auto& list = chapters();
-  const auto it = std::upper_bound(list.begin(), list.end(), page_,
+  const auto it = std::upper_bound(list.begin(), list.end(), page,
       [](uint32_t page, const text::Chapter& chapter) { return page < chapter.page; });
   return static_cast<int>(it - list.begin()) - 1;
 }

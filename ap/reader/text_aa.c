@@ -20,9 +20,16 @@ void textaa_init(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t h
     t->charge_tracking = true;
 }
 
+void textaa_init_compact(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t height)
+{
+    textaa_init(t, storage, width_bytes, height);
+    t->compact = true;
+    t->charge_tracking = false;
+}
+
 void textaa_set_charge_tracking(textaa_t *t, bool enabled)
 {
-    if (t == NULL) return;
+    if (t == NULL || t->compact) return;
     t->charge_tracking = enabled;
     if (!enabled) {
         t->charge_valid = false;
@@ -79,26 +86,25 @@ bool textaa_planes_complete(const textaa_t *t)
     return !t->failed && t->rows[0] == t->h && t->rows[1] == t->h;
 }
 
-bool textaa_compose(textaa_t *t)
+static bool compose(textaa_t *t, const uint8_t *base, const uint8_t *mask)
 {
     if (!t->active || t->failed || t->rows[0] != t->h || t->rows[1] != t->h)
         return false;
 
-    uint8_t *base = textaa_base(t);
     uint8_t *lo = textaa_low(t);
     uint8_t *hi = textaa_high(t);
     const uint8_t *ink = textaa_ink(t);
-    const uint8_t *hot = textaa_hot(t);
+    const uint8_t *hot = t->charge_tracking && t->charge_valid ? textaa_hot(t) : NULL;
 
     for (uint32_t i = 0; i < t->size; ++i) {
         /* 输入：lo/hi 是"该像素是不是灰"的掩码（两个平面各一份）。 */
-        const uint8_t gray = (uint8_t)(lo[i] | hi[i]);
+        const uint8_t gray = mask != NULL ? mask[i] : (uint8_t)(lo[i] | hi[i]);
         /* 基线里不属于灰的部分就是白。 */
         const uint8_t white = (uint8_t)(base[i] & ~gray);
         /* 上一屏已经是白、这次还是白 -> 可以保持不动。 */
         uint8_t hold = t->history ? (uint8_t)(white & ~ink[i]) : 0;
         /* 电荷过载的像素不能保持，强制驱动一次把电荷放掉。 */
-        if (t->charge_tracking && t->charge_valid)
+        if (hot != NULL)
             hold &= (uint8_t)~hot[i];
 
         /* 目标编码 (high, low)：00 黑 / 01 灰 / 10 保持 / 11 白
@@ -126,6 +132,26 @@ bool textaa_compose(textaa_t *t)
     return true;
 }
 
+bool textaa_compose(textaa_t *t)
+{
+    return compose(t, textaa_base(t), NULL);
+}
+
+bool textaa_compose_inputs(textaa_t *t)
+{
+    if (t->storage == NULL) return false;
+    return textaa_compose_from(t, textaa_base(t), textaa_low(t));
+}
+
+bool textaa_compose_from(textaa_t *t, const uint8_t *bw, const uint8_t *mask)
+{
+    if (t->storage == NULL || bw == NULL || mask == NULL) return false;
+    t->active = true;
+    t->failed = false;
+    t->rows[0] = t->rows[1] = t->h;
+    return compose(t, bw, mask);
+}
+
 /* 剂量按 LUT 行索引 code = (low<<1)|high 传入：
  *   black_dose -> code 0（行 0）
  *   hold_dose  -> code 1（行 1）
@@ -138,8 +164,6 @@ void textaa_finish(textaa_t *t, int black_dose, int hold_dose,
     uint8_t *lo = textaa_low(t);
     uint8_t *hi = textaa_high(t);
     uint8_t *ink = textaa_ink(t);
-    int8_t *charge = textaa_charge(t);
-    uint8_t *hot = textaa_hot(t);
 
     if (!t->charge_tracking) {
         /* 关闭电荷追踪：只更新下一帧“保持”判断需要的 ink/base，不碰 charge/hot。 */
@@ -156,6 +180,8 @@ void textaa_finish(textaa_t *t, int black_dose, int hold_dose,
         return;
     }
 
+    int8_t *charge = textaa_charge(t);
+    uint8_t *hot = textaa_hot(t);
     /* doses 按 LUT 行索引 code = (low<<1)|high 排列：
      *   code 0 = 行 0 = 黑
      *   code 1 = 行 1 = 保持
@@ -264,38 +290,46 @@ static size_t plane_offset(int x, int y_block, int plane_row_bytes)
     return (size_t)x * plane_row_bytes + y_block;
 }
 
+/* 2 KiB 只读表。每个输入字节的四个像素各占一个字节的最低位，
+ * 叠加 8 行就得到四个完整的控制器字节，不依赖 CPU 字节序。 */
+typedef struct { uint32_t white, gray; } pixel_bits_t;
+#define LANE(v, n) (((v) >> (6 - 2 * (n))) & 3u)
+#define WHITE(v, n) ((uint32_t)(LANE(v, n) != 0) << (8 * (n)))
+#define GRAY(v, n) ((uint32_t)(LANE(v, n) == 1 || LANE(v, n) == 2) << (8 * (n)))
+#define FOUR(fn, v) (fn(v, 0) | fn(v, 1) | fn(v, 2) | fn(v, 3))
+#define BITS(v) { FOUR(WHITE, v), FOUR(GRAY, v) }
+#define GROUP(v) BITS(v), BITS((v)+1), BITS((v)+2), BITS((v)+3)
+#define ROW(v) GROUP(v), GROUP((v)+4), GROUP((v)+8), GROUP((v)+12)
+static const pixel_bits_t pixel_bits[256] = {
+    ROW(0), ROW(16), ROW(32), ROW(48), ROW(64), ROW(80), ROW(96), ROW(112),
+    ROW(128), ROW(144), ROW(160), ROW(176), ROW(192), ROW(208), ROW(224), ROW(240)
+};
+#undef ROW
+#undef GROUP
+#undef BITS
+#undef FOUR
+#undef GRAY
+#undef WHITE
+#undef LANE
+
 void textaa_build_inputs(const uint8_t *frame2bpp, int width, int height,
                          uint8_t *bw, uint8_t *mask)
 {
-    const int src_row_bytes = width / 4;
-    const int plane_row_bytes = height / 8;
-    const size_t plane_size = (size_t)plane_row_bytes * width;
-
-    memset(bw, 0, plane_size);
-    memset(mask, 0, plane_size);
-
-    for (int byte_x = 0; byte_x < src_row_bytes; ++byte_x) {
-        for (int y_block = 0; y_block < plane_row_bytes; ++y_block) {
-            uint8_t white_bits[4] = {0, 0, 0, 0};
-            uint8_t gray_bits[4] = {0, 0, 0, 0};
-
+    const int stride = width / 4;
+    const int plane_stride = height / 8;
+    for (int block = 0; block < plane_stride; ++block) {
+        const uint8_t *src = frame2bpp + (size_t)block * 8 * stride;
+        for (int x = 0; x < stride; ++x) {
+            uint32_t white = 0, gray = 0;
             for (int dy = 0; dy < 8; ++dy) {
-                const uint8_t packed =
-                    frame2bpp[(size_t)(y_block * 8 + dy) * src_row_bytes + byte_x];
-                const uint8_t output_bit = (uint8_t)(0x80u >> dy);
-                for (int lane = 0; lane < 4; ++lane) {
-                    const uint8_t gray = (uint8_t)((packed >> (6 - 2 * lane)) & 0x03);
-                    if (gray != 0)              /* 非黑 = 基线白 */
-                        white_bits[lane] |= output_bit;
-                    if (gray == 1 || gray == 2) /* 两个中间灰 = 那个灰 */
-                        gray_bits[lane] |= output_bit;
-                }
+                const pixel_bits_t bits = pixel_bits[src[dy * stride + x]];
+                white = (white << 1) | bits.white;
+                gray = (gray << 1) | bits.gray;
             }
             for (int lane = 0; lane < 4; ++lane) {
-                const size_t output =
-                    plane_offset(byte_x * 4 + lane, y_block, plane_row_bytes);
-                bw[output] = white_bits[lane];
-                mask[output] = gray_bits[lane];
+                const size_t offset = plane_offset(x * 4 + lane, block, plane_stride);
+                bw[offset] = (uint8_t)(white >> (8 * lane));
+                mask[offset] = (uint8_t)(gray >> (8 * lane));
             }
         }
     }
@@ -308,10 +342,6 @@ void textaa_build_inputs_dual(const uint8_t *frame1bpp, const uint8_t *gray2bpp,
     const int gray_row_bytes = width / 4;
     const int mono_row_bytes = width / 8;
     const int plane_row_bytes = height / 8;
-    const size_t plane_size = (size_t)plane_row_bytes * width;
-
-    memset(bw, 0, plane_size);
-    memset(mask, 0, plane_size);
 
     for (int byte_x = 0; byte_x < gray_row_bytes; ++byte_x) {
         for (int y_block = 0; y_block < plane_row_bytes; ++y_block) {

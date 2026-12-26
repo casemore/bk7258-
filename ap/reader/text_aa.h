@@ -30,7 +30,7 @@
 // 这是防残影的核心：没有它，翻几十页后保持编码的像素会越来越脏。
 //
 // ── 存储布局 ────────────────────────────────────────────────────
-// 一块连续缓冲，按 1bpp 平面大小 size 分成 13 段：
+// 完整模式分成 13 段；紧凑模式只分配前 4 段。
 //   [0]      base    当前 B/W 基线（灰像素在这里当白）
 //   [1]      low     compose() 的输出，送到 0x26
 //   [2]      high    compose() 的输出，送到 0x24
@@ -38,7 +38,7 @@
 //   [4..11]  charge  每像素 1 字节，共 size*8 字节（8 像素/字节 × size 字节）
 //   [12]     hot     每像素 1 bit 的过载掩码
 //
-// 480x800 面板 size = 48000，总计 48000 * 13 = 624 KB，放 PSRAM。
+// 480x800 面板 size = 48000，完整模式用 624 KB，紧凑模式用 192 KB PSRAM。
 
 #pragma once
 
@@ -52,9 +52,10 @@ extern "C" {
 
 /* 平面段数：base/low/high/ink + charge(8 段) + hot = 13。 */
 #define TEXTAA_PLANES (13)
+#define TEXTAA_COMPACT_PLANES (4)  /* base/low/high/ink only */
 
 typedef struct {
-    uint8_t *storage;   /* PSRAM，size * TEXTAA_PLANES 字节；未分配时为 NULL */
+    uint8_t *storage;   /* PSRAM，完整 13 平面或紧凑 4 平面；未分配时为 NULL */
     uint32_t size;      /* 一个 1bpp 平面的字节数（widthBytes * height） */
     uint16_t wb;        /* 每行字节数 */
     uint16_t h;         /* 行数 */
@@ -64,6 +65,7 @@ typedef struct {
     bool on_panel;      /* 屏上已有本模块刷出的内容 */
     bool history;       /* 已有上一屏记录（ink 有效） */
     bool charge_valid;  /* charge[] 有效（首帧之后才有效） */
+    bool compact;         /* 未分配 charge/hot，不能启用追踪 */
     bool charge_tracking; /* 是否启用 charge[]/median/hot 电荷追踪 */
     bool failed;        /* stage() 收到乱序/越界数据 */
 } textaa_t;
@@ -74,12 +76,15 @@ static inline uint8_t *textaa_low(textaa_t *t) { return t->storage + t->size; }
 static inline uint8_t *textaa_high(textaa_t *t) { return t->storage + (size_t)t->size * 2; }
 static inline uint8_t *textaa_ink(textaa_t *t) { return t->storage + (size_t)t->size * 3; }
 static inline int8_t *textaa_charge(textaa_t *t) {
-    return (int8_t *)(t->storage + (size_t)t->size * 4);
+    return t->compact ? NULL : (int8_t *)(t->storage + (size_t)t->size * 4);
 }
-static inline uint8_t *textaa_hot(textaa_t *t) { return t->storage + (size_t)t->size * 12; }
+static inline uint8_t *textaa_hot(textaa_t *t) {
+    return t->compact ? NULL : t->storage + (size_t)t->size * 12;
+}
 
 /* 分配/释放。storage 由调用方提供（PSRAM），本模块不碰分配器。 */
 void textaa_init(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t height);
+void textaa_init_compact(textaa_t *t, uint8_t *storage, uint16_t width_bytes, uint16_t height);
 void textaa_invalidate(textaa_t *t);
 
 /* 开关逐像素电荷追踪（charge[]/median/hot）。
@@ -102,6 +107,11 @@ bool textaa_planes_complete(const textaa_t *t);
 /* 把 base + 灰掩码 + 上一屏记录合成为 4 编码，写进 low()/high()。
  * 返回 false 表示数据不全或失败，调用方应放弃本次刷新。 */
 bool textaa_compose(textaa_t *t);
+
+/* 整屏路径：build_inputs 直接写入 base/low 后调用，low 是唯一的灰掩码。 */
+bool textaa_compose_inputs(textaa_t *t);
+/* Read a precomputed base and gray mask without copying them into storage. */
+bool textaa_compose_from(textaa_t *t, const uint8_t *bw, const uint8_t *mask);
 
 /* 波形跑完后更新电荷历史并标记 on_panel。
  * 剂量按 LUT 行索引 code = (low<<1)|high 传：

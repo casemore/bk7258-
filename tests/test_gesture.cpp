@@ -6,8 +6,10 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 
 #include "touch/gesture.h"
+#include "touch/gesture_queue.h"
 
 using reader::touch::Gesture;
 using reader::touch::GestureType;
@@ -163,6 +165,48 @@ void test_reset() {
   std::puts("PASS reset");
 }
 
+void test_queued_turns() {
+  reader::touch::GestureQueue q;
+  Recognizer r;
+  const auto next = tap(r, pt(400, 200), 10);
+  const auto prev = tap(r, pt(40, 200), 100);
+  assert(q.push(next) && q.combine(-1, 0, 4, 60) == 1);
+  assert(q.push(prev) && q.combine(1, 3, 4, 60) == -1);
+  assert(q.push(prev) && q.combine(1, 2, 4, 60) == 0);
+  Gesture g;
+  g.type = GestureType::Swipe;
+  g.at = pt(120, 20);
+  g.swipe = SwipeDir::Up;
+  assert(q.push(next) && q.push(g) && q.push(prev));
+  assert(q.combine(1, 0, 8, 60) == 2);
+  assert(q.pop(g) && g.swipe == SwipeDir::Up);
+  assert(q.pop(g) && g.at.x == prev.at.x);
+  g.type = GestureType::Swipe;
+  g.swipe = SwipeDir::Right;
+  assert(q.push(g) && q.push(next) && q.combine(1, 0, 8, 60) == 1);
+  assert(q.pop(g) && g.swipe == SwipeDir::Right);
+  q.discard();
+  assert(!q.pop(g));
+  for (unsigned i = 0; i < q.capacity; ++i) assert(q.push(next));
+  assert(!q.push(prev));
+  assert(q.combine(1, 0, 100, 60) == 1 + int(q.capacity));
+
+  std::thread producer([&] {
+    Gesture event = next;
+    for (unsigned i = 0; i < 50000; ++i) {
+      event.event_ms = i;
+      while (!q.push(event)) std::this_thread::yield();
+    }
+  });
+  for (unsigned i = 0; i < 50000; ++i) {
+    while (!q.pop(g)) std::this_thread::yield();
+    assert(g.event_ms == i);
+  }
+  producer.join();
+  assert(!q.pop(g));
+  std::puts("PASS queued turns and concurrent gesture delivery");
+}
+
 }  // namespace
 
 int main() {
@@ -175,6 +219,7 @@ int main() {
   test_overlong_drag_is_dropped();
   test_hold_too_long_is_not_tap();
   test_reset();
+  test_queued_turns();
   std::puts("ALL TESTS PASSED");
   return 0;
 }

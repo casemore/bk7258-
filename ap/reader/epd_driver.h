@@ -87,16 +87,22 @@ int epd_display_gray16(const uint8_t *frame16);
 /* ── TextAA（唯一的文字抗锯齿路径：阅读页 + UI）────────────────
  *
  * 只有 3 个可见灰阶（黑/一个灰/白），靠"保持"编码跳过未变化的像素，
- * 4 帧波形 + 逐像素电荷跟踪防残影。
+ * 保留上一帧的墨迹掩码，关闭逐像素电荷跟踪。
  *
  * 4 级输入会收敛成 3 级：两个中间灰（1 和 2）合并成那一个灰阶。
  * fontconv --render gray3 生成的字库原生就是 3 级，质量最好。
  *
- * 需先 epd_textaa_enable(true) 分配 13 个平面（480x800 约 624 KB PSRAM）。 */
+ * 需先 epd_textaa_enable(true) 分配 4 个平面（480x800 共 192 KB PSRAM）。 */
 int epd_textaa_enable(bool enabled);
 
 /* 阅读页：frame2bpp 为 480x800 2bpp（4 像素/字节，MSB 在前，0=黑 3=白）。 */
 int epd_display_textaa(const uint8_t *frame2bpp);
+
+/* 阅读页流水线。planes 非空时按 base + mask 两个平面直接合成。
+ * 面板拉高 BUSY 后，同一任务可复用两块输入缓冲准备下一页。
+ * 此时仍持有驱动锁，回调不得调用任何 EPD 接口。返回前等待本次刷新结束。 */
+int epd_display_textaa_page(const uint8_t *frame2bpp, const uint8_t *planes,
+                            void (*while_busy)(void));
 
 /* UI：frame1bpp 为 1bpp 图形层，gray2bpp 为 2bpp 文字灰阶层。
  * inverted 传 display::inverted()：为 true 时两层的位/灰值已由渲染层整体

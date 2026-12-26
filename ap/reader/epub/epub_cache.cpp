@@ -1347,7 +1347,7 @@ Status cache_paths(std::string_view epub, CachePaths& paths) {
   return Status::Ok;
 }
 
-Status inspect_cache(const CachePaths& paths, bool& fresh) {
+Status inspect_cache(const CachePaths& paths, bool& fresh, CacheMeta* fresh_meta) {
   fresh = false;
   pal_stat_t source_info{};
   if (pal_file_stat(paths.source.c_str(), &source_info) != READER_OK ||
@@ -1397,6 +1397,7 @@ Status inspect_cache(const CachePaths& paths, bool& fresh) {
       return Status::Ok;
     }
   }
+  if (fresh_meta) *fresh_meta = std::move(meta);
   fresh = true;
   return Status::Ok;
 }
@@ -1450,15 +1451,17 @@ Status prepare_listing(const CachePaths& paths, ListingCover& cover) {
   return run_extraction(paths, detail, &cover);
 }
 
-Status ensure_cache(const char* epub, CacheInfo& info, std::string& detail) {
+Status ensure_cache(const char* epub, CacheInfo& info, std::string& detail,
+                    void (*before_build)(), CacheMeta* fresh_meta) {
   if (epub == nullptr || *epub == '\0') return Status::NotFound;
   Status status = cache_paths(epub, info.paths);
   if (status != Status::Ok) return status;
   bool fresh = false;
-  status = inspect_cache(info.paths, fresh);
+  status = inspect_cache(info.paths, fresh, fresh_meta);
   if (status != Status::Ok) return status;
   info.fresh = fresh;
   if (fresh) return Status::Ok;
+  if (before_build) before_build();
   status = build_cache(info.paths, detail);
   if (status != Status::Ok) return status;
   info.fresh = false;

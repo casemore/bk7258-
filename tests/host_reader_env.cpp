@@ -11,9 +11,9 @@
 //   * a queue/task shim that runs the producer on a std::thread (the consumer
 //     blocks on the queue, so it cannot run inline);
 //   * bk_vfs_unlink/bk_vfs_rename mapped onto std::remove/std::rename.
-//
-// tests/test_utf16_index.cpp is the only consumer.
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -71,9 +71,20 @@ namespace {
 struct HostQueue {
   std::deque<std::vector<uint8_t>> items;
   size_t item_size = 0;
-};
+  size_t depth = 0;
+  std::mutex mutex;
+  std::condition_variable changed;
 
-std::mutex g_queue_mutex;
+  template <class Predicate>
+  bool wait(std::unique_lock<std::mutex>& lock, uint32_t ms, Predicate ready) {
+    if (ms == PAL_NO_WAIT) return ready();
+    if (ms == PAL_WAIT_FOREVER) {
+      changed.wait(lock, ready);
+      return true;
+    }
+    return changed.wait_for(lock, std::chrono::milliseconds(ms), ready);
+  }
+};
 
 }  // namespace
 
@@ -102,6 +113,7 @@ int reader_current_core(void) { return 0; }
 reader_queue_t reader_queue_create(uint32_t depth, uint32_t item_size) {
   if (depth == 0 || depth > PAL_QUEUE_MAX_DEPTH || item_size == 0) return nullptr;
   HostQueue* queue = new HostQueue();
+  queue->depth = depth;
   queue->item_size = item_size;
   return queue;
 }
@@ -109,30 +121,25 @@ reader_queue_t reader_queue_create(uint32_t depth, uint32_t item_size) {
 void reader_queue_delete(reader_queue_t queue) { delete static_cast<HostQueue*>(queue); }
 
 bool reader_queue_send(reader_queue_t queue, const void* item, uint32_t wait_ms) {
-  (void)wait_ms;
   HostQueue* q = static_cast<HostQueue*>(queue);
-  if (q == nullptr) return false;
+  if (!q || !item) return false;
   const uint8_t* bytes = static_cast<const uint8_t*>(item);
-  std::lock_guard<std::mutex> lock(g_queue_mutex);
+  std::unique_lock<std::mutex> lock(q->mutex);
+  if (!q->wait(lock, wait_ms, [&] { return q->items.size() < q->depth; })) return false;
   q->items.emplace_back(bytes, bytes + q->item_size);
+  q->changed.notify_all();
   return true;
 }
 
 bool reader_queue_recv(reader_queue_t queue, void* item, uint32_t wait_ms) {
   HostQueue* q = static_cast<HostQueue*>(queue);
-  if (q == nullptr) return false;
-  for (uint32_t spin = 0; spin < wait_ms; ++spin) {
-    {
-      std::lock_guard<std::mutex> lock(g_queue_mutex);
-      if (!q->items.empty()) {
-        std::memcpy(item, q->items.front().data(), q->item_size);
-        q->items.pop_front();
-        return true;
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return false;
+  if (!q || !item) return false;
+  std::unique_lock<std::mutex> lock(q->mutex);
+  if (!q->wait(lock, wait_ms, [&] { return !q->items.empty(); })) return false;
+  std::memcpy(item, q->items.front().data(), q->item_size);
+  q->items.pop_front();
+  q->changed.notify_all();
+  return true;
 }
 
 reader_sem_t reader_sem_create(uint32_t) { return nullptr; }

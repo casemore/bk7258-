@@ -394,10 +394,13 @@ int main() {
   // ensure_cache wraps the same flow and reports reuse.
   CacheInfo info;
   assert(write_file(kBook, make_book()));
-  assert(reader::epub::ensure_cache(kBook, info, detail) == Status::Ok);
-  assert(!info.fresh);
-  assert(reader::epub::ensure_cache(kBook, info, detail) == Status::Ok);
-  assert(info.fresh);
+  static int builds = 0;
+  auto before_build = [] { ++builds; };
+  CacheMeta verified;
+  assert(reader::epub::ensure_cache(kBook, info, detail, before_build, &verified) == Status::Ok);
+  assert(!info.fresh && builds == 1);
+  assert(reader::epub::ensure_cache(kBook, info, detail, before_build, &verified) == Status::Ok);
+  assert(info.fresh && builds == 1 && verified.text_size > 0 && !verified.images.empty());
 
   // Missing container.xml is not an EPUB.
   {

@@ -35,6 +35,8 @@ struct OpenOptions {
   // EPUB 缓存正文：以 0x0C（章节）/0x0E（插图）开头的行是结构标记而不是
   // 文字；启发式章节识别关闭。要求 UTF-8。
   bool explicit_markers = false;
+  // Session invokes this synchronously on a cache miss, before pagination.
+  void (*before_index_rebuild)() = nullptr;
 };
 
 class Reader {
@@ -51,16 +53,12 @@ class Reader {
    * 缓存索引是否可以直接使用：索引文件存在，且文件头里的 file_size、
    * modified_time、layout_signature 都与当前参数一致。
    *
-   * 只读 40 字节文件头，不做 CRC 校验，也不解析页表。调用方用它决定
-   * 「要不要先给用户显示建索引提示」——那个判断发生在打开书的阻塞调用
-   * 之前，不能为此读一遍整本索引。
-   *
-   * index_needs_rebuild() 才是完整判断（含 CRC 与页表解析），用于决定
-   * 是否真的重建。
+   * 仅供快速检查，不验证 CRC。开书时由 build_index 直接校验完整索引，
+   * 如果需要重建，则在排版前调用 before_rebuild。
    */
   bool index_is_fresh();
   reader_err_t read_page(uint32_t page, std::string& utf8);
-  reader_err_t build_index(PageIndex& index);
+  reader_err_t build_index(PageIndex& index, void (*before_rebuild)() = nullptr);
   uint32_t page_count() const { return static_cast<uint32_t>(index_.offsets.size()); }
   uint32_t page_for_offset(uint64_t offset) const {
     const auto it = std::upper_bound(index_.offsets.begin(), index_.offsets.end(), offset);
@@ -76,7 +74,11 @@ class Reader {
   reader_err_t seek(uint64_t offset);
   reader_err_t load_index(const index_format::Metadata& metadata, PageIndex& index);
   reader_err_t build_index_pipeline(const index_format::Metadata& metadata, PageIndex& index);
-  reader_err_t build_index_pipeline_impl(const index_format::Metadata& metadata, PageIndex& index);
+  struct IndexScratch;
+  reader_err_t build_index_guarded(const index_format::Metadata& metadata, PageIndex& index,
+                                   IndexScratch& scratch);
+  reader_err_t build_index_pipeline_impl(const index_format::Metadata& metadata, PageIndex& index,
+                                         IndexScratch& scratch);
   // Transcoded page walk (UTF-16 LE/BE and GBK): transcodes one window of raw
   // bytes, lays out as many pages as fit in it, then moves on. Kept separate
   // from the UTF-8 loop because the window is stateful across pages -- see the
